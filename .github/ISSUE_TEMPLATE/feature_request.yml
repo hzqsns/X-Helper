@@ -1,0 +1,68 @@
+name: 功能需求 / 改进任务
+description: 规划新的产品功能、双端模块任务或工程改进（适合双人协作拆分支前对齐边界）
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: 用户需求
+      description: 希望解决什么具体痛点或交付什么能力？可关联 docs/planning/FEATURES.md 中的功能编号（如 F03 / F06 / DT-01）。
+      placeholder: 例如：实现点击 X 原生书签后向当前权威存储写入正文与压缩图片快照（F06）。
+    validations:
+      required: true
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景
+      description: 用户在什么上下文（仅浏览器扩展 / 双端同时运行 / 关闭 Chrome 仅桌面运行）下如何使用该能力？
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: 功能范围与本次不做边界
+      description: 明确本任务包含的子项，以及为控制 PR 粒度明确排除在外的事项。
+      value: |
+        **本次包含**：
+        - 
+
+        **本次不做**：
+        - 
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收条件
+      description: 列出完成标准（含正常路径、失败降级路径与必要的单测/E2E 覆盖，可引用 AC-* 编号）。
+      value: |
+        - [ ] 
+        - [ ] `pnpm check` 全绿
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: modules
+    attributes:
+      label: 涉及模块
+      description: 勾选本次任务预计修改的目录边界（若勾选“共享契约与迁移”，PR 需双方共同评审）。
+      options:
+        - label: Chrome 扩展入口与内容脚本（`apps/extension/src/entrypoints/`、`apps/extension/src/renderer/content/`、`apps/extension/src/renderer/popup/`）
+        - label: 扩展后台与独立存储（`apps/extension/src/main/`、`ExtensionIdbProvider`）
+        - label: Electron 桌面端窗口与主进程（`apps/desktop/src/main/`、`apps/desktop/src/preload/`、`apps/desktop/src/renderer/`）
+        - label: 本地 SQLite Core 与 Native Host（`packages/data-service/`、`apps/desktop/src/native-host/`）
+        - label: 双端共享样式变量（`packages/ui/styles/`）
+        - label: 【需双方共同评审】共享契约、路由、IPC 或数据库迁移（`packages/contracts/`、`router.ts`、`apps/desktop/src/ipc/registry.ts`）
+
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: 依赖关系
+      description: 前置 Issue、关联 ADR / 规划文档（docs/planning/）或跨平台限制说明。
+      placeholder: 例如：依赖 T-B2-01c 冻结迁移状态机；Windows 端需等待 Named Pipe 适配后再联调。
+    validations:
+      required: false

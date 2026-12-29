@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.base.json",
+  "include": [
+    ".wxt/wxt.d.ts",
+    "wxt.config.ts",
+    "apps/**/*",
+    "packages/**/*",
+    "tests/**/*.ts",
+    "tests/**/*.tsx"
+  ],
+  "exclude": [
+    "**/dist/**"
+  ]
+}

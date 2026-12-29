@@ -1,0 +1,104 @@
+# =============================================================================
+# 1. 第三方依赖与工具缓存 (Dependencies & Tool Caches)
+#    注意：保留 pnpm-lock.yaml 以锁定双人协作依赖版本
+# =============================================================================
+node_modules/
+.pnpm-store/
+.pnpm-debug.log*
+.wxt/
+*.tsbuildinfo
+.eslintcache
+.vitest/
+coverage/
+
+# =============================================================================
+# 2. 编译、打包产物与自动化测试输出 (Build Artifacts & Test Outputs)
+# =============================================================================
+.output/
+desktop/dist/
+apps/desktop/dist/
+apps/desktop/out/
+docs/product/*.pdf
+/docs/product/X-Helper-PRD-v2.html
+desktop/out/
+release/
+X-Helper-*-setup.exe
+X-Helper-*-chrome-mv3.zip
+X-Helper.app/
+*.blockmap
+x-helper-*.zip
+*.crx
+*.dmg
+*.pkg
+*.msi
+*.AppImage
+*.deb
+*.rpm
+test-results/
+playwright-report/
+blob-report/
+
+# =============================================================================
+# 3. 本地运行时数据 (Local Runtime State, SQLite, Sockets & Media Cache)
+#    注意：仅忽略本地数据库实例与运行锁，不忽略迁移代码与测试源码
+# =============================================================================
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db
+*.db-wal
+*.db-shm
+core.sock
+core.lock
+core-endpoint.json
+.xhelper-data/
+user-data/
+
+# =============================================================================
+# 4. 个人环境变量、敏感凭据、系统文件与编辑器个人配置 (Secrets, OS & IDE)
+#    注意：保留可共享的 .env.example
+# =============================================================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.p8
+*.mobileprovision
+*.provisionprofile
+*.cer
+.DS_Store
+._*
+AppleDouble
+LSOverride
+Thumbs.db
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+
+# =============================================================================
+# 5. 本机专用资料与 AI 编程工具个人配置/会话缓存 (Local-Only & AI Tooling)
+#    注意：AGENTS.md 为团队共享规范，必须允许进入 Git 仓库
+# =============================================================================
+.local-only/
+.agy/
+.antigravity/
+.gemini/
+.codex/
+.claude/
+.cursor/
+.aider*
+AGENTS.local.md
+CLAUDE.local.md
+!AGENTS.md

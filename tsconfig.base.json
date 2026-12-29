@@ -1,0 +1,63 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "moduleDetection": "force",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "verbatimModuleSyntax": true,
+    "noFallthroughCasesInSwitch": true,
+    "jsx": "react-jsx",
+    "paths": {
+      "@xh/contracts": [
+        "./packages/contracts/index.ts"
+      ],
+      "@xh/domain": [
+        "./packages/domain/index.ts"
+      ],
+      "@xh/domain/filtering": [
+        "./packages/domain/filtering/index.ts"
+      ],
+      "@xh/domain/partition": [
+        "./packages/domain/partition/index.ts"
+      ],
+      "@xh/domain/pairing": [
+        "./packages/domain/pairing/index.ts"
+      ],
+      "@xh/domain/bookmarks": [
+        "./packages/domain/bookmarks/index.ts"
+      ],
+      "@xh/domain/migration": [
+        "./packages/domain/migration/index.ts"
+      ],
+      "@xh/domain/search": [
+        "./packages/domain/search/index.ts"
+      ],
+      "@xh/domain/footprints": [
+        "./packages/domain/footprints/index.ts"
+      ],
+      "@xh/domain/timeline": [
+        "./packages/domain/timeline/index.ts"
+      ],
+      "@xh/data-service": [
+        "./packages/data-service/index.ts"
+      ],
+      "@xh/data-service/protocol": [
+        "./packages/data-service/protocol/index.ts"
+      ],
+      "@xh/ui/tokens.css": [
+        "./packages/ui/styles/tokens.css"
+      ],
+      "@desktop/*": [
+        "./apps/desktop/src/*"
+      ],
+      "@extension/*": [
+        "./apps/extension/src/*"
+      ]
+    }
+  }
+}
