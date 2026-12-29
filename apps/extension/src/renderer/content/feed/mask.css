@@ -1,0 +1,8 @@
+/* Removing the extension-owned cover also releases the size override. */
+[data-testid="primaryColumn"] article[data-testid="tweet"]:has(> x-helper-cover[compact]) {
+  box-sizing: border-box !important;
+  min-height: 32px !important;
+  max-height: 32px !important;
+  padding-block: 0 !important;
+  overflow: hidden !important;
+}

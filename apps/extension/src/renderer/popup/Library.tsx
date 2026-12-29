@@ -1,0 +1,515 @@
+import { useEffect, useRef, useState } from 'react';
+import { formatPartitionShortCode } from '@xh/domain';
+import type { ForwardMigrationPreview, LibraryReply, LibraryRequest } from '../../messaging/registry';
+import { libraryRequest } from '../runtime/popup';
+
+export interface LibraryProps {
+  viewer: string;
+  sourceTabId?: number;
+  mode?: 'bookmarks' | 'pairing';
+}
+
+export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProps) {
+  const [partitions, setPartitions] = useState<LibraryReply['partitions']>([]);
+  const [id, select] = useState('');
+  const [profileLabel, setLabel] = useState('');
+  const [query, setQuery] = useState('');
+  const [result, setResult] = useState<LibraryReply>();
+  const [migrationPreview, setMigrationPreview] = useState<ForwardMigrationPreview | null>(null);
+  const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
+  const pause = useRef(false);
+  const [moving, setMoving] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  async function run(
+    action: LibraryRequest['action'],
+    explicitPartitionId?: string,
+    confirmMigration?: boolean,
+  ) {
+    const targetId = explicitPartitionId ?? id;
+    setBusy(true);
+    if (action !== 'list') setResult(undefined);
+    try {
+      if (action === 'media') {
+        setMoving(true);
+        pause.current = false;
+        do {
+          const reply = await libraryRequest({ type: 'library', action, viewer, partitionId: targetId, sourceTabId });
+          setResult(reply);
+          setPartitions(parts =>
+            parts?.map(p =>
+              p.partitionId === targetId
+                ? { ...p, failedMedia: reply.failedMedia, pendingMedia: reply.pendingMedia }
+                : p,
+            ),
+          );
+          if (!reply.ok || !reply.pendingMedia) break;
+        } while (!pause.current);
+        return;
+      }
+      const reply = await libraryRequest({
+        type: 'library',
+        action,
+        viewer,
+        partitionId: targetId || undefined,
+        profileLabel,
+        query,
+        ...(confirmMigration !== undefined ? { confirmMigration } : {}),
+        sourceTabId,
+      });
+      if (action === 'previewMigrate') {
+        if (!reply.ok || !reply.migrationPreview) {
+          setMigrationPreview(null);
+          setResult(reply);
+          return;
+        }
+        if (reply.migrationPreview.inFlight) {
+          setMigrationPreview(null);
+          // Already frozen or committing: resume/reconcile directly rather than treating preview dismissal as abort.
+          const resumed = await libraryRequest({
+            type: 'library',
+            action: 'migrate',
+            viewer,
+            partitionId: targetId || undefined,
+            sourceTabId,
+          });
+          setResult(resumed);
+          if (resumed.canCancel !== undefined || resumed.ok) {
+            setPartitions(parts =>
+              parts?.map(p =>
+                p.partitionId === targetId
+                  ? {
+                      ...p,
+                      canCancel: !!resumed.canCancel,
+                      ...(resumed.ok
+                        ? {
+                            failedMedia: resumed.failedMedia,
+                            pendingMedia: resumed.pendingMedia,
+                            mode: 'SHARED_SQLITE',
+                          }
+                        : {}),
+                    }
+                  : p,
+              ),
+            );
+          }
+          return;
+        }
+        setMigrationPreview(reply.migrationPreview);
+        setResult(undefined);
+        return;
+      }
+      setMigrationPreview(null);
+      setResult(reply);
+      if (reply.canCancel !== undefined || (reply.ok && ['reverse', 'migrate'].includes(action))) {
+        setPartitions(parts =>
+          parts?.map(p => (p.partitionId === targetId ? { ...p, canCancel: !!reply.canCancel } : p)),
+        );
+      }
+      if (reply.partitions) {
+        setPartitions(reply.partitions);
+        if (reply.createdPartitionId && reply.partitions.some(p => p.partitionId === reply.createdPartitionId)) {
+          select(reply.createdPartitionId);
+        } else if (reply.partitions.length === 1) {
+          select(reply.partitions[0]!.partitionId);
+        } else if (!reply.partitions.some(p => p.partitionId === targetId)) {
+          select('');
+        }
+      }
+      if (reply.items?.length) {
+        setSelectedPostId(reply.items[0]!.postId);
+      }
+      if (reply.ok && (action === 'migrate' || action === 'reverse')) {
+        setPartitions(parts =>
+          parts?.map(p =>
+            p.partitionId === targetId
+              ? {
+                  ...p,
+                  failedMedia: reply.failedMedia,
+                  pendingMedia: reply.pendingMedia,
+                  mode: action === 'migrate' ? 'SHARED_SQLITE' : 'EXT_IDB',
+                }
+              : p,
+          ),
+        );
+      }
+    } catch {
+      setResult({ ok: false, message: '连接中断，请刷新页面并核对进度' });
+    } finally {
+      setBusy(false);
+      setMoving(false);
+    }
+  }
+
+  useEffect(() => {
+    setMigrationPreview(null);
+    if (viewer) void run('list');
+  }, [viewer]);
+
+  const allPartitionIds = partitions?.map(p => p.partitionId) ?? [];
+  const currentPart = partitions?.find(p => p.partitionId === id);
+  const items = result?.items ?? [];
+  const activeItem = items.find(i => i.postId === selectedPostId) ?? items[0] ?? null;
+
+  if (mode === 'pairing') {
+    return (
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div className="xh-ext-row-group">
+          <div className="xh-ext-setting-row">
+            <div>
+              <div style={{ fontWeight: 500 }}>当前账号资料库</div>
+              <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)', marginTop: 2 }}>
+                账号改名或被重新注册时，可新建独立资料库避免混入旧内容。
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <select
+                aria-label="资料库选择"
+                className="xh-ext-select"
+                style={{ width: 250 }}
+                value={id}
+                disabled={busy}
+                onChange={e => {
+                  select(e.target.value);
+                  setMigrationPreview(null);
+                  setResult(undefined);
+                }}
+              >
+                <option value="">选择账号资料库…</option>
+                {partitions?.map(p => (
+                  <option key={p.partitionId} value={p.partitionId}>
+                    @{p.displayHandle} · {p.mode === 'EXT_IDB' ? '本地存储' : '已连接桌面'} · 尾号{' '}
+                    {formatPartitionShortCode(p.partitionId, allPartitionIds)}
+                  </option>
+                ))}
+              </select>
+              <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => void run('create')}>
+                新建资料库
+              </button>
+            </div>
+          </div>
+
+          {id && (
+            <>
+              <div className="xh-ext-setting-row">
+                <div>
+                  <div style={{ fontWeight: 500 }}>连接桌面端</div>
+                  <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)', marginTop: 2 }}>
+                    输入当前浏览器名称并发送连接请求，在桌面弹窗确认后即可共享同一份本地收藏。
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    className="xh-ext-input"
+                    style={{ width: 170 }}
+                    aria-label="浏览器配置名称"
+                    placeholder="例如：日常 Chrome"
+                    value={profileLabel}
+                    maxLength={64}
+                    disabled={busy}
+                    onChange={e => setLabel(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="xh-ext-btn"
+                    disabled={busy || !profileLabel.trim()}
+                    onClick={() => void run('pair')}
+                  >
+                    连接桌面
+                  </button>
+                </div>
+              </div>
+
+              <div className="xh-ext-setting-row">
+                <div>
+                  <div style={{ fontWeight: 500 }}>同步存储位置</div>
+                  <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)', marginTop: 2 }}>
+                    切换到桌面共享后，关闭浏览器也能用快捷键搜索收藏；彻底退出桌面应用期间将暂停新增网页收藏。
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {currentPart?.mode === 'EXT_IDB' ? (
+                    <button
+                      type="button"
+                      className="xh-ext-btn xh-ext-btn-primary"
+                      disabled={busy}
+                      onClick={() => void run(currentPart.canCancel ? 'migrate' : 'previewMigrate')}
+                    >
+                      {currentPart.canCancel ? '继续切换到桌面共享' : '切换到桌面共享'}
+                    </button>
+                  ) : (
+                    <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => void run('reverse')}>
+                      导回浏览器本地存储
+                    </button>
+                  )}
+                  {currentPart?.canCancel && (
+                    <button
+                      type="button"
+                      className="xh-ext-btn"
+                      disabled={busy}
+                      onClick={() => void run('cancelMigration')}
+                    >
+                      取消本次切换
+                    </button>
+                  )}
+                  <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => void run('media')}>
+                    同步离线图片
+                  </button>
+                  <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => void run('reconcile')}>
+                    核对保存状态
+                  </button>
+                </div>
+              </div>
+
+              {migrationPreview && migrationPreview.partitionId === id && currentPart?.mode === 'EXT_IDB' && (
+                <div
+                  role="region"
+                  aria-label="首次切换到桌面共享确认"
+                  style={{
+                    padding: '12px 14px',
+                    borderTop: '1px solid var(--xh-border)',
+                    background: 'var(--xh-surface-subtle)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    fontSize: 12.5,
+                    lineHeight: 1.55,
+                  }}
+                >
+                  <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--xh-text-primary)' }}>
+                    请确认桌面可见范围与存储切换规则
+                  </div>
+                  <ul style={{ margin: 0, paddingLeft: 18, color: 'var(--xh-text-secondary)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <li>
+                      目标资料库：<b>@{migrationPreview.displayHandle}</b> · 尾号{' '}
+                      <b>{formatPartitionShortCode(migrationPreview.partitionId, allPartitionIds)}</b> → 本机桌面共享资料库
+                    </li>
+                    <li>
+                      共享收藏与时间轴：收藏 <b>{migrationPreview.bookmarkCount}</b> 条、个人时间轴{' '}
+                      <b>{migrationPreview.timelineCount}</b> 条将由浏览器与桌面共同读写。
+                    </li>
+                    <li>
+                      {migrationPreview.footprintState === 'off' ? (
+                        <>
+                          浏览足迹：当前已关闭（<b>0</b> 条有效足迹移入，7 天到期规则保持不变）；切换确认后将清除扩展内的旧足迹副本。
+                        </>
+                      ) : migrationPreview.validFootprintCount === 0 ? (
+                        <>
+                          浏览足迹：当前{migrationPreview.footprintState === 'paused' ? '已暂停' : '已开启'}，暂无未过期的有效记录（<b>0</b> 条移入，7 天自动到期）；切换确认后将清除扩展内的旧足迹副本。
+                        </>
+                      ) : (
+                        <>
+                          浏览足迹：当前{migrationPreview.footprintState === 'paused' ? '已暂停但未过期' : '已开启'}的有效浏览足迹{' '}
+                          <b>{migrationPreview.validFootprintCount}</b> 条（7 天自动到期）将移入桌面可见范围，并在切换确认后立即清除旧扩展足迹副本。
+                        </>
+                      )}
+                    </li>
+                    <li>
+                      离线图片与桌面退出限制：已归档图片（<b>{migrationPreview.archivedMediaCount}</b> 项）将在文字切换后分片同步；彻底退出桌面应用期间将暂停新增网页共享收藏与足迹。
+                    </li>
+                  </ul>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="xh-ext-btn"
+                      disabled={busy}
+                      onClick={() => setMigrationPreview(null)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="xh-ext-btn xh-ext-btn-primary"
+                      disabled={busy}
+                      onClick={() => void run('migrate', migrationPreview.partitionId, true)}
+                    >
+                      确认切换到桌面共享
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {moving && (
+          <div>
+            <button type="button" className="xh-ext-btn" onClick={() => { pause.current = true; }}>
+              暂停图片同步
+            </button>
+          </div>
+        )}
+        {(currentPart?.pendingMedia ?? 0) > 0 && (
+          <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
+            待同步图片 {currentPart?.pendingMedia} 项
+          </div>
+        )}
+        {!!currentPart?.failedMedia?.length && (
+          <div className="xh-ext-alert">
+            部分图片尚未完成同步（帖子 {currentPart.failedMedia.join('、')}），可点击「同步离线图片」继续重试。
+          </div>
+        )}
+        {(busy || result?.message) && (
+          <output style={{ fontSize: 12.5, color: 'var(--xh-text-secondary)' }}>
+            {busy && !moving ? '正在处理，请在桌面端查看确认提示…' : result?.message}
+          </output>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <div className="xh-ext-wb-split">
+      <section className="xh-ext-wb-listcol">
+        <div style={{ padding: '14px 14px 12px', borderBottom: '1px solid var(--xh-border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <h2 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>我的收藏</h2>
+            {id && (
+              <button
+                type="button"
+                className="xh-ext-btn xh-ext-btn-sm"
+                disabled={busy}
+                onClick={() => void run('save')}
+              >
+                保存当前原帖
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', gap: 6 }}>
+            <select
+              aria-label="资料库选择"
+              className="xh-ext-select"
+              value={id}
+              disabled={busy}
+              onChange={e => {
+                select(e.target.value);
+                setResult(undefined);
+              }}
+            >
+              <option value="">选择账号资料库…</option>
+              {partitions?.map(p => (
+                <option key={p.partitionId} value={p.partitionId}>
+                  @{p.displayHandle} · {p.mode === 'EXT_IDB' ? '本地存储' : '已同步'} · 尾号{' '}
+                  {formatPartitionShortCode(p.partitionId, allPartitionIds)}
+                </option>
+              ))}
+            </select>
+            {!partitions?.length && (
+              <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => void run('create')}>
+                初始化
+              </button>
+            )}
+          </div>
+
+          {id && (
+            <form
+              style={{ display: 'flex', gap: 6 }}
+              onSubmit={e => {
+                e.preventDefault();
+                void run('search');
+              }}
+            >
+              <input
+                className="xh-ext-input"
+                maxLength={1024}
+                aria-label="搜索本地收藏"
+                placeholder="搜索帖子、作者或网址…"
+                value={query}
+                onChange={e => setQuery(e.target.value)}
+              />
+              <button type="submit" className="xh-ext-btn" disabled={busy}>
+                搜索
+              </button>
+            </form>
+          )}
+        </div>
+
+        <div style={{ flex: 1, overflowY: 'auto', padding: '8px' }}>
+          {items.length === 0 ? (
+            <div style={{ padding: '32px 14px', textAlign: 'center', fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
+              {result?.message || (id ? '输入关键词或直接点击「搜索」浏览已保存帖子' : '请先选择或初始化当前账号资料库')}
+            </div>
+          ) : (
+            items.map(item => (
+              <button
+                key={item.postId}
+                type="button"
+                className="xh-ext-flat-item"
+                aria-selected={item.postId === activeItem?.postId}
+                onClick={() => setSelectedPostId(item.postId)}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', fontSize: 12, color: 'var(--xh-text-muted)' }}>
+                  <span style={{ fontWeight: 600, color: 'var(--xh-text-primary)' }}>
+                    {item.authorHandle ? `@${item.authorHandle}` : `帖子 #${item.postId}`}
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    {item.bookmarkStatus === 'unread' && <span className="xh-status-dot" />}
+                    <span>
+                      {item.publishedDate ||
+                        (item.bookmarkStatus === 'read'
+                          ? '已读'
+                          : item.bookmarkStatus === 'archived'
+                            ? '已归档'
+                            : item.bookmarkStatus === 'unread'
+                              ? '未读'
+                              : '记录')}
+                    </span>
+                  </span>
+                </div>
+                <div style={{ fontSize: 13, color: 'var(--xh-text-secondary)', lineHeight: 1.48, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                  {item.text}
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+      </section>
+
+      <section style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+        {activeItem ? (
+          <>
+            <div style={{ height: 48, padding: '0 20px', borderBottom: '1px solid var(--xh-border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
+                {activeItem.bookmarkStatus === 'read'
+                  ? '已读收藏'
+                  : activeItem.bookmarkStatus === 'archived'
+                    ? '已归档收藏'
+                    : activeItem.bookmarkStatus === 'unread'
+                      ? '未读收藏'
+                      : '本地记录'}
+              </span>
+              {activeItem.postUrl && (
+                <a
+                  href={activeItem.postUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="xh-ext-link-btn"
+                  style={{ textDecoration: 'none' }}
+                >
+                  打开原帖 ↗
+                </a>
+              )}
+            </div>
+            <div style={{ flex: 1, padding: '22px 24px', fontSize: 14.5, lineHeight: 1.72, whiteSpace: 'pre-wrap' }}>
+              <div style={{ marginBottom: 14, fontSize: 13, color: 'var(--xh-text-muted)' }}>
+                <strong style={{ color: 'var(--xh-text-primary)' }}>
+                  {activeItem.authorHandle ? `@${activeItem.authorHandle}` : ''}
+                </strong>
+                {activeItem.publishedDate ? ` · ${activeItem.publishedDate}` : ''}
+              </div>
+              {activeItem.text}
+            </div>
+            <footer style={{ height: 42, padding: '0 20px', borderTop: '1px solid var(--xh-border)', background: 'var(--xh-sidebar)', display: 'flex', alignItems: 'center', fontSize: 12, color: 'var(--xh-text-muted)' }}>
+              {activeItem.bookmarkStatus ? '已保存到本机' : '本地记录'}
+            </footer>
+          </>
+        ) : (
+          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--xh-text-muted)', fontSize: 13 }}>
+            从左侧选择一条收藏阅读全文
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
