@@ -1,0 +1,592 @@
+import { pairingMenu } from './pairing-menu';
+import { saveReferenceToOriginPartition, updateStatus } from '../business/bookmarks';
+import { prepareReference } from '../business/reference-card';
+import { registerWindowHandlers } from '../../ipc/handlers/windows';
+import { createDesktopWindows } from '../core/windows/factory';
+import { createShortcuts } from '../core/shortcuts/binding';
+import { registerLifecycle } from './lifecycle';
+import { pairingDetail } from '../business/pairing';
+import { searchLibrary } from '../business/search';
+import { createRegistrar } from '../../ipc/register';
+import { Menu, Tray, app, dialog } from 'electron';
+import type { WebContents } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { desktopDataset, effectiveSelectedPartitionId, reconcileEffectivePartitionSwitch } from './library-state';
+import { testData } from './data-mode';
+import { buildTrayIcon } from '../core/tray/icon';
+import type {
+  PartitionSummary,
+  SearchBookmarkFilter,
+  SearchResultRow,
+  SearchScope,
+  SyntheticKnowledgeRecord,
+} from '@xh/contracts';
+import { LocalCoreService } from '@xh/data-service';
+import type { DesktopBootstrapState, ShortcutUpdateResult } from '../../ipc/registry';
+import { DEFAULT_DESKTOP_PREFERENCES, loadDesktopPreferences, preferenceWriter } from '../core/preferences/index';
+import type { StoredDesktopPreferences } from '../core/preferences/index';
+import { DEFAULT_IDLE_DESTROY_DELAY_MS } from '../core/windows/coordinator';
+
+export function startDesktop() {
+  const startupHr = process.hrtime.bigint();
+  const isMac = process.platform === 'darwin';
+  const isTestMode = !app.isPackaged && process.env.XHELPER_TEST_MODE === '1';
+  const demo = testData(isTestMode);
+  const disableBlurDismiss = isTestMode && process.env.XHELPER_DISABLE_BLUR_DISMISS === '1';
+  const initialDiagnosticsEnabled = process.env.XHELPER_ENABLE_DIAGNOSTICS === '1';
+  const testClockNowMs =
+    isTestMode && process.env.XHELPER_TEST_NOW_MS && Number.isFinite(Number(process.env.XHELPER_TEST_NOW_MS))
+      ? Number(process.env.XHELPER_TEST_NOW_MS)
+      : undefined;
+  const customIdleEvictMs =
+    isTestMode && process.env.XHELPER_PALETTE_IDLE_DESTROY_MS &&
+    Number.isFinite(Number(process.env.XHELPER_PALETTE_IDLE_DESTROY_MS))
+      ? Number(process.env.XHELPER_PALETTE_IDLE_DESTROY_MS)
+      : DEFAULT_IDLE_DESTROY_DELAY_MS;
+
+  if (isTestMode && process.env.XHELPER_USER_DATA_DIR) {
+    app.setPath('userData', process.env.XHELPER_USER_DATA_DIR);
+  }
+
+  const gotSingleInstance = isTestMode ? true : app.requestSingleInstanceLock();
+  if (!gotSingleInstance) {
+    app.quit();
+    return;
+  }
+
+  const distDir = __dirname;
+  const localHtmlPath = join(distDir, 'index.html');
+  const preloadPath = join(distDir, 'preload.cjs');
+  const sqliteWorkerPath = join(
+    app.isPackaged ? join(process.resourcesPath, 'app.asar.unpacked') : distDir,
+    'core-sqlite-worker.cjs',
+  );
+  const disableLocalCore = isTestMode && process.env.XHELPER_DISABLE_LOCAL_CORE === '1';
+
+  let storedPrefs: StoredDesktopPreferences = { ...DEFAULT_DESKTOP_PREFERENCES };
+  const writePrefs = preferenceWriter(app.getPath('userData'), () => storedPrefs, prefs => { storedPrefs = prefs; });
+  let navigationSeq = 0;
+  let activeWorkbenchSection: 'library' | 'settings' = 'library';
+  let isQuittingApp = false;
+
+  let localCore: LocalCoreService | null = null;
+  let coreUnavailable = false;
+  let revision = 0;
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let coreLibrarySnapshot: {
+    hasSharedPartitions: boolean;
+    partitions: readonly PartitionSummary[];
+    records: readonly SyntheticKnowledgeRecord[];
+  } = {
+    hasSharedPartitions: false,
+    partitions: [],
+    records: [],
+  };
+  const syntheticBookmarkStatusOverrides = new Map<string, 'unread' | 'read' | 'archived'>();
+
+  let tray: Tray | null = null;
+  let lastEffectivePartitionId: string | null | undefined = undefined;
+  let reconcilingPartitionSwitch = false;
+
+  function nowMs(): number {
+    return Number(process.hrtime.bigint() - startupHr) / 1_000_000;
+  }
+
+  const windows = createDesktopWindows({
+    isMac, preloadPath, localHtmlPath, disableBlurDismiss, nowMs, customIdleEvictMs, initialDiagnosticsEnabled,
+    theme: () => storedPrefs.theme,
+    quitting: () => isQuittingApp,
+    onChange: () => { broadcastState(); refreshTrayMenu(); },
+  });
+  const { coordinator } = windows;
+  const shortcuts = createShortcuts(() => coordinator.summonPalette('global_shortcut', nowMs()));
+
+  async function refreshCoreLibrarySnapshot(): Promise<void> {
+    if (!localCore || !localCore.isReady()) return;
+    try {
+      const partitions = (await localCore.listPartitions()).filter(l => l.mode === 'SHARED_SQLITE')
+        .map(({ partitionId, displayHandle, displayName, footprintState, dailyDigestEnabled }) =>
+          ({ partitionId, displayHandle, displayName, footprintState, dailyDigestEnabled }));
+      const snap = { partitions, hasSharedPartitions: partitions.length > 0, records: [] };
+      revision++;
+      coreUnavailable = false;
+      coreLibrarySnapshot = snap;
+      // Auto-select single paired partition when previous selectedPartitionId does not exist in shared DB
+      if (
+        snap.hasSharedPartitions &&
+        snap.partitions.length === 1 &&
+        storedPrefs.selectedPartitionId !== snap.partitions[0]!.partitionId
+      ) {
+        await writePrefs(() => ({ selectedPartitionId: snap.partitions[0]!.partitionId }));
+      }
+    } catch {
+      coreUnavailable = true;
+    }
+  }
+
+  function getEffectiveDesktopDataset() {
+    return desktopDataset(coreUnavailable || !localCore?.isReady(), coreLibrarySnapshot.partitions, demo, syntheticBookmarkStatusOverrides);
+  }
+
+  function getEffectiveSelectedPartitionId(
+    datasetPartitions: readonly PartitionSummary[] = getEffectiveDesktopDataset().partitions,
+  ): string | null {
+    return effectiveSelectedPartitionId(datasetPartitions, storedPrefs.selectedPartitionId);
+  }
+
+  function syncEffectivePartitionSelection(
+    datasetPartitions: readonly PartitionSummary[] = getEffectiveDesktopDataset().partitions,
+  ): string | null {
+    const { effectivePartitionId, switched } = reconcileEffectivePartitionSwitch({
+      previousEffectivePartitionId: lastEffectivePartitionId,
+      partitions: datasetPartitions,
+      storedSelectedPartitionId: storedPrefs.selectedPartitionId,
+    });
+    lastEffectivePartitionId = effectivePartitionId;
+    if (switched && !reconcilingPartitionSwitch) {
+      reconcilingPartitionSwitch = true;
+      try {
+        coordinator.notifyPartitionSwitched(effectivePartitionId, { broadcast: false });
+      } finally {
+        reconcilingPartitionSwitch = false;
+      }
+    }
+    return effectivePartitionId;
+  }
+
+  /**
+   * Builds window-scoped bootstrap state so temporary `DT-01` reference card post content
+   * is NEVER sent to `windows.paletteWindow` or `windows.workbenchWindow` (`activeReferenceCard` is null there!).
+   */
+  function buildScopedBootstrapState(
+    targetSender: WebContents | null,
+    consumeEarlyBuffer = false,
+  ): DesktopBootstrapState {
+    const isReferenceSender =
+      !!targetSender &&
+      !!windows.referenceWindow &&
+      !windows.referenceWindow.isDestroyed() &&
+      targetSender === windows.referenceWindow.webContents;
+    const isPaletteSender =
+      !!targetSender &&
+      !!windows.paletteWindow &&
+      !windows.paletteWindow.isDestroyed() &&
+      targetSender === windows.paletteWindow.webContents;
+
+    let initialQueryBuffer = '';
+    if (isPaletteSender && consumeEarlyBuffer) {
+      initialQueryBuffer = windows.takeInput();
+    }
+
+    const dataset = getEffectiveDesktopDataset();
+    const selectedPartitionId = syncEffectivePartitionSelection(dataset.partitions);
+
+    return {
+      prefs: {
+        theme: storedPrefs.theme,
+        shortcut: shortcuts.active ?? storedPrefs.shortcut,
+        shortcutRegistered: shortcuts.registered,
+        shortcutError: shortcuts.error,
+        launchAtLogin: storedPrefs.launchAtLogin,
+        simulatedPairingState: storedPrefs.simulatedPairingState,
+      },
+      selectedPartitionId,
+      storageStatus: dataset.storageStatus,
+      partitions: dataset.partitions,
+      revision,
+      records: isReferenceSender ? [] : dataset.records,
+      activeReferenceSummary: coordinator.getActiveReferenceSummary(),
+      activeReferenceCard: isReferenceSender ? coordinator.getActiveReferenceCard() : null,
+      paletteSession: isPaletteSender
+        ? {
+            paletteInstanceId: windows.currentPaletteInstanceId,
+            wakeupNonce: coordinator.getWakeupNonce(),
+            initialQueryBuffer,
+          }
+        : null,
+      activeWorkbenchSection,
+      navigationSeq,
+      wakeupNonce: coordinator.getWakeupNonce(),
+      clockNowMs: testClockNowMs,
+      metrics: coordinator.getMetrics(),
+    };
+  }
+
+  function broadcastState() {
+    syncEffectivePartitionSelection();
+    for (const win of [windows.paletteWindow, windows.referenceWindow, windows.workbenchWindow]) {
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('xh:state', buildScopedBootstrapState(win.webContents, false));
+      }
+    }
+  }
+
+  /**
+   * Transactional shortcut registration:
+   * Registers the new accelerator FIRST before unregistering any previously working shortcut,
+   * so a failed/invalid rebind preserves the previous working shortcut 100% intact!
+   */
+  function refreshTrayMenu() {
+    if (!tray) return;
+    const activeSummary = coordinator.getActiveReferenceSummary();
+    const displayShortcut = shortcuts.active ?? `${storedPrefs.shortcut} · 未生效`;
+    const menu = Menu.buildFromTemplate([
+      {
+        label: `唤起快捷搜索浮窗 (${displayShortcut})`,
+        click: () => {
+          const entryTs = nowMs();
+          coordinator.summonPalette('tray_menu', entryTs);
+        },
+      },
+      {
+        label: '打开 X-Helper 桌面工作台',
+        click: () => {
+          navigationSeq++;
+          activeWorkbenchSection = 'library';
+          coordinator.openWorkbench();
+        },
+      },
+      {
+        label: activeSummary
+          ? `显示当前置顶参考卡 (@${activeSummary.sourceDisplayHandle})`
+          : '当前无置顶参考卡',
+        enabled: !!activeSummary,
+        click: () => {
+          const refWin = windows.referenceWindow;
+          if (refWin && !refWin.isDestroyed()) {
+            refWin.showInactive();
+          } else {
+            const activeCard = coordinator.getActiveReferenceCard();
+            if (activeCard) coordinator.pinReferenceCard(activeCard);
+          }
+        },
+      },
+      ...pairingMenu(() => localCore),
+      {
+        label: '快捷键与偏好设置…',
+        click: () => {
+          navigationSeq++;
+          activeWorkbenchSection = 'settings';
+          coordinator.openWorkbench();
+        },
+      },
+      { type: 'separator' },
+      {
+        label: '彻底退出 X-Helper（暂停网页共享收藏/足迹与全局浮窗）',
+        click: () => {
+          app.quit();
+        },
+      },
+    ]);
+    tray.setContextMenu(menu);
+  }
+
+  function registerSecureIpcHandlers() {
+    const handle = createRegistrar(localHtmlPath, () => ({
+      palette: windows.paletteWindow, reference: windows.referenceWindow, workbench: windows.workbenchWindow,
+    }));
+
+    function isFromPalette(event: Electron.IpcMainInvokeEvent): boolean {
+      return (
+        !!windows.paletteWindow &&
+        !windows.paletteWindow.isDestroyed() &&
+        event.sender === windows.paletteWindow.webContents
+      );
+    }
+
+    handle('xh:searchPartition', (_event, raw) => {
+      if (!localCore?.isReady() || coreUnavailable) throw new Error('CORE_UNAVAILABLE');
+      const { partitionId, querySeq, query, scope, bookmarkFilter } = raw as {
+        partitionId: string;
+        querySeq: number;
+        query: string;
+        scope?: SearchScope;
+        bookmarkFilter?: SearchBookmarkFilter;
+      };
+      const core = localCore;
+      return searchLibrary({ partitionId, querySeq, query, scope, bookmarkFilter, nowMs: testClockNowMs },
+        () => getEffectiveSelectedPartitionId(), input => core.searchPartition(input));
+    });
+
+    handle('xh:getBootstrapState', event => {
+      return buildScopedBootstrapState(event.sender, true);
+    });
+
+    handle('xh:selectPartition', async (event, partitionId: unknown) => {
+      if (partitionId !== null && !getEffectiveDesktopDataset().partitions.some(p => p.partitionId === partitionId)) {
+        throw new Error('INVALID_PARTITION');
+      }
+      const nextId = typeof partitionId === 'string' ? partitionId : null;
+      await writePrefs(() => ({
+        selectedPartitionId: nextId,
+      }));
+      syncEffectivePartitionSelection();
+      refreshTrayMenu();
+      broadcastState();
+      return buildScopedBootstrapState(event.sender);
+    });
+
+    handle('xh:setTheme', async (event, theme: unknown) => {
+      const nextTheme = theme === 'dark' ? 'dark' : 'light';
+      await writePrefs(() => ({
+        theme: nextTheme,
+      }));
+      broadcastState();
+      return buildScopedBootstrapState(event.sender);
+    });
+
+    handle('xh:setShortcut', async (event, shortcut: unknown): Promise<ShortcutUpdateResult> => {
+      if (typeof shortcut !== 'string' || !shortcut.trim()) {
+        return {
+          ok: false,
+          error: shortcuts.active
+            ? `请输入有效快捷键（已保留原可用快捷键 ${shortcuts.active}）`
+            : '请输入有效快捷键',
+          activeShortcut: shortcuts.active,
+          rolledBack: shortcuts.active !== null,
+          state: buildScopedBootstrapState(event.sender),
+        };
+      }
+      const trimmed = shortcut.trim();
+      const res = shortcuts.bind(trimmed);
+      if (res.ok && res.activeShortcut) {
+        await writePrefs(() => ({
+          shortcut: res.activeShortcut!,
+        }));
+      }
+      refreshTrayMenu();
+      broadcastState();
+      return {
+        ok: res.ok,
+        error: res.error,
+        activeShortcut: res.activeShortcut,
+        rolledBack: res.rolledBack,
+        state: buildScopedBootstrapState(event.sender),
+      };
+    });
+
+    handle('xh:toggleSimulatedPairing', async event => {
+      if (!demo) throw new Error('DEMO_DISABLED');
+      await writePrefs(prefs => ({
+        simulatedPairingState:
+          prefs.simulatedPairingState === 'unpaired_sample'
+            ? 'paired_simulated_idle'
+            : 'unpaired_sample',
+      }));
+      broadcastState();
+      return buildScopedBootstrapState(event.sender);
+    });
+
+    registerWindowHandlers(handle, coordinator, isFromPalette, buildScopedBootstrapState, nowMs, isTestMode);
+
+    handle('xh:pinReferenceCard', (event, row: unknown) => {
+      const finishOp = isFromPalette(event) ? coordinator.beginPaletteOperation() : null;
+      try {
+        if (!row || typeof row !== 'object' || !('postId' in row) || !('partitionId' in row)) {
+          throw new Error('INVALID_ROW');
+        }
+        const typedRow = row as SearchResultRow;
+        const dataset = getEffectiveDesktopDataset();
+        coordinator.pinReferenceCard(prepareReference(typedRow, getEffectiveSelectedPartitionId(dataset.partitions),
+          dataset.partitions));
+        return buildScopedBootstrapState(event.sender);
+      } finally {
+        finishOp?.();
+      }
+    });
+
+    handle('xh:updateBookmarkStatus', async (event, rawParams: unknown) => {
+      const finishOp = isFromPalette(event) ? coordinator.beginPaletteOperation() : null;
+      try {
+        if (!rawParams || typeof rawParams !== 'object') {
+          return { ok: false, error: '参数无效', state: buildScopedBootstrapState(event.sender) };
+        }
+        const { partitionId, postId, status } = rawParams as {
+          partitionId?: unknown;
+          postId?: unknown;
+          status?: unknown;
+        };
+        if (
+          typeof partitionId !== 'string' ||
+          typeof postId !== 'string' ||
+          (status !== 'unread' && status !== 'read' && status !== 'archived')
+        ) {
+          return { ok: false, error: '收藏状态参数无效', state: buildScopedBootstrapState(event.sender) };
+        }
+
+        if (partitionId !== getEffectiveSelectedPartitionId() || coreUnavailable) {
+          return { ok: false, error: '分区已切换或服务不可用', state: buildScopedBootstrapState(event.sender) };
+        }
+        if (localCore?.isReady() && coreLibrarySnapshot.hasSharedPartitions) {
+          const res = await updateStatus({
+            saveId: (rawParams as { saveId?: string }).saveId ?? '',
+            partitionId,
+            mutationId: `desk_${randomUUID()}`,
+            requestCreatedAtMs: Date.now(),
+            postId,
+            status,
+          }, () => getEffectiveSelectedPartitionId(), localCore);
+          if (!res.ok) {
+            return { ok: false, error: res.error, state: buildScopedBootstrapState(event.sender) };
+          }
+          await refreshCoreLibrarySnapshot();
+        } else if (getEffectiveDesktopDataset().storageStatus === 'unmigrated_sample') {
+          syntheticBookmarkStatusOverrides.set(`${partitionId}:${postId}`, status);
+        } else {
+          return { ok: false, error: '本地数据服务不可用，状态未更新', state: buildScopedBootstrapState(event.sender) };
+        }
+
+        broadcastState();
+        return { ok: true, state: buildScopedBootstrapState(event.sender) };
+      } finally {
+        finishOp?.();
+      }
+    });
+
+    handle('xh:closeReferenceCard', (event, cardId: unknown) => {
+      coordinator.closeReferenceCard(typeof cardId === 'string' ? cardId : undefined);
+      return buildScopedBootstrapState(event.sender);
+    });
+
+    handle('xh:saveReferenceCard', async (event, rawInput: unknown) => {
+      const { cardId, confirmCrossPartition } = (rawInput ?? {}) as {
+        cardId?: string;
+        confirmCrossPartition?: boolean;
+      };
+      const activeCard = coordinator.getActiveReferenceCard();
+      if (!activeCard || activeCard.cardId !== cardId) {
+        return {
+          ok: false,
+          error: '参考卡已关闭或已更新',
+          state: buildScopedBootstrapState(event.sender),
+        };
+      }
+      if (getEffectiveSelectedPartitionId() !== activeCard.sourcePartitionId && !confirmCrossPartition) {
+        return {
+          ok: false,
+          requiresConfirm: true,
+          savedHandle: activeCard.sourceDisplayHandle,
+          error: `该卡片来自 @${activeCard.sourceDisplayHandle}，请确认保存至 @${activeCard.sourceDisplayHandle} 的收藏`,
+          state: buildScopedBootstrapState(event.sender),
+        };
+      }
+      if (localCore?.isReady() && coreLibrarySnapshot.hasSharedPartitions) {
+        const res = await saveReferenceToOriginPartition(
+          {
+            sourcePartitionId: activeCard.sourcePartitionId,
+            row: activeCard.row,
+            mutationId: `desk_ref_${randomUUID()}`,
+            nowMs: Date.now(),
+          },
+          localCore,
+        );
+        if (!res.ok) {
+          return { ok: false, error: res.error, state: buildScopedBootstrapState(event.sender) };
+        }
+        await refreshCoreLibrarySnapshot();
+      } else if (getEffectiveDesktopDataset().storageStatus === 'unmigrated_sample') {
+        syntheticBookmarkStatusOverrides.set(`${activeCard.sourcePartitionId}:${activeCard.row.postId}`, 'unread');
+      } else {
+        return {
+          ok: false,
+          error: '本地数据服务不可用，未能保存',
+          state: buildScopedBootstrapState(event.sender),
+        };
+      }
+      broadcastState();
+      return {
+        ok: true,
+        savedHandle: activeCard.sourceDisplayHandle,
+        state: buildScopedBootstrapState(event.sender),
+      };
+    });
+
+    handle('xh:openWorkbenchSection', (event, section: unknown) => {
+      navigationSeq++;
+      activeWorkbenchSection = section === 'settings' ? 'settings' : 'library';
+      coordinator.openWorkbench();
+    });
+
+  }
+
+  registerLifecycle(async () => {
+    try { await ready(); }
+    catch {
+      isQuittingApp = true;
+      await localCore?.stop().catch(() => {});
+      localCore = null;
+      app.quit();
+    }
+  }, async () => {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    isQuittingApp = true;
+    coordinator.wipeAllEphemeralOnQuit();
+    shortcuts.release();
+    const core = localCore;
+    localCore = null;
+    await core?.stop();
+  });
+
+  async function ready() {
+    if (isMac) {
+      app.dock?.hide();
+    }
+
+    storedPrefs = await loadDesktopPreferences(app.getPath('userData'));
+
+    if (demo && !storedPrefs.selectedPartitionId) storedPrefs.selectedPartitionId = demo.PHASE1_SYNTHETIC_PARTITIONS[0]?.partitionId ?? null;
+    if (!disableLocalCore) {
+      const core = new LocalCoreService({
+        userDataDir: app.getPath('userData'),
+        guiReady: () => app.isReady() && !isQuittingApp,
+        approvePairing: async proposal => {
+          if (isTestMode && process.env.XHELPER_USER_DATA_DIR && process.env.XHELPER_TEST_APPROVE_PAIRING === '1') return true;
+          const { response } = await dialog.showMessageBox({
+            type: 'question', title: 'X-Helper', message: '允许此浏览器配置访问本机资料？',
+            detail: pairingDetail(proposal), buttons: ['拒绝', '确认配对'], cancelId: 0, defaultId: 0,
+          });
+          return response === 1;
+        },
+        clock: () => testClockNowMs ?? Date.now(),
+        onUnavailable: () => { coreUnavailable = true; broadcastState(); },
+        workerScriptPath: sqliteWorkerPath,
+        onDataChanged: () => {
+          if (refreshTimer) return;
+          refreshTimer = setTimeout(() => {
+            refreshTimer = undefined;
+            if (!isQuittingApp) void refreshCoreLibrarySnapshot().then(broadcastState);
+          }, 20);
+        },
+      });
+      localCore = core;
+      try {
+        await core.start();
+        await refreshCoreLibrarySnapshot();
+      } catch {
+        // Keep the workbench available even when the data directory cannot be opened.
+        coreUnavailable = true;
+        localCore = null;
+        await core.stop().catch(() => {});
+      }
+    }
+
+    lastEffectivePartitionId = getEffectiveSelectedPartitionId();
+    registerSecureIpcHandlers();
+    shortcuts.bind(storedPrefs.shortcut);
+
+    tray = new Tray(buildTrayIcon());
+    tray.setToolTip('X-Helper · 桌面助手');
+    refreshTrayMenu();
+
+    // Pre-warm hidden PaletteWindow unless explicitly disabled for 0-renderer cold rebuild testing
+    if (process.env.XHELPER_PREWARM_PALETTE_ON_START !== '0') {
+      windows.prewarm();
+    }
+    coordinator.recordColdStartReady(nowMs());
+
+    if (process.env.XHELPER_OPEN_WORKBENCH_ON_START !== '0') {
+      coordinator.openWorkbench();
+    }
+  }
+}

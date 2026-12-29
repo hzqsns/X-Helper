@@ -1,0 +1,47 @@
+import { useEffect, useRef, useState } from 'react';
+import type { PartitionSearchOutput, SearchBookmarkFilter, SearchScope } from '@xh/contracts';
+import type { XHelperDesktopBridge } from '../../ipc/registry';
+
+export interface LibrarySearchProps {
+  revision?: number;
+  search?: XHelperDesktopBridge['searchPartition'];
+}
+
+export function useLibrarySearch(
+  local: PartitionSearchOutput,
+  search: LibrarySearchProps['search'],
+  partitionId: string | null,
+  query: string,
+  revision: number,
+  options?: { scope?: SearchScope; bookmarkFilter?: SearchBookmarkFilter },
+) {
+  const scope = options?.scope;
+  const bookmarkFilter = options?.bookmarkFilter;
+  const seq = useRef(0);
+  const [response, setResponse] = useState<{ fullKey: string; viewKey: string; value: PartitionSearchOutput }>();
+  const viewKey = JSON.stringify([partitionId, query, scope ?? 'all', bookmarkFilter ?? 'all']);
+  const fullKey = JSON.stringify([partitionId, query, revision, scope ?? 'all', bookmarkFilter ?? 'all']);
+  useEffect(() => {
+    if (!search || !partitionId) return;
+    const querySeq = ++seq.current;
+    let active = true;
+    void search({
+      partitionId,
+      query,
+      querySeq,
+      ...(scope ? { scope } : {}),
+      ...(bookmarkFilter ? { bookmarkFilter } : {}),
+    }).then(value => {
+      if (active && querySeq === seq.current) setResponse({ fullKey, viewKey, value });
+    }, (error: unknown) => {
+      if (String(error).includes('STALE_CONTEXT')) return;
+      if (active) setResponse({ fullKey, viewKey, value: { status: 'core_unavailable', items: [], dailyDigest: [],
+        emptyReason: 'core_unavailable', commands: [], normalizedRepoQuery: null, selectedPartition: null } });
+    });
+    return () => { active = false; };
+  }, [search, partitionId, query, scope, bookmarkFilter, viewKey, fullKey]);
+  if (!search || !partitionId) return { ...local, loading: false };
+  if (response?.fullKey === fullKey) return { ...response.value, loading: false };
+  if (response?.viewKey === viewKey) return { ...response.value, loading: true };
+  return { ...local, loading: true, items: [], dailyDigest: [], emptyReason: null };
+}
