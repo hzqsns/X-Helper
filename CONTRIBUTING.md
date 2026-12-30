@@ -8,25 +8,23 @@
 
 ## 1. 分支策略（轻量 GitHub Flow）
 
-- **`main` 为唯一长期稳定主分支**：`main` 上的代码应始终保持 `pnpm check` 全绿、可构建。
-- **初期不设长期 `develop` 分支**：减少双人同步分支的额外心智负担。
-- **一事一分支**：每个独立功能、Bug 修复、重构或文档整理都从最新的 `main` 切出独立短生命周期分支。
-- **通过 Pull Request 合并**：禁止直接向 `main` 推送日常开发修改；功能完成后发起 PR，经同伴（或交叉检查）Review 通过后再合并回 `main`。
+- **`main` 是唯一长期稳定主分支。** 保持可构建、检查通过。禁止直接在主干开发、提交或推送。现阶段不设 `develop` 或 `release/*` 分支。
+- **一事一分支。** 独立任务按 §4.2 选择基线并创建短期分支。同一任务的后续修改和 PR 反馈继续使用原分支。
+- **通过 PR 合并。** 三类分支均须通过 CI 和同伴评审。`hotfix/*` 优先处理，限于必要修复和回归测试，PR 须写明受影响版本、影响范围、验证结果和回退方式。
 
 ---
 
 ## 2. 分支命名规范
 
-统一使用 `<类型>/<简短英文描述>`（全小写，单词用连字符 `-` 连接）：
+新任务分支只使用以下三种前缀。描述使用小写英文和数字，单词以连字符分隔。已有分支可保留原名直至任务结束。
 
 | 前缀 | 适用场景 | 项目实际命名示例 |
 | --- | --- | --- |
-| `feat/` | 新增用户功能或模块能力 | `feat/manual-bookmark`、`feat/browser-history` |
-| `fix/` | 修复功能缺陷、边界异常或焦点问题 | `fix/window-focus` |
-| `refactor/` | 不改变外部行为的内部结构优化 | `refactor/storage-core` |
-| `docs/` | 新增或修订架构、开发与使用文档 | `docs/development-guide` |
-| `test/` | 补充单元测试、故障注入或 E2E 用例 | `test/core-migration` |
-| `chore/` | 工程配置、脚本、模板或依赖维护 | `chore/project-setup` |
+| `feature/` | 新功能、计划内重构、文档、测试和工程维护 | `feature/manual-bookmark`、`feature/branch-policy` |
+| `fix/` | 普通缺陷修复，包括发布前发现的严重问题和已发布版本的非紧急修复 | `fix/window-focus`、`fix/migration-confirmation` |
+| `hotfix/` | 仅用于已发布版本中需要立即修复的问题 | `hotfix/partition-isolation` |
+
+例如，迁移确认问题在发布前发现，即使会阻断上线，也用 `fix/migration-confirmation`。若已发布版本出现跨账号写入，需要立即修复，才用 `hotfix/partition-isolation`。分支前缀和提交类型分开选择，两个分支上的修复都可按 §3 使用 `fix(storage)`。
 
 ---
 
@@ -74,6 +72,7 @@
    git clone https://github.com/hzqsns/X-Helper.git
    cd X-Helper
    ```
+   若 `main` 仍只有初始化文件，开发方案 C 相关任务时先按 §4.2 从 `origin/refactor/architecture-c` 建立任务分支，再安装依赖。
 2. 对齐团队统一的 Node.js（`22.22.1`）与 `pnpm`（`10.2.1`）版本：
    ```bash
    # 如安装了 nvm 或 fnm，直接读取仓库 .nvmrc
@@ -94,20 +93,32 @@
 
 > **提示**：如果你在 Windows 上开发，请先阅读 [`README.md` §3 跨平台支持现状](./README.md#3-跨平台支持现状)——目前 `LocalCoreService` 仅实现了 Unix Domain Socket（`core.sock`），尚未适配 Windows Named Pipe，开发共享 Core 联调前需先对齐分工或完成管道适配。
 
-### 4.2 每次开始新任务：获取最新 `main` 并创建功能分支
+### 4.2 开始新任务前选择基线并创建分支
 
-每次动手写新功能前，务必先切回 `main` 拉取远端最新代码，再新建分支：
+先运行 `git status --short --branch`。工作区有其他任务的未提交改动时，优先使用独立 worktree，避免将改动带入新任务。同步远程引用后，用 `git branch -a` 核对分支名是否已被占用。
+
+**日常开发和普通修复。** `feature/*` 和 `fix/*` 默认从最新 `origin/main` 创建，PR 指向 `main`。下文以调整过滤名单为例。
 
 ```bash
-# 1. 切换到 main 分支
-git checkout main
-
-# 2. 拉取远端最新 main（使用 --ff-only 防止意外产生本地分叉合并提交）
-git pull --ff-only origin main
-
-# 3. 基于最新 main 创建并切换到你的功能分支
-git checkout -b feat/manual-bookmark
+git fetch --no-tags origin
+git branch -a
+# 按任务类型选一条创建命令
+git switch --no-track -c feature/filter-handles origin/main
+# git switch --no-track -c fix/window-focus origin/main
+git status --short --branch
 ```
+
+若任务依赖尚未合入主干的代码，创建分支时用相应的远程依赖分支替换 `origin/main`，在 PR 中说明原因并以该依赖分支为目标。例如方案 C 合入前，依赖它的任务从 `origin/refactor/architecture-c` 创建，PR 指向 `refactor/architecture-c`。依赖合入主干后，新的独立任务恢复从 `origin/main` 开始。
+
+**已发布版本的紧急修复。** 先核对实际发布记录和修复时效。仅有版本标签或发布草稿不足以证明版本已经发布。从受影响版本对应的提交创建 `hotfix/*`，通过 PR 将修复合回 `main`。以下命令中的版本号仅作示例，请替换为已核实的发布标签。
+
+```bash
+git fetch origin tag v1.0.0
+git switch --no-track -c hotfix/partition-isolation refs/tags/v1.0.0
+git status --short --branch
+```
+
+如果 `main` 已包含尚未发布的变更，保持紧急补丁只含必要修复，单独验证补丁和合入主干后的兼容性。发布步骤见[构建与发布手册](./docs/BUILD-AND-RELEASE.md)。
 
 ### 4.3 本地开发与个人资料存放
 
@@ -156,13 +167,14 @@ git diff --cached --stat
 # 3. 按规范编写 Commit 信息
 git commit -m "feat(filter): refine handle normalization edge cases"
 
-# 4. 首次将本地功能分支推送到 GitHub 远端并建立跟踪
-git push -u origin feat/manual-bookmark
+# 4. 确认当前是本次 feature/*、fix/* 或 hotfix/* 分支后，首次推送并建立同名远程跟踪
+git branch --show-current
+git push -u origin HEAD
 ```
 
 ### 4.6 创建 Pull Request 与请求 Review
 
-1. 推送成功后，打开 GitHub 仓库页面，点击弹出的 **Compare & pull request**（或在 **Pull requests -> New pull request** 中选择 `base: main` <- `compare: feat/manual-bookmark`）。
+1. 推送成功后，点击 GitHub 的 **Compare & pull request**。按 §4.2 核对目标分支。默认合入 `main`，依赖未合入代码的日常任务先合入对应依赖分支。
 2. 按照自动加载的 PR 模板如实填写：
    - 关联的 Issue 编号
    - 修改内容与原因
@@ -172,10 +184,10 @@ git push -u origin feat/manual-bookmark
 
 ### 4.7 根据 Review 反馈继续修改
 
-收到 Review 意见需要补充修改时，**直接在原功能分支上继续提交并推送**，PR 会自动更新：
+收到 Review 意见需要补充修改时，**直接在原任务分支上继续提交并推送**，PR 会自动更新。
 
 ```bash
-# 确保当前仍在原功能分支
+# 确保当前仍在原任务分支
 git branch --show-current
 
 # 修改代码并通过检查后，暂存实际改动的文件并追加新的 Commit（以下路径为示例，请按实际修改文件调整）
@@ -187,17 +199,17 @@ git push
 
 ### 4.8 合并 PR、同步最新代码与清理旧分支
 
-PR 通过 Review 并在 GitHub 页面点击合并（推荐 **Squash and merge**）后，回到本地终端同步并清理：
+PR 通过 CI 和 Review 并在 GitHub 合入 `main` 后，可按需同步和清理。若合入的是依赖分支，请改为同步对应分支。
 
 ```bash
 # 1. 切回本地 main 分支
-git checkout main
+git switch main
 
 # 2. 拉取刚合并进远端 main 的最新代码
 git pull --ff-only origin main
 
-# 3. 删除本地已合并的功能分支
-git branch -d feat/manual-bookmark
+# 3. 删除本地已合并的任务分支
+git branch -d feature/filter-handles
 
 # 4. 同步清理本地记录的已删除远端分支引用
 git fetch --prune
@@ -207,7 +219,7 @@ git fetch --prune
 
 ### 4.9 安全处理代码冲突（Conflict Resolution）
 
-当你在自己的分支开发期间，同伴已经向 `main` 合并了其他 PR，导致你的 PR 提示冲突时，按以下安全步骤解决：
+当 `feature/*` 或 `fix/*` 的 PR 出现冲突时，按以下步骤同步。下例以 `main` 为目标，依赖其他分支时替换对应的远程引用。若紧急修复与主干发生冲突，保留原补丁分支，从最新 `origin/main` 新建 `fix/*` 分支单独适配修复并提交 PR，避免把未发布改动引入补丁。
 
 ```bash
 # 1. 确保当前工作区干净（没有未提交的一半改动）
@@ -216,8 +228,8 @@ git status
 # 2. 拉取远端最新引用（不直接改动当前分支）
 git fetch origin
 
-# 3. 在你的功能分支上合并最新 origin/main（对新手最安全，无需 force push）
-git checkout feat/manual-bookmark
+# 3. 在自己的任务分支上合并最新 origin/main
+git switch feature/filter-handles
 git merge origin/main
 ```
 
