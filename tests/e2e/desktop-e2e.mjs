@@ -294,8 +294,15 @@ try {
     await new Promise(r => setTimeout(r, 80));
     await workbench.screenshot({ path: join(outDir, 'desktop-workbench-dark.png') });
     await workbench.evaluate(() => window.xhelperDesktop.summonPalette('workbench_ui'));
-    await new Promise(r => setTimeout(r, 120));
+    // A slow workbench screenshot can outlast the hidden palette's 650 ms idle timer.
+    palette = await findWin('palette');
+    await palette.waitForFunction(
+      () => document.hasFocus() && document.activeElement?.matches('[data-xh-search-input]'),
+      null, { timeout: 3000 },
+    );
     await palette.screenshot({ path: join(outDir, 'desktop-palette-dark.png') });
+    const beforeBlur = await workbench.evaluate(() => window.xhelperDesktop.getDiagnosticsMetrics());
+    assert.equal(beforeBlur.paletteWindowVisible, true);
 
     await app.evaluate(({ BrowserWindow }) => {
       const wb = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('window=workbench'));
@@ -316,13 +323,13 @@ try {
       'Real blur dismiss MUST keep ReferenceWindow visible!',
     );
 
-    // 7. Wait > 650ms for controllable idle eviction to destroy hidden PaletteWindow, then summon & verify rebuild + early keystroke!
-    await new Promise(r => setTimeout(r, 780));
+    // 7. Check exactly one idle eviction of the window that just lost focus.
+    if (!palette.isClosed()) await palette.waitForEvent('close', { timeout: 3000 });
     const metricsAfterEvict = await workbench.evaluate(() =>
       window.xhelperDesktop.getDiagnosticsMetrics(),
     );
     assert.equal(metricsAfterEvict.paletteRendererAlive, false, 'Idle PaletteWindow renderer must be evicted');
-    assert.equal(metricsAfterEvict.idleEvictionCount, 1);
+    assert.equal(metricsAfterEvict.idleEvictionCount, beforeBlur.idleEvictionCount + 1);
 
     // Summon after destroy -> creates new PaletteWindow instanceId & preserves early keystroke typed during load!
     await app.evaluate(({ app: electronApp }) => {
