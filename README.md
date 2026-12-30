@@ -2,6 +2,8 @@
 
 面向桌面端深度 X 读者的**本地阅读降噪与跨应用知识找回工具**。
 
+第一次参与开发？先看[置顶任务索引 #9](https://github.com/hzqsns/X-Helper/issues/9)，再按[协作上手指南](./docs/COLLABORATION.md)选择基线、运行检查并提交第一个 PR。
+
 > [!WARNING]
 > **开发状态**　扩展独立保存、双向迁移、桌面离线检索和断连提示已在隔离 Chrome 与 Electron 中使用合成数据验证。真实 X 页面、人工授权与日常资料库仍待验收。详见[方案 C 实施与验证](./docs/planning/IMPLEMENTATION.md)。
 
