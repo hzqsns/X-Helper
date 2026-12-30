@@ -1,0 +1,43 @@
+name: CI
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*'] # The release workflow calls this same gate.
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: checks-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/project
+      - name: Architecture, types, lint, desktop, Vitest and WXT
+        run: |
+          mkdir -p test-results
+          set -o pipefail
+          pnpm check 2>&1 | tee test-results/check.log
+          node scripts/packaging/extension.mjs
+      - run: pnpm exec playwright-core install --with-deps chromium
+      - name: Offline extension and IndexedDB
+        run: |
+          set -o pipefail
+          pnpm test:extension 2>&1 | tee test-results/extension.log
+          pnpm test:idb 2>&1 | tee test-results/idb.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: failures-ci-${{ github.run_attempt }}
+          retention-days: 3
+          path: |
+            test-results/*.png
+            test-results/*.log

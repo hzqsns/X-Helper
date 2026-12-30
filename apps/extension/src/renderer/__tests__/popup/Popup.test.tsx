@@ -1,0 +1,296 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRoot } from 'react-dom/client';
+import { act } from 'react';
+import type { LibraryReply, LibraryRequest } from '../../../messaging/registry';
+import { Popup } from '../../popup/Popup';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+interface MockEnvState {
+  viewer: string | null;
+  tabId: number;
+  post: { postId: string; authorHandle: string; text: string } | null;
+  listReply: LibraryReply;
+  createReply: LibraryReply;
+  saveHandler: (req: LibraryRequest) => LibraryReply | Promise<LibraryReply>;
+  requests: LibraryRequest[];
+}
+
+function installChromeMock(env: MockEnvState) {
+  (globalThis as unknown as { chrome: unknown }).chrome = {
+    runtime: {
+      getURL: (page: string) => `chrome-extension://testext/${page}`,
+      sendMessage: vi.fn(async (msg: unknown) => {
+        const req = msg as LibraryRequest;
+        if (req?.type === 'library') {
+          env.requests.push(req);
+          if (req.action === 'list') return env.listReply;
+          if (req.action === 'create') return env.createReply;
+          if (req.action === 'save') return await env.saveHandler(req);
+        }
+        return { ok: false, message: 'unsupported' };
+      }),
+    },
+    storage: {
+      local: {
+        get: vi.fn(async () => ({})),
+      },
+    },
+    tabs: {
+      query: vi.fn(async () => [{ id: env.tabId, url: 'https://x.com/mori/status/1234' }]),
+      sendMessage: vi.fn(async (_tabId: number, msg: { type?: string; viewer?: string }) => {
+        if (msg.type === 'filter.viewer') return env.viewer;
+        if (msg.type === 'library.snapshot') {
+          if (!env.viewer || msg.viewer !== env.viewer) return null;
+          return env.post;
+        }
+        if (msg.type === 'filter.visibility') return { showing: false, count: 0 };
+        return null;
+      }),
+      create: vi.fn(async () => ({})),
+    },
+  };
+}
+
+async function flush() {
+  for (let i = 0; i < 4; i++) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+afterEach(() => {
+  document.body.replaceChildren();
+  vi.restoreAllMocks();
+});
+
+describe('Popup quickSaveCurrentPost partition safety & reconciliation truth (P1-01 & P1-02)', () => {
+  let env: MockEnvState;
+
+  beforeEach(() => {
+    env = {
+      viewer: 'alice',
+      tabId: 11,
+      post: { postId: '1234', authorHandle: 'mori', text: 'Local bridge post' },
+      listReply: { ok: true, message: 'ok', partitions: [] },
+      createReply: {
+        ok: true,
+        createdPartitionId: 'part_01alice_created01',
+        message: 'created',
+        partitions: [{ partitionId: 'part_01alice_created01', displayHandle: 'alice', mode: 'EXT_IDB' }],
+      },
+      saveHandler: req => ({
+        ok: true,
+        saveOutcome: 'saved_current',
+        savedPostId: req.expectedPostId ?? '1234',
+        message: '已保存到本机',
+      }),
+      requests: [],
+    };
+    installChromeMock(env);
+  });
+
+  it('never creates a new partition when listing partitions fails (P1-01)', async () => {
+    env.listReply = { ok: false, message: '本机资料库打开失败' };
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<Popup />);
+    });
+    await flush();
+
+    env.requests.length = 0;
+    const saveBtn = [...container.querySelectorAll('button')].find(b => b.textContent === '保存当前原帖')!;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flush();
+
+    expect(env.requests.map(r => r.action)).toEqual(['list']);
+    expect(saveBtn.textContent).toBe('保存当前原帖');
+    expect(container.textContent).toContain('本机资料库打开失败');
+
+    await act(async () => root.unmount());
+  });
+
+  it('creates and uses createdPartitionId when zero partitions exist, and saves directly when unique (P1-01)', async () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<Popup />);
+    });
+    await flush();
+
+    env.requests.length = 0;
+    const saveBtn = [...container.querySelectorAll('button')].find(b => b.textContent === '保存当前原帖')!;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flush();
+
+    expect(env.requests.map(r => r.action)).toEqual(['list', 'create', 'save']);
+    expect(env.requests[2]?.partitionId).toBe('part_01alice_created01');
+    expect(saveBtn.textContent).toBe('已保存到本机');
+
+    await act(async () => root.unmount());
+  });
+
+  it('requires explicit partition selection on multiple same-handle partitions regardless of order, supports cancel, and aborts on account/post switch (P1-01)', async () => {
+    const part1 = { partitionId: 'part_01alice_aaaa1111', displayHandle: 'alice', mode: 'EXT_IDB' };
+    const part2 = { partitionId: 'part_02alice_bbbb2222', displayHandle: 'alice', mode: 'SHARED_SQLITE' };
+    // Test swapped order as well
+    env.listReply = { ok: true, message: 'ok', partitions: [part2, part1] };
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<Popup />);
+    });
+    await flush();
+
+    env.requests.length = 0;
+    const saveBtn = [...container.querySelectorAll('button')].find(b => b.textContent === '保存当前原帖')!;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flush();
+
+    // Must NOT guess or write before explicit selection!
+    expect(env.requests.filter(r => r.action === 'save')).toHaveLength(0);
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="选择目标资料库"]')!;
+    expect(select).toBeTruthy();
+    expect(select.textContent).toContain('尾号 bbbb2222');
+    expect(select.textContent).toContain('尾号 aaaa1111');
+
+    // 1. Cancel writes 0 records
+    const cancelBtn = [...container.querySelectorAll('button')].find(b => b.textContent === '取消')!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    await flush();
+    expect(container.querySelector('select[aria-label="选择目标资料库"]')).toBeNull();
+    expect(env.requests.filter(r => r.action === 'save')).toHaveLength(0);
+
+    // 2. Re-open selector, select the second option (part1), and confirm -> writes ONLY to part1
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flush();
+    const selectAgain = container.querySelector<HTMLSelectElement>('select[aria-label="选择目标资料库"]')!;
+    await act(async () => {
+      selectAgain.value = part1.partitionId;
+      selectAgain.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const confirmBtn = [...container.querySelectorAll('button')].find(b => b.textContent === '确认保存')!;
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await flush();
+
+    const saves = env.requests.filter(r => r.action === 'save');
+    expect(saves).toHaveLength(1);
+    expect(saves[0]?.partitionId).toBe('part_01alice_aaaa1111');
+    expect(saveBtn.textContent).toBe('已保存到本机');
+
+    // 3. Re-open selector, switch post before confirming -> aborts with 0 new writes!
+    env.requests.length = 0;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flush();
+    const selectThird = container.querySelector<HTMLSelectElement>('select[aria-label="选择目标资料库"]')!;
+    await act(async () => {
+      selectThird.value = part2.partitionId;
+      selectThird.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    env.post = { postId: '9999', authorHandle: 'bob', text: 'Switched post' };
+    const confirmThird = [...container.querySelectorAll('button')].find(b => b.textContent === '确认保存')!;
+    await act(async () => {
+      confirmThird.click();
+    });
+    await flush();
+    expect(env.requests.filter(r => r.action === 'save')).toHaveLength(0);
+    expect(container.textContent).toContain('原帖已变化');
+
+    await act(async () => root.unmount());
+  });
+
+  it('never marks current post as saved when save response only reconciled an old mutation or was superseded (P1-02)', async () => {
+    env.listReply = {
+      ok: true,
+      message: 'ok',
+      partitions: [{ partitionId: 'part_shared_0001', displayHandle: 'alice', mode: 'SHARED_SQLITE' }],
+    };
+    let attempt = 0;
+    env.saveHandler = () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return {
+          ok: false,
+          saveOutcome: 'reconciled_not_found',
+          message: '暂未查到上次请求，当前原帖尚未保存，请再次点击保存',
+        };
+      }
+      if (attempt === 2) {
+        return {
+          ok: false,
+          saveOutcome: 'reconciled_applied',
+          reconciledPostId: '1001',
+          message: '已核对上次保存请求；当前原帖本次未重新写入，如需保存本帖请再次点击',
+        };
+      }
+      return {
+        ok: true,
+        saveOutcome: 'saved_current',
+        savedPostId: '1234',
+        message: '已保存到本机',
+      };
+    };
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<Popup />);
+    });
+    await flush();
+
+    const getSaveBtn = () =>
+      [...container.querySelectorAll('button')].find(b =>
+        b.textContent === '保存当前原帖' || b.textContent === '已保存到本机',
+      )!;
+
+    // Attempt 1: reconciled_not_found -> button MUST remain "保存当前原帖"
+    await act(async () => {
+      getSaveBtn().click();
+    });
+    await flush();
+    expect(getSaveBtn().textContent).toBe('保存当前原帖');
+    expect(container.textContent).toContain('尚未保存');
+
+    // Attempt 2: reconciled_applied for post 1001 while viewing 1234 -> button MUST remain "保存当前原帖"
+    await act(async () => {
+      getSaveBtn().click();
+    });
+    await flush();
+    expect(getSaveBtn().textContent).toBe('保存当前原帖');
+
+    // Attempt 3: real save of current post 1234 -> button transitions to "已保存到本机"
+    await act(async () => {
+      getSaveBtn().click();
+    });
+    await flush();
+    expect(getSaveBtn().textContent).toBe('已保存到本机');
+
+    await act(async () => root.unmount());
+  });
+});

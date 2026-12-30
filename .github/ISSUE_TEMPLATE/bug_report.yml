@@ -1,0 +1,93 @@
+name: Bug 报告
+description: 反馈 Chrome 扩展、Electron 桌面端或本地共享 SQLite Core 的功能异常与焦点/状态问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！提交前请确认**已移除所有个人隐私信息**（如真实 X 账号列表、Cookie/Token、本机 `/Users/` 或 `/Volumes/` 绝对路径）。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简明扼要地说明发生了什么异常。
+      placeholder: 例如：在 macOS 全屏 VS Code 中按快捷键收起搜索窗后，焦点未归还给原编辑器窗口。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: 出现问题的端 / 模块
+      options:
+        - Chrome 扩展（首页过滤 / 遮罩 / Popup）
+        - Electron 桌面端（搜索浮窗 / 临时参考卡 / 工作台 / 快捷键）
+        - 本地共享存储（Local Core / SQLite / 冻结迁移）
+        - Native Host 双端通信（xh-native-host / Socket）
+        - 构建、测试或开发环境
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序列出稳定触发该问题的最小步骤。
+      value: |
+        1. 启动 ...
+        2. 执行操作 ...
+        3. 观察到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+      description: 按照产品或架构规格，原本应该发生什么？
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 实际上发生了什么（含界面报错文案或错误码，如 CORE_UNAVAILABLE / STALE_CONTEXT 等）？
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统
+      placeholder: 例如：macOS 15.3 (Apple Silicon) / Windows 11 24H2 / Ubuntu 24.04
+    validations:
+      required: true
+
+  - type: input
+    id: browser
+    attributes:
+      label: 浏览器版本
+      description: 如仅涉及桌面端离线运行可填“未启动浏览器”。
+      placeholder: 例如：Chrome 156.0.x
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本与运行模式
+      description: 注明版本号/Commit 及当前处于独立扩展模式（EXT_IDB）还是共享本地库模式（SHARED_SQLITE）。
+      placeholder: 例如：0.1.0 (main @ abc1234) · SHARED_SQLITE 模式
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 截图及脱敏日志
+      description: 可粘贴控制台报错、脱敏后的诊断摘要或拖拽上传界面截图（请用 @example / <PROJECT_ROOT> 替换真实账号与本机路径）。
+    validations:
+      required: false

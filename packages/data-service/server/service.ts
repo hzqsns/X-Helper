@@ -1,0 +1,690 @@
+// Local Core Service hosted inside Electron Main process (ADR-009):
+// - Acquires exclusive `core.lock` + spawns dedicated `core-sqlite-worker.cjs` Worker thread
+// - Listens on private `core.sock` (0600 permissions; auto-shortens path when userData > 90 bytes for macOS 104B sun_path limit)
+// - Enforces `(pairingId, partitionId, sessionEpoch, authRev)` & 6-action capabilities on all Native Host socket frames
+
+import { createHash, randomUUID } from 'node:crypto';
+import { chmod, mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
+import { createConnection, createServer } from 'node:net';
+import type { Server, Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
+import type {
+  AuthRequestToken,
+  AuthorityLedgerRecord,
+  BookmarkDeleteInput,
+  BookmarkUpdateStateInput,
+  BookmarkUpsertInput,
+  FootprintControlInput,
+  FootprintRecordInput,
+  PairingCapability,
+  PairingGrant,
+  PartitionMigrationBundle,
+  SearchPartitionInput,
+  SearchPartitionResult,
+  StorageResult,
+  StoredBookmarkRecord,
+  StoredReminderRecord,
+  TimelineImportBatchInput,
+} from '@xh/contracts';
+import type { MediaStoreInput, WorkerResponseEnvelope } from '../engine/models';
+
+import { dispatchSocketRpc } from './dispatcher';
+import { handlePeerConnection } from './socket-server';
+import { ALL_PAIRING_CAPABILITIES, isValidPartitionId } from '@xh/contracts';
+import { handleOf } from '@xh/domain';
+
+export interface PairingProposal {
+  incomingStableAccountId?: string | null;
+  existing?: Pick<AuthorityLedgerRecord, 'displayHandle' | 'mode'>;
+  profileLabel: string;
+  incomingHandle: string;
+  requestedPartitionId: string;
+  capabilities: readonly PairingCapability[];
+}
+
+export interface CoreEndpointManifest {
+  socketPath: string;
+  pid: number;
+  startedAtMs: number;
+}
+
+export interface SocketRpcRequest {
+  reqId: string;
+  op: string;
+  auth?: AuthRequestToken;
+  payload?: unknown;
+}
+
+export interface SocketRpcResponse {
+  reqId: string;
+  ok: boolean;
+  code?: string;
+  error?: string;
+  data?: unknown;
+}
+
+export interface LocalCoreServiceOptions {
+  userDataDir: string;
+  workerScriptPath: string;
+  approvePairing?: (proposal: PairingProposal) => Promise<boolean>;
+  workerCallTimeoutMs?: number;
+  clock?: () => number;
+  onUnavailable?: () => void;
+  guiReady?: () => boolean;
+  customMediaDir?: string;
+  onDataChanged?: () => void;
+}
+
+function resolveSafeSocketPath(userDataDir: string): string {
+  const candidate = join(userDataDir, 'core.sock');
+  // macOS sockaddr_un.sun_path max length is 104 bytes (103 ASCII chars + NUL)
+  if (Buffer.byteLength(candidate, 'utf8') <= 96) {
+    return candidate;
+  }
+  const hash = createHash('sha256').update(userDataDir, 'utf8').digest('hex').slice(0, 14);
+  return join(tmpdir(), `xh-core-${hash}`, 'core.sock');
+}
+
+function isSocketAlive(socketPath: string, timeoutMs = 250): Promise<boolean> {
+  return new Promise(resolve => {
+    const client = createConnection(socketPath);
+    const timer = setTimeout(() => {
+      client.destroy();
+      resolve(false);
+    }, timeoutMs);
+    client.once('connect', () => {
+      clearTimeout(timer);
+      client.end();
+      resolve(true);
+    });
+    client.once('error', () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
+}
+
+async function ownerMayBeStarting(path: string) {
+  if (Date.now() - (await stat(path)).mtimeMs >= 30_000) return false;
+  const raw = await readFile(path, 'utf8');
+  let pid: number | null = null;
+  try { pid = JSON.parse(raw)?.pid; } catch { /* A writer may not have finished writing the PID yet. */ }
+  if (pid && Number.isSafeInteger(pid) && pid > 0) {
+    try {
+      process.kill(pid, 0); // Existence probe, no signal is delivered.
+      return true;
+    } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
+  }
+  return Date.now() - (await stat(path)).mtimeMs < 30000;
+}
+
+export class LocalCoreService {
+  readonly userDataDir: string;
+  readonly dbPath: string;
+  readonly mediaDir: string;
+  readonly lockPath: string;
+  readonly endpointManifestPath: string;
+  readonly socketPath: string;
+
+  private readonly workerScriptPath: string;
+  private readonly onDataChanged?: () => void;
+  private lockHandle: FileHandle | null = null;
+  private worker: Worker | null = null;
+  private server: Server | null = null;
+  private readonly peers = new Set<Socket>();
+  private reqSeq = 0;
+  private readonly pendingWorkerCalls = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void }
+  >();
+  private started = false;
+  private restartAttempts = 0;
+  private restarting?: Promise<void>;
+
+  private async recoverWorker() {
+    while (this.started && !this.worker && this.restartAttempts < 2) {
+      const delay = 100 * 2 ** this.restartAttempts++;
+      await new Promise(resolve => setTimeout(resolve, delay));
+      if (!this.started) return;
+      try {
+        await this.spawnSqliteWorker();
+        if (this.started) this.notifyChange();
+        return;
+      } catch {
+        // Retain socket and lock, refuse calls until ready.
+      }
+    }
+  }
+
+  private runtimeInfo: {
+    nodeVersion: string;
+    electronVersion: string | null;
+    sqliteVersion: string;
+  } | null = null;
+
+  constructor(private readonly options: LocalCoreServiceOptions) {
+    this.userDataDir = options.userDataDir;
+    this.workerScriptPath = options.workerScriptPath;
+    this.onDataChanged = options.onDataChanged;
+    this.dbPath = join(options.userDataDir, 'core.sqlite');
+    this.mediaDir = options.customMediaDir ?? join(options.userDataDir, 'media');
+    this.lockPath = join(options.userDataDir, 'core.lock');
+    this.endpointManifestPath = join(options.userDataDir, 'core-endpoint.json');
+    this.socketPath = resolveSafeSocketPath(options.userDataDir);
+  }
+
+  isReady(): boolean {
+    return this.started && this.worker !== null && this.server !== null;
+  }
+
+  getRuntimeInfo() {
+    return this.runtimeInfo;
+  }
+
+  async start(): Promise<void> {
+    if (this.stopping) await this.stopping;
+    if (this.started) {
+      if (this.worker || this.restarting) return;
+      await this.stop();
+    }
+    this.restartAttempts = 0;
+    await mkdir(this.userDataDir, { recursive: true, mode: 0o700 });
+    await mkdir(join(this.socketPath, '..'), { recursive: true, mode: 0o700 });
+
+    // 1. Acquire exclusive `core.lock` (detecting live contender vs stale crash file)
+    try {
+      this.lockHandle = await open(this.lockPath, 'wx', 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        const before = await stat(this.lockPath);
+        if (await ownerMayBeStarting(this.lockPath) || await isSocketAlive(this.socketPath) ||
+            (await stat(this.lockPath)).ino !== before.ino) {
+          throw new Error(
+            'CORE_LOCK_CONFLICT: Another active LocalCoreService already holds core.lock',
+            { cause: err },
+          );
+        }
+        // Stale crash lockfile whose socket is dead -> safe to reclaim; SQLite EXCLUSIVE lock provides 2nd kernel barrier!
+        await rm(this.lockPath, { force: true });
+        this.lockHandle = await open(this.lockPath, 'wx', 0o600);
+      } else {
+        throw err;
+      }
+    }
+    try {
+      await this.lockHandle.writeFile(
+        JSON.stringify({ pid: process.pid, token: randomUUID(), startedAtMs: Date.now() }) + '\n',
+        'utf8',
+      );
+      await this.spawnSqliteWorker();
+      await this.startUnixSocketServer();
+      const manifest: CoreEndpointManifest = {
+        socketPath: this.socketPath,
+        pid: process.pid,
+        startedAtMs: Date.now(),
+      };
+      await writeFile(this.endpointManifestPath, JSON.stringify(manifest, null, 2) + '\n', {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      this.started = true;
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
+  }
+
+  private spawnSqliteWorker(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const w = new Worker(this.workerScriptPath, {
+        workerData: { dbPath: this.dbPath, mediaDir: this.mediaDir },
+      });
+      let settled = false;
+      const deadline = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        void w.terminate();
+        reject(new Error('CORE_WORKER_INIT_TIMEOUT'));
+      }, 15000);
+
+      w.on('message', (msg: unknown) => {
+        if (!msg || typeof msg !== 'object') return;
+        const m = msg as { type?: string; runtime?: LocalCoreService['runtimeInfo']; error?: string } & Partial<WorkerResponseEnvelope>;
+        if (m.type === 'ready') {
+          if (settled) return;
+          clearTimeout(deadline);
+          this.runtimeInfo = m.runtime ?? null;
+          this.worker = w;
+          settled = true;
+          resolve();
+          return;
+        }
+        if (m.type === 'init_error') {
+          if (settled) return;
+          clearTimeout(deadline);
+          settled = true;
+          void w.terminate();
+          reject(new Error(m.error ?? 'CORE_WORKER_INIT_FAILED'));
+          return;
+        }
+        if (typeof m.id === 'number') {
+          const pending = this.pendingWorkerCalls.get(m.id);
+          if (!pending) return;
+          this.pendingWorkerCalls.delete(m.id);
+          if (m.ok) {
+            pending.resolve(m.result);
+          } else {
+            pending.reject(new Error(m.error ?? 'WORKER_CALL_FAILED'));
+          }
+        }
+      });
+
+      w.once('error', err => {
+        clearTimeout(deadline);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+        if (this.worker !== w) return;
+        for (const p of this.pendingWorkerCalls.values()) p.reject(new Error('TIMEOUT_UNCONFIRMED', { cause: err }));
+        this.pendingWorkerCalls.clear();
+      });
+
+      w.once('exit', code => {
+        clearTimeout(deadline);
+        if (!settled) {
+          settled = true;
+          reject(new Error(`SQLite Worker exited during startup with code ${code}`));
+        }
+        if (this.worker !== w && this.started) return;
+        for (const p of this.pendingWorkerCalls.values()) p.reject(new Error('TIMEOUT_UNCONFIRMED'));
+        this.pendingWorkerCalls.clear();
+        if (this.worker === w) {
+          this.worker = null;
+          if (this.started) {
+            this.options.onUnavailable?.();
+            this.restarting = this.recoverWorker().finally(() => { this.restarting = undefined; });
+          }
+        }
+      });
+    });
+  }
+
+  private async startUnixSocketServer(): Promise<void> {
+    await rm(this.socketPath, { force: true });
+    await new Promise<void>((resolve, reject) => {
+      const srv = createServer(socket => handlePeerConnection(socket, this.peers, req => dispatchSocketRpc(this, req)));
+      srv.once('error', reject);
+      srv.listen(this.socketPath, async () => {
+        srv.removeListener('error', reject);
+        try {
+          await chmod(this.socketPath, 0o600);
+          this.server = srv;
+          resolve();
+        } catch (err) {
+          srv.close();
+          reject(err);
+        }
+      });
+    });
+  }
+
+  private callWorker<T>(method: string, params: unknown[]): Promise<T> {
+    if (!this.worker) {
+      return Promise.reject(new Error('CORE_UNAVAILABLE'));
+    }
+    return this.callWorkerOn(this.worker, method, params) as Promise<T>;
+  }
+
+
+  getAuthorityState(partitionId: string) {
+    return this.callWorker<AuthorityLedgerRecord | null>('getAuthorityState', [partitionId]);
+  }
+
+  listPartitions() {
+    return this.callWorker<AuthorityLedgerRecord[]>('listPartitions', []);
+  }
+
+  ensurePartition(input: {
+    partitionId: string;
+    displayHandle: string;
+    displayName?: string;
+    stableAccountId?: string | null;
+    mode?: 'EXT_IDB' | 'SHARED_SQLITE';
+    authorityEpoch?: number;
+    footprintState?: 'off' | 'active' | 'paused';
+    dailyDigestEnabled?: boolean;
+    nowMs?: number;
+  }) {
+    return this.callWorker<AuthorityLedgerRecord>('ensurePartition', [input]);
+  }
+
+  pairProfile(input: {
+    pairingId?: string;
+    profileLabel: string;
+    incomingHandle: string;
+    incomingStableAccountId?: string | null;
+    explicitConfirmPartitionId?: string | null;
+    requestedPartitionId?: string;
+    confirmedMode?: AuthorityLedgerRecord['mode'] | null;
+    capabilities?: readonly PairingCapability[];
+    nowMs?: number;
+  }) {
+    return this.callWorker<
+      | { ok: true; grant: PairingGrant; ledger: AuthorityLedgerRecord }
+      | { ok: false; code: 'CONFIRMATION_REQUIRED' | 'INVALID_INPUT'; candidatePartitionId?: string; error: string }
+    >('pairProfile', [input]);
+  }
+
+  listPairings() {
+    return this.callWorker<PairingGrant[]>('listPairings', []);
+  }
+
+  async cancelUncommitted(partitionId: string, migrationId: string) {
+    const cancelled = await this.callWorker<boolean>('cancelUncommitted', [partitionId, migrationId]);
+    if (cancelled) this.notifyChange();
+    return cancelled;
+  }
+
+  revokePairing(pairingId: string, nowMs?: number) {
+    return this.callWorker<{ ok: boolean }>('revokePairing', [pairingId, nowMs]).then(result => {
+      if (result.ok) this.notifyChange();
+      return result;
+    });
+  }
+
+  verifyAuth(token: AuthRequestToken, capability: PairingCapability) {
+    return this.callWorker<
+      { ok: true; grant: PairingGrant } | { ok: false; code: 'UNPAIRED' | 'FORBIDDEN'; error: string }
+    >('verifyAuth', [token, capability]);
+  }
+
+  bookmarkUpsert(input: BookmarkUpsertInput) {
+    return this.callWorker<StorageResult<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number }>>(
+      'bookmarkUpsert',
+      [input],
+    );
+  }
+
+  bookmarkUpdateState(input: BookmarkUpdateStateInput) {
+    return this.callWorker<
+      StorageResult<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number; cancelledReminders: number }>
+    >('bookmarkUpdateState', [input]);
+  }
+
+  bookmarkDelete(input: BookmarkDeleteInput) {
+    return this.callWorker<StorageResult<{ deletedSaveId: string; superseded?: boolean; postId: string; deletedAtMs: number }>>(
+      'bookmarkDelete',
+      [input],
+    );
+  }
+
+  getBookmark(partitionId: string, postId: string) {
+    return this.callWorker<StoredBookmarkRecord | null>('getBookmark', [partitionId, postId]);
+  }
+
+  getAppliedMutation(partitionId: string, mutationId: string) {
+    return this.callWorker<{
+      partitionId: string;
+      mutationId: string;
+      postId: string;
+      status: StoredBookmarkRecord['status'];
+      updatedRev: number;
+    } | null>('getAppliedMutation', [partitionId, mutationId]);
+  }
+
+  storeMediaAsset(input: MediaStoreInput) {
+    return this.callWorker<
+      StorageResult<{ sha256: string; refCount: number; filePath: string }>
+    >('storeMediaAsset', [input]);
+  }
+
+  footprintRecord(input: FootprintRecordInput) {
+    return this.callWorker<StorageResult<{ countAfterWrite: number }>>('footprintRecord', [input]);
+  }
+
+  footprintControl(input: FootprintControlInput) {
+    return this.callWorker<
+      StorageResult<{
+        footprintState: AuthorityLedgerRecord['footprintState'];
+        clearEpoch: number;
+        footprintMutationRev: number;
+      }>
+    >('footprintControl', [input]);
+  }
+
+  timelineImportBatch(input: TimelineImportBatchInput) {
+    return this.callWorker<StorageResult<{ added: number; updated: number; skipped: number }>>(
+      'timelineImportBatch',
+      [input],
+    );
+  }
+
+  searchPartition(input: SearchPartitionInput) {
+    return this.callWorker<StorageResult<SearchPartitionResult>>('searchPartition', [input]);
+  }
+
+  listReminders(partitionId: string) {
+    return this.callWorker<StoredReminderRecord[]>('listReminders', [partitionId]);
+  }
+
+  addReminder(record: StoredReminderRecord & { authorityEpoch: number }) {
+    return this.callWorker<StorageResult<{ reminderId: string }>>('addReminder', [record]);
+  }
+
+  stageForwardMigration(input: {
+    displayHandle: string;
+    stableAccountId?: string | null;
+    bundle: PartitionMigrationBundle;
+    expectedSha256: string;
+    nowMs?: number;
+  }) {
+    return this.callWorker<
+      StorageResult<{ alreadyCommitted: boolean; ledger: AuthorityLedgerRecord }>
+    >('stageForwardMigration', [input]);
+  }
+
+  abortForwardMigration(partitionId: string, migrationId: string, nowMs?: number) {
+    return this.callWorker<{ ok: true; ledger: AuthorityLedgerRecord | null }>(
+      'abortForwardMigration',
+      [partitionId, migrationId, nowMs],
+    );
+  }
+
+  async commitForwardMigration(input: {
+    partitionId: string;
+    migrationId: string;
+    nowMs?: number;
+  }) {
+    const res = await this.callWorker<
+      StorageResult<{
+        ledger: AuthorityLedgerRecord;
+        mergedStats: { bookmarks: number; validFootprints: number; activeReminders: number };
+      }>
+    >('commitForwardMigration', [input]);
+    if (res.ok) {
+      this.onDataChanged?.();
+
+    }
+    return res;
+  }
+
+  freezeAndExportForReverseMigration(input: {
+    partitionId: string;
+    migrationId: string;
+    nowMs?: number;
+  }) {
+    return this.callWorker<
+      StorageResult<{
+        ledger: AuthorityLedgerRecord;
+        bundle: PartitionMigrationBundle;
+        bundleSha256: string;
+      }>
+    >('freezeAndExportForReverseMigration', [input]);
+  }
+
+  abortReverseMigration(partitionId: string, migrationId: string, nowMs?: number) {
+    return this.callWorker<StorageResult<{ ledger: AuthorityLedgerRecord }>>(
+      'abortReverseMigration',
+      [partitionId, migrationId, nowMs],
+    );
+  }
+
+  async commitReverseMigration(partitionId: string, migrationId: string, nowMs?: number) {
+    const res = await this.callWorker<StorageResult<{ ledger: AuthorityLedgerRecord }>>(
+      'commitReverseMigration',
+      [partitionId, migrationId, nowMs],
+    );
+    if (res.ok) {
+      this.onDataChanged?.();
+
+    }
+    return res;
+  }
+
+  notifyChange() { this.onDataChanged?.(); }
+  guiReady() { return this.options.guiReady?.() ?? false; }
+
+  now() { return this.options.clock?.() ?? Date.now(); }
+  private approvalPending = false;
+
+  async requestPairing(reqId: string, value: unknown): Promise<SocketRpcResponse> {
+    const p = value as Partial<PairingProposal>;
+    const handle = typeof p?.incomingHandle === 'string' && handleOf(p.incomingHandle);
+    if (!handle || typeof p.profileLabel !== 'string' || !/^[^\p{C}]{1,64}$/u.test(p.profileLabel)
+      || !isValidPartitionId(p.requestedPartitionId)) return { reqId, ok: false, code: 'INVALID_INPUT' };
+    const capabilities = p.capabilities ?? ['read_search', 'write_bookmarks', 'import_delete'];
+    if (!Array.isArray(capabilities) || !capabilities.length || !capabilities.every(c => ALL_PAIRING_CAPABILITIES.includes(c))) {
+      return { reqId, ok: false, code: 'INVALID_INPUT' };
+    }
+    const account = p.incomingStableAccountId;
+    if (account != null && (typeof account !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(account))) {
+      return { reqId, ok: false, code: 'INVALID_INPUT' };
+    }
+    if (this.approvalPending) return { reqId, ok: false, code: 'BUSY' };
+    this.approvalPending = true;
+    try {
+      const partitions = await this.listPartitions();
+      const target = partitions.find(item => item.partitionId === p.requestedPartitionId);
+      if (target && handleOf(target.displayHandle) !== handle ||
+          account && target?.stableAccountId && account !== target.stableAccountId ||
+          account && partitions.some(item => item.stableAccountId === account && item.partitionId !== p.requestedPartitionId)) {
+        return { reqId, ok: false, code: 'FORBIDDEN' };
+      }
+      const proposal: PairingProposal = { profileLabel: p.profileLabel, incomingHandle: handle,
+        requestedPartitionId: p.requestedPartitionId, capabilities, incomingStableAccountId: account,
+        existing: target && { displayHandle: target.displayHandle, mode: target.mode } };
+      if (!await this.options.approvePairing?.(proposal)) return { reqId, ok: false, code: 'FORBIDDEN' };
+      const out = await this.pairProfile({ ...proposal, explicitConfirmPartitionId: proposal.requestedPartitionId,
+        confirmedMode: target?.mode ?? null, nowMs: this.now() });
+      if (!out.ok) return { reqId, ok: false, code: out.code, error: out.error };
+      return { reqId, ok: true, data: out };
+    } finally {
+      this.approvalPending = false;
+    }
+  }
+
+  mediaBatch(pairingId: string, input: unknown) {
+    return this.callWorker<StorageResult<Record<string, unknown>>>('mediaBatch', [pairingId, input]);
+  }
+
+  transfer(op: string, input: unknown) {
+    return this.callWorker<StorageResult<Record<string, unknown>>>('transfer', [op, input]);
+  }
+
+  claimMigration(token: AuthRequestToken, id: string, direction: string, create: boolean) {
+    return this.callWorker<boolean>('claimMigration', [token.partitionId, id, token.pairingId, direction, create]);
+  }
+
+  migrationStatus(token: AuthRequestToken, id: string) {
+    return this.callWorker<{ direction: string; epoch: number | null } | null>('migrationStatus', [token.partitionId, id, token.pairingId]);
+  }
+
+  private stopping?: Promise<void>;
+  stop() {
+    return this.stopping ??= this.shutdown().finally(() => { this.stopping = undefined; });
+  }
+
+  private async shutdown(): Promise<void> {
+    if (!this.lockHandle) return;
+    this.started = false;
+    await this.restarting;
+    for (const sock of this.peers) {
+      sock.destroy();
+    }
+    this.peers.clear();
+
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      await new Promise<void>(resolve => srv.close(() => resolve()));
+    }
+    await rm(this.socketPath, { force: true }).catch(() => {});
+    await rm(this.endpointManifestPath, { force: true }).catch(() => {});
+
+    if (this.worker) {
+      const w = this.worker;
+      this.worker = null;
+      try {
+        await this.callWorkerOn(w, 'close', []);
+      } catch {
+        /* ignore worker close error */
+      }
+      await w.terminate();
+    }
+
+    if (this.lockHandle) {
+      const lh = this.lockHandle;
+      this.lockHandle = null;
+      const current = await stat(this.lockPath).catch(() => null);
+      if (current && current.ino === (await lh.stat()).ino) {
+        await rm(this.lockPath, { force: true }).catch(() => {});
+      }
+      await lh.close().catch(() => {});
+    }
+  }
+
+  private callWorkerOn(w: Worker, method: string, params: unknown[]): Promise<unknown> {
+    this.reqSeq += 1;
+    const id = this.reqSeq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingWorkerCalls.delete(id);
+        if (method !== 'close') void w.terminate();
+        reject(new Error(method === 'close' ? 'WORKER_CLOSE_TIMEOUT' : 'TIMEOUT_UNCONFIRMED'));
+      }, method === 'close' ? 1500 : this.options.workerCallTimeoutMs ?? 15000);
+      this.pendingWorkerCalls.set(id, {
+        resolve: v => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: e => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      try { w.postMessage({ id, method, params }); }
+      catch (error) {
+        clearTimeout(timer);
+        this.pendingWorkerCalls.delete(id);
+        reject(error);
+      }
+    });
+  }
+}
+
+export async function readSocketPathFromUserData(userDataDir: string): Promise<string> {
+  try {
+    const raw = await readFile(join(userDataDir, 'core-endpoint.json'), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<CoreEndpointManifest>;
+    if (typeof parsed.socketPath === 'string' && parsed.socketPath.length > 0) {
+      return parsed.socketPath;
+    }
+  } catch {
+    /* fallback to default */
+  }
+  return resolveSafeSocketPath(userDataDir);
+}

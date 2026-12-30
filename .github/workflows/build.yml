@@ -1,0 +1,100 @@
+name: Internal unsigned builds
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Internal test package (no distribution signature)
+        required: true
+        type: choice
+        default: all
+        options: [all, chrome-mv3, mac-arm64, mac-x64, win-x64]
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - id: plan
+        env:
+          TARGET: ${{ inputs.target }}
+        run: node scripts/packaging/check.mjs matrix "$TARGET"
+
+  package:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    concurrency:
+      group: package-${{ github.workflow }}-${{ github.ref }}-${{ matrix.target }}
+      cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      XH_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/project
+      - run: mkdir -p test-results
+      - name: WXT production ZIP
+        if: matrix.target == 'chrome-mv3'
+        run: pnpm package:extension 2>&1 | tee test-results/package.log
+      - name: macOS desktop and linked E2E
+        if: matrix.target == 'mac-arm64'
+        run: |
+          pnpm build:extension
+          pnpm test:desktop 2>&1 | tee test-results/desktop.log
+          pnpm test:shared-core 2>&1 | tee test-results/shared-core.log
+          pnpm test:linked 2>&1 | tee test-results/linked.log
+      - name: Prepare Chrome for the Intel DMG smoke test
+        if: matrix.target == 'mac-x64'
+        run: pnpm build:extension
+      - name: Native installer
+        if: matrix.target != 'chrome-mv3'
+        run: pnpm package:desktop 2>&1 | tee test-results/package.log
+      - name: DMG installation in temporary home and live Chrome bridge
+        if: startsWith(matrix.target, 'mac-')
+        run: pnpm smoke:desktop 2>&1 | tee test-results/smoke.log
+      - name: NSIS install, Windows UI preview and uninstall
+        if: matrix.target == 'win-x64'
+        run: pnpm smoke:desktop --install 2>&1 | tee test-results/smoke.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-internal-${{ needs.plan.outputs.version }}-${{ matrix.target }}
+          path: |
+            release/${{ needs.plan.outputs.version }}/${{ matrix.target }}/${{ matrix.file }}
+            release/${{ needs.plan.outputs.version }}/${{ matrix.target }}/SHA256SUMS.txt
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: failures-${{ matrix.target }}-${{ github.run_attempt }}
+          retention-days: 3
+          path: |
+            test-results/*.log
+            test-results/*.png

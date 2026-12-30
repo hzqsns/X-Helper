@@ -1,0 +1,4092 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-xh-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>X-Helper UI-03 双端视觉与交互原型（Graphite &amp; Paper）</title>
+  <style>
+    /* =========================================================================
+       1. X-Helper UI-03 Design Tokens (packages/ui/styles/tokens.css candidate)
+       Direction: Graphite, Charcoal, Paper White & Restrained Indigo
+       Zero green/teal brand fills · Independently tuned Light & Dark hierarchies
+       ========================================================================= */
+    :root,
+    [data-xh-theme="light"] {
+      color-scheme: light;
+      /* Surfaces */
+      --xh-canvas: #FDFDFE;
+      --xh-sidebar: #F4F4F7;
+      --xh-surface-subtle: #F0F1F5;
+      --xh-floating: #FFFFFF;
+
+      /* Interactive States (Canvas & Sidebar) */
+      --xh-hover: #EDEDF2;
+      --xh-selected: #E7E8EF;
+
+      /* Interactive States (Inside Elevated Floating Menus) */
+      --xh-floating-hover: #F2F3F7;
+      --xh-floating-selected: #E6E8F0;
+
+      /* Typography */
+      --xh-text-primary: #202128;
+      --xh-text-secondary: #454650;
+      --xh-text-muted: #626370;
+
+      /* Borders & Dividers */
+      --xh-border: #E5E6EC;
+      --xh-border-subtle: #ECEEF3;
+      --xh-border-strong: #D3D5DF;
+
+      /* Restrained Indigo Accent */
+      --xh-accent: #3E52C6;
+      --xh-accent-fill: #3E52C6;
+      --xh-accent-on-fill: #FFFFFF;
+      --xh-accent-surface: #EAEDFF;
+      --xh-focus-ring: #465DDE;
+
+      /* Semantic Functional States (Restrained, High Legibility) */
+      --xh-warn-text: #8E5210;
+      --xh-warn-surface: #FCF3E4;
+      --xh-warn-border: #ECD4AD;
+      --xh-danger-text: #B4382A;
+      --xh-danger-surface: #FDECE9;
+      --xh-danger-border: #F2C4BC;
+
+      /* Switch & Keycap */
+      --xh-switch-off: #C9CBD6;
+      --xh-kbd-bg: #F5F5F8;
+      --xh-kbd-border: #DCDDE6;
+
+      /* Elevation Shadows (Only for true floating windows & popovers) */
+      --xh-shadow-window: 0 20px 50px rgba(18, 20, 30, 0.14), 0 4px 14px rgba(18, 20, 30, 0.06), 0 0 0 1px rgba(24, 26, 38, 0.08);
+      --xh-shadow-popover: 0 12px 32px rgba(18, 20, 30, 0.14), 0 2px 8px rgba(18, 20, 30, 0.06), 0 0 0 1px rgba(24, 26, 38, 0.08);
+      --xh-shadow-toast: 0 8px 24px rgba(18, 20, 30, 0.14), 0 0 0 1px rgba(24, 26, 38, 0.08);
+      --xh-inset-top: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+
+      /* X Host Feed Equal-Height Mask */
+      --xh-x-page: #FFFFFF;
+      --xh-x-border: #EFF3F4;
+      --xh-x-mask: #F7F8FA;
+
+      /* Prototype Desktop Stage Backdrop */
+      --stage-bg: #E7E8EE;
+      --stage-bar: #F8F8FA;
+    }
+
+    [data-xh-theme="dark"] {
+      color-scheme: dark;
+      /* Surfaces (Raycast-inspired layered charcoal/graphite) */
+      --xh-canvas: #222327;
+      --xh-sidebar: #1D1E22;
+      --xh-surface-subtle: #292A30;
+      --xh-floating: #303137;
+
+      /* Interactive States (Canvas & Sidebar) */
+      --xh-hover: #2C2D33;
+      --xh-selected: #3B3C44;
+
+      /* Interactive States (Inside #303137 Floating Menus) */
+      --xh-floating-hover: #383A42;
+      --xh-floating-selected: #41434D;
+
+      /* Typography */
+      --xh-text-primary: #F4F4F6;
+      --xh-text-secondary: #D5D6DF;
+      --xh-text-muted: #AFB0BC;
+
+      /* Borders & Dividers */
+      --xh-border: #2F3138;
+      --xh-border-subtle: #292A31;
+      --xh-border-strong: #40424C;
+
+      /* Restrained Indigo Accent */
+      --xh-accent: #B0BAFF;
+      --xh-accent-fill: #4A5ED4;
+      --xh-accent-on-fill: #FFFFFF;
+      --xh-accent-surface: #343952;
+      --xh-focus-ring: #A8B5FF;
+
+      /* Semantic Functional States */
+      --xh-warn-text: #F2C078;
+      --xh-warn-surface: #352D21;
+      --xh-warn-border: #52422B;
+      --xh-danger-text: #FF9E8E;
+      --xh-danger-surface: #3B2524;
+      --xh-danger-border: #5C3533;
+
+      /* Switch & Keycap */
+      --xh-switch-off: #454752;
+      --xh-kbd-bg: #292A30;
+      --xh-kbd-border: #3D3F49;
+
+      /* Elevation Shadows */
+      --xh-shadow-window: 0 24px 60px rgba(0, 0, 0, 0.52), 0 6px 18px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      --xh-shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.5), 0 3px 10px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.10);
+      --xh-shadow-toast: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.10);
+      --xh-inset-top: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+
+      /* X Host Feed Equal-Height Mask */
+      --xh-x-page: #151619;
+      --xh-x-border: #26282E;
+      --xh-x-mask: #1C1D22;
+
+      /* Prototype Desktop Stage Backdrop */
+      --stage-bg: #131417;
+      --stage-bar: #191A1E;
+    }
+
+    :root {
+      /* Typography Stack */
+      --xh-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+      --xh-font-mono: "SF Mono", ui-monospace, Menlo, Cascadia Mono, Consolas, monospace;
+
+      /* 4px Spacing Scale */
+      --sp-1: 4px;
+      --sp-2: 8px;
+      --sp-3: 12px;
+      --sp-4: 16px;
+      --sp-5: 20px;
+      --sp-6: 24px;
+
+      /* Corner Radius Scale */
+      --r-kbd: 5px;
+      --r-btn: 7px;
+      --r-row: 8px;
+      --r-menu: 11px;
+      --r-win: 15px;
+
+      /* Motion Curve */
+      --ease-out-quint: cubic-bezier(0.23, 1, 0.32, 1);
+    }
+
+    [data-xh-theme="light"],
+    [data-xh-theme="dark"] {
+      color: var(--xh-text-primary);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      background: var(--stage-bg);
+      color: var(--xh-text-primary);
+      font: 14px/1.5 var(--xh-font-sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      border: 0;
+      background: none;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    button:disabled,
+    button[aria-disabled="true"] {
+      opacity: 0.46;
+      cursor: not-allowed;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--xh-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .xh-search-input:focus-visible {
+      outline: none;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Custom subtle scrollbars */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--xh-text-muted) 26%, transparent);
+      border-radius: 999px;
+    }
+
+    /* =========================================================================
+       2. Studio Review Navigation Bar (Prototype Showcase Chrome)
+       ========================================================================= */
+    .studio-header {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: var(--stage-bar);
+      border-bottom: 1px solid var(--xh-border);
+      padding: 8px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .studio-nav {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .studio-tab {
+      padding: 5px 10px;
+      border-radius: var(--r-btn);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--xh-text-secondary);
+      transition: background-color 120ms var(--ease-out-quint), color 120ms var(--ease-out-quint);
+    }
+
+    .studio-tab:hover {
+      background: var(--xh-hover);
+      color: var(--xh-text-primary);
+    }
+
+    .studio-tab[aria-current="true"] {
+      background: var(--xh-selected);
+      color: var(--xh-text-primary);
+      font-weight: 600;
+    }
+
+    .studio-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .studio-subbar {
+      background: color-mix(in srgb, var(--stage-bar) 84%, var(--stage-bg));
+      border-bottom: 1px solid var(--xh-border);
+      padding: 6px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--xh-text-muted);
+      flex-wrap: wrap;
+    }
+
+    .preset-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .preset-chip {
+      padding: 3px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      color: var(--xh-text-secondary);
+      border: 1px solid transparent;
+      transition: background-color 120ms var(--ease-out-quint);
+    }
+
+    .preset-chip:hover {
+      background: var(--xh-hover);
+    }
+
+    .preset-chip[aria-pressed="true"] {
+      background: var(--xh-accent-surface);
+      color: var(--xh-accent);
+      border-color: color-mix(in srgb, var(--xh-accent) 24%, transparent);
+      font-weight: 500;
+    }
+
+    .studio-stage {
+      padding: 28px 24px 48px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      min-height: calc(100vh - 88px);
+    }
+
+    body.clean-shot .studio-header,
+    body.clean-shot .studio-subbar {
+      display: none;
+    }
+
+    body.clean-shot .studio-stage {
+      min-height: 100vh;
+      align-items: center;
+      padding: 24px;
+    }
+
+    /* =========================================================================
+       3. Shared Atomic UI Primitives (@xh/ui)
+       ========================================================================= */
+    .xh-kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 20px;
+      min-width: 20px;
+      padding: 0 5px;
+      border-radius: var(--r-kbd);
+      background: var(--xh-kbd-bg);
+      border: 1px solid var(--xh-kbd-border);
+      color: var(--xh-text-muted);
+      font: 500 11.5px/1 var(--xh-font-mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .xh-kbd-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .xh-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 11px;
+      border-radius: var(--r-btn);
+      font-size: 12.5px;
+      font-weight: 500;
+      border: 1px solid var(--xh-border-strong);
+      background: var(--xh-canvas);
+      color: var(--xh-text-primary);
+      white-space: nowrap;
+      transition: background-color 120ms var(--ease-out-quint), transform 120ms var(--ease-out-quint);
+    }
+
+    .xh-btn:hover:not(:disabled) {
+      background: var(--xh-hover);
+    }
+
+    .xh-btn:active:not(:disabled) {
+      transform: scale(0.98);
+    }
+
+    .xh-btn-primary {
+      background: var(--xh-accent-fill);
+      border-color: transparent;
+      color: var(--xh-accent-on-fill);
+    }
+
+    .xh-btn-primary:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--xh-accent-fill) 88%, #ffffff);
+    }
+
+    .xh-btn-ghost {
+      border-color: transparent;
+      background: transparent;
+      color: var(--xh-text-secondary);
+      padding: 0 8px;
+    }
+
+    .xh-btn-ghost:hover:not(:disabled) {
+      background: var(--xh-hover);
+      color: var(--xh-text-primary);
+    }
+
+    .xh-btn-danger {
+      background: var(--xh-danger-surface);
+      border-color: var(--xh-danger-border);
+      color: var(--xh-danger-text);
+    }
+
+    .xh-btn-danger:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--xh-danger-surface) 80%, var(--xh-danger-text));
+    }
+
+    .xh-icon-btn {
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--xh-text-muted);
+      flex: none;
+      transition: background-color 120ms var(--ease-out-quint), color 120ms var(--ease-out-quint);
+    }
+
+    .xh-icon-btn:hover:not(:disabled) {
+      background: var(--xh-hover);
+      color: var(--xh-text-primary);
+    }
+
+    .xh-icon-btn[aria-pressed="true"] {
+      background: var(--xh-accent-surface);
+      color: var(--xh-accent);
+    }
+
+    /* Native-feel macOS Switch (36x20) */
+    .xh-switch {
+      position: relative;
+      width: 36px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--xh-switch-off);
+      padding: 2px;
+      display: inline-flex;
+      align-items: center;
+      flex: none;
+      transition: background-color 160ms var(--ease-out-quint);
+    }
+
+    .xh-switch::after {
+      content: "";
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+      transform: translateX(0);
+      transition: transform 160ms var(--ease-out-quint);
+    }
+
+    .xh-switch[aria-checked="true"] {
+      background: var(--xh-accent-fill);
+    }
+
+    .xh-switch[aria-checked="true"]::after {
+      transform: translateX(16px);
+    }
+
+    /* Segmented Control */
+    .xh-segmented {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--xh-surface-subtle);
+      border: 1px solid var(--xh-border-subtle);
+      gap: 2px;
+    }
+
+    .xh-seg-item {
+      padding: 3px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--xh-text-muted);
+      transition: background-color 120ms var(--ease-out-quint), color 120ms var(--ease-out-quint);
+    }
+
+    .xh-seg-item:hover {
+      color: var(--xh-text-primary);
+    }
+
+    .xh-seg-item[aria-selected="true"] {
+      background: var(--xh-floating);
+      color: var(--xh-text-primary);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    /* Restrained Badges & Tags (No rainbow pill soup) */
+    .xh-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 20px;
+      padding: 0 7px;
+      border-radius: 5px;
+      font-size: 11.5px;
+      font-weight: 500;
+      background: var(--xh-surface-subtle);
+      color: var(--xh-text-secondary);
+      white-space: nowrap;
+    }
+
+    .xh-tag-accent {
+      background: var(--xh-accent-surface);
+      color: var(--xh-accent);
+    }
+
+    .xh-tag-warn {
+      background: var(--xh-warn-surface);
+      color: var(--xh-warn-text);
+    }
+
+    .xh-tag-danger {
+      background: var(--xh-danger-surface);
+      color: var(--xh-danger-text);
+    }
+
+    .xh-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--xh-accent);
+      flex: none;
+    }
+
+    .xh-dot-muted {
+      background: var(--xh-text-muted);
+      opacity: 0.55;
+    }
+
+    .xh-dot-warn {
+      background: var(--xh-warn-text);
+    }
+
+    /* Monogram Avatar */
+    .xh-avatar {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: var(--xh-surface-subtle);
+      border: 1px solid var(--xh-border);
+      color: var(--xh-text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 600;
+      flex: none;
+      user-select: none;
+    }
+
+    .xh-avatar-sm {
+      width: 24px;
+      height: 24px;
+      font-size: 11px;
+    }
+
+    .xh-avatar-cmd {
+      border-radius: 7px;
+      background: var(--xh-accent-surface);
+      border-color: color-mix(in srgb, var(--xh-accent) 20%, transparent);
+      color: var(--xh-accent);
+    }
+
+    /* Inline Status Banner */
+    .xh-banner {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      background: var(--xh-surface-subtle);
+      border: 1px solid var(--xh-border);
+      color: var(--xh-text-secondary);
+    }
+
+    .xh-banner-warn {
+      background: var(--xh-warn-surface);
+      border-color: var(--xh-warn-border);
+      color: var(--xh-warn-text);
+    }
+
+    .xh-banner-danger {
+      background: var(--xh-danger-surface);
+      border-color: var(--xh-danger-border);
+      color: var(--xh-danger-text);
+    }
+
+    /* =========================================================================
+       4. Electron Quick Search Window — PaletteWindow (660 x 470px)
+       Raycast-inspired: flush search bar, 52px rows, bottom bar, Action Panel
+       ========================================================================= */
+    .palette-window {
+      position: relative;
+      width: 660px;
+      height: 470px;
+      background: var(--xh-canvas);
+      border-radius: var(--r-win);
+      box-shadow: var(--xh-shadow-window), var(--xh-inset-top);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .palette-top {
+      height: 56px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--xh-border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: none;
+    }
+
+    .palette-search-input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      background: transparent;
+      font-size: 15px;
+      font-weight: 400;
+      color: var(--xh-text-primary);
+      height: 100%;
+    }
+
+    .palette-search-input::placeholder {
+      color: var(--xh-text-muted);
+    }
+
+    .palette-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+    }
+
+    .palette-group-title {
+      padding: 6px 10px 4px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--xh-text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Zero transition on keyboard highlight for 0ms latency */
+    .palette-row {
+      height: 52px;
+      padding: 0 10px;
+      border-radius: var(--r-row);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+    }
+
+    .palette-row:hover {
+      background: var(--xh-hover);
+    }
+
+    .palette-row[aria-selected="true"] {
+      background: var(--xh-selected);
+    }
+
+    .palette-row-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .palette-row-line1 {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .palette-row-title {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--xh-text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .palette-row-line2 {
+      font-size: 12px;
+      color: var(--xh-text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .palette-row-meta {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--xh-text-muted);
+    }
+
+    .palette-footer {
+      margin-top: auto;
+      height: 38px;
+      padding: 0 14px;
+      background: var(--xh-sidebar);
+      border-top: 1px solid var(--xh-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--xh-text-muted);
+      flex: none;
+    }
+
+    .palette-footer-brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      color: var(--xh-text-secondary);
+      font-weight: 500;
+    }
+
+    .palette-footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: none;
+    }
+
+    .footer-action-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 6px;
+      border-radius: 6px;
+      color: var(--xh-text-secondary);
+      font-size: 12px;
+    }
+
+    .footer-action-btn:hover {
+      background: var(--xh-hover);
+      color: var(--xh-text-primary);
+    }
+
+    .footer-divider {
+      width: 1px;
+      height: 14px;
+      background: var(--xh-border-strong);
+    }
+
+    /* Raycast-style Action Panel (Anchored bottom-right above footer · 160ms origin-aware popover) */
+    .action-panel {
+      position: absolute;
+      right: 10px;
+      bottom: 46px;
+      width: 296px;
+      background: var(--xh-floating);
+      border-radius: var(--r-menu);
+      box-shadow: var(--xh-shadow-popover), var(--xh-inset-top);
+      padding: 6px;
+      z-index: 30;
+      transform-origin: bottom right;
+      animation: menuIn 160ms var(--ease-out-quint);
+    }
+
+    @keyframes menuIn {
+      from { opacity: 0; transform: scale(0.97) translateY(4px); }
+      to { opacity: 1; transform: scale(1) translateY(0); }
+    }
+
+    .action-panel-head {
+      padding: 5px 8px 6px;
+      margin-bottom: 4px;
+      border-bottom: 1px solid var(--xh-border);
+      font-size: 11.5px;
+      color: var(--xh-text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .action-panel-head span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .action-item {
+      width: 100%;
+      height: 32px;
+      padding: 0 8px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--xh-text-primary);
+      text-align: left;
+    }
+
+    .action-item:hover {
+      background: var(--xh-floating-hover);
+    }
+
+    .action-item[aria-selected="true"] {
+      background: var(--xh-floating-selected);
+    }
+
+    .action-item-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .action-item-left span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .action-sep {
+      height: 1px;
+      background: var(--xh-border);
+      margin: 4px 6px;
+    }
+
+    /* =========================================================================
+       5. Desktop & Extension Three-Column Workbench (1020 x 680px benchmark)
+       Proportions: 18% Sidebar (184px) | 31% List (316px) | 51% Reading (520px)
+       ========================================================================= */
+    .workbench-window {
+      width: 1020px;
+      height: 680px;
+      background: var(--xh-canvas);
+      border-radius: var(--r-win);
+      box-shadow: var(--xh-shadow-window), var(--xh-inset-top);
+      display: grid;
+      grid-template-columns: 184px 316px minmax(0, 1fr);
+      overflow: hidden;
+      position: relative;
+    }
+
+    .workbench-window.is-ext-page {
+      width: 1040px;
+      border-radius: 12px;
+    }
+
+    /* Responsive Width Modes */
+    .workbench-window.is-compact {
+      width: 780px;
+      grid-template-columns: 56px 276px minmax(0, 1fr);
+    }
+
+    .workbench-window.is-narrow {
+      width: 520px;
+      grid-template-columns: 56px minmax(0, 1fr);
+    }
+
+    .wb-sidebar {
+      background: var(--xh-sidebar);
+      border-right: 1px solid var(--xh-border);
+      padding: 14px 10px 12px;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .macos-lights {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 2px 6px 12px;
+    }
+
+    .macos-light {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: var(--xh-border-strong);
+      flex: none;
+    }
+
+    .workbench-window.is-compact .macos-lights,
+    .workbench-window.is-narrow .macos-lights {
+      justify-content: center;
+      gap: 4px;
+      padding: 2px 0 12px;
+    }
+
+    .workbench-window.is-compact .macos-light,
+    .workbench-window.is-narrow .macos-light {
+      width: 8px;
+      height: 8px;
+    }
+
+    .macos-light.c-close { background: #ED6A5E; }
+    .macos-light.c-min { background: #F4BF4F; }
+    .macos-light.c-max { background: #61C554; }
+
+    .wb-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 8px 12px;
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .wb-search-trigger {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 30px;
+      padding: 0 8px;
+      margin-bottom: 12px;
+      border-radius: 7px;
+      background: var(--xh-canvas);
+      border: 1px solid var(--xh-border);
+      color: var(--xh-text-muted);
+      font-size: 12.5px;
+    }
+
+    .wb-search-trigger:hover {
+      border-color: var(--xh-border-strong);
+      color: var(--xh-text-secondary);
+    }
+
+    .wb-group-label {
+      padding: 10px 8px 4px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--xh-text-muted);
+    }
+
+    .wb-nav-item {
+      width: 100%;
+      height: 30px;
+      padding: 0 8px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--xh-text-secondary);
+      margin-bottom: 2px;
+    }
+
+    .wb-nav-item:hover {
+      background: var(--xh-hover);
+      color: var(--xh-text-primary);
+    }
+
+    .wb-nav-item[aria-current="page"] {
+      background: var(--xh-selected);
+      color: var(--xh-text-primary);
+      font-weight: 500;
+    }
+
+    .wb-nav-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .wb-nav-count {
+      font-size: 11.5px;
+      color: var(--xh-text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .wb-sidebar-foot {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid var(--xh-border);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .workbench-window.is-compact .wb-label-text,
+    .workbench-window.is-compact .wb-group-label,
+    .workbench-window.is-compact .wb-nav-count,
+    .workbench-window.is-compact .wb-kbd-hint,
+    .workbench-window.is-narrow .wb-label-text,
+    .workbench-window.is-narrow .wb-group-label,
+    .workbench-window.is-narrow .wb-nav-count,
+    .workbench-window.is-narrow .wb-kbd-hint {
+      display: none;
+    }
+
+    .workbench-window.is-compact .wb-nav-item,
+    .workbench-window.is-narrow .wb-nav-item,
+    .workbench-window.is-compact .wb-search-trigger,
+    .workbench-window.is-narrow .wb-search-trigger {
+      justify-content: center;
+      padding: 0;
+    }
+
+    /* Middle List Column */
+    .wb-list-col {
+      border-right: 1px solid var(--xh-border);
+      background: var(--xh-canvas);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .wb-list-head {
+      padding: 14px 14px 10px;
+      border-bottom: 1px solid var(--xh-border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: none;
+    }
+
+    .wb-list-title-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .wb-list-title {
+      font-size: 15px;
+      font-weight: 600;
+      margin: 0;
+    }
+
+    .wb-list-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px 8px;
+    }
+
+    /* Flat list row — NO individual card border or nested shadow */
+    .wb-item-row {
+      padding: 10px 10px;
+      border-radius: var(--r-row);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .wb-item-row + .wb-item-row {
+      margin-top: 2px;
+    }
+
+    .wb-item-row:hover {
+      background: var(--xh-hover);
+    }
+
+    .wb-item-row[aria-selected="true"] {
+      background: var(--xh-selected);
+    }
+
+    .wb-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .wb-item-author {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .wb-item-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--xh-text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .wb-item-handle {
+      font-size: 12px;
+      color: var(--xh-text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .wb-item-time {
+      font-size: 11.5px;
+      color: var(--xh-text-muted);
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .wb-item-summary {
+      font-size: 13px;
+      line-height: 1.48;
+      color: var(--xh-text-secondary);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      margin: 0;
+    }
+
+    /* Right Reading Pane */
+    .wb-detail-col {
+      background: var(--xh-canvas);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .wb-detail-toolbar {
+      height: 48px;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--xh-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex: none;
+    }
+
+    .wb-detail-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 24px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .wb-author-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .wb-prose {
+      font-size: 14.5px;
+      line-height: 1.72;
+      color: var(--xh-text-primary);
+      white-space: pre-line;
+      overflow-wrap: anywhere;
+    }
+
+    .wb-media-frame {
+      border-radius: 10px;
+      border: 1px solid var(--xh-border);
+      background: var(--xh-sidebar);
+      overflow: hidden;
+    }
+
+    .wb-media-caption {
+      padding: 7px 12px;
+      border-top: 1px solid var(--xh-border);
+      font-size: 12px;
+      color: var(--xh-text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .wb-media-caption > span {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .wb-link-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      background: var(--xh-sidebar);
+      border: 1px solid var(--xh-border);
+    }
+
+    .wb-link-url {
+      font: 12.5px/1.4 var(--xh-font-mono);
+      color: var(--xh-text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .wb-detail-footer {
+      height: 44px;
+      padding: 0 18px;
+      border-top: 1px solid var(--xh-border);
+      background: var(--xh-sidebar);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--xh-text-muted);
+      flex: none;
+    }
+
+    /* Full-width Pane inside Workbench (Settings & Filtering Management) */
+    .wb-full-pane {
+      grid-column: 2 / -1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      overflow: hidden;
+      background: var(--xh-canvas);
+    }
+
+    /* =========================================================================
+       6. Settings Layout (Raycast Settings Row-Based Structure)
+       ========================================================================= */
+    .settings-wrap {
+      flex: 1;
+      overflow-y: auto;
+      padding: 22px 28px 32px;
+    }
+
+    .settings-inner {
+      max-width: 680px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .settings-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--xh-border);
+    }
+
+    .settings-section-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--xh-text-secondary);
+      margin: 0 0 6px;
+    }
+
+    .settings-group {
+      border-top: 1px solid var(--xh-border);
+    }
+
+    .settings-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 13px 0;
+      border-bottom: 1px solid var(--xh-border);
+    }
+
+    .settings-row-info {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .settings-row-label {
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--xh-text-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .settings-row-desc {
+      font-size: 12.5px;
+      color: var(--xh-text-muted);
+      margin-top: 2px;
+      line-height: 1.45;
+    }
+
+    .settings-danger-zone {
+      padding: 14px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--xh-danger-border);
+      background: color-mix(in srgb, var(--xh-danger-surface) 45%, var(--xh-canvas));
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* =========================================================================
+       7. ReferenceWindow — Ephemeral Floating HUD Card (360 x 320px)
+       ========================================================================= */
+    .ref-window {
+      width: 360px;
+      height: 320px;
+      background: var(--xh-canvas);
+      border-radius: 14px;
+      box-shadow: var(--xh-shadow-window), var(--xh-inset-top);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      transition: height 160ms var(--ease-out-quint);
+    }
+
+    .ref-window.is-folded {
+      height: 40px;
+    }
+
+    .ref-head {
+      height: 40px;
+      padding: 0 10px 0 12px;
+      background: var(--xh-sidebar);
+      border-bottom: 1px solid var(--xh-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex: none;
+    }
+
+    .ref-window.is-folded .ref-head {
+      border-bottom-color: transparent;
+    }
+
+    .ref-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .ref-body > * {
+      flex: none;
+    }
+
+    .ref-prose {
+      font-size: 13.5px;
+      line-height: 1.56;
+      color: var(--xh-text-primary);
+      margin: 0;
+      white-space: pre-line;
+    }
+
+    .ref-code {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--xh-surface-subtle);
+      border: 1px solid var(--xh-border);
+      font: 12px/1.48 var(--xh-font-mono);
+      color: var(--xh-text-secondary);
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
+    }
+
+    .ref-foot {
+      height: 42px;
+      padding: 0 12px;
+      background: var(--xh-sidebar);
+      border-top: 1px solid var(--xh-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex: none;
+    }
+
+    /* =========================================================================
+       8. Chrome Extension Toolbar Popup (340px wide)
+       ========================================================================= */
+    .popup-window {
+      width: 340px;
+      background: var(--xh-canvas);
+      border-radius: 14px;
+      box-shadow: var(--xh-shadow-window), var(--xh-inset-top);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .popup-head {
+      height: 46px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--xh-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .popup-hero {
+      padding: 14px;
+      border-bottom: 1px solid var(--xh-border);
+      cursor: pointer;
+      transition: background-color 120ms var(--ease-out-quint);
+    }
+
+    .popup-hero:hover:not(.is-disabled) {
+      background: var(--xh-hover);
+    }
+
+    .popup-hero.is-disabled {
+      cursor: not-allowed;
+      opacity: 0.65;
+    }
+
+    .popup-hero-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .popup-hero-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--xh-text-primary);
+    }
+
+    .popup-hero-sub {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--xh-text-muted);
+      line-height: 1.4;
+    }
+
+    .popup-context-bar {
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--xh-border);
+      background: var(--xh-sidebar);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--xh-text-secondary);
+    }
+
+    .x-compact-strip {
+      height: 32px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--xh-x-border);
+      background: var(--xh-x-mask);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--xh-text-muted);
+    }
+
+    .popup-nav-list {
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .popup-nav-row {
+      width: 100%;
+      height: 38px;
+      padding: 0 10px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13.5px;
+      color: var(--xh-text-primary);
+      text-align: left;
+    }
+
+    .popup-nav-row:hover:not(:disabled) {
+      background: var(--xh-hover);
+    }
+
+    .popup-nav-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      color: var(--xh-text-secondary);
+    }
+
+    .popup-nav-row:hover:not(:disabled) .popup-nav-left {
+      color: var(--xh-text-primary);
+    }
+
+    .popup-nav-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--xh-text-muted);
+      font-size: 12.5px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .popup-foot {
+      height: 40px;
+      padding: 0 14px;
+      background: var(--xh-sidebar);
+      border-top: 1px solid var(--xh-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--xh-text-muted);
+    }
+
+    /* =========================================================================
+       9. X (Twitter) On-Post Shield Trigger, Context Menu & Equal-Height Mask
+       ========================================================================= */
+    .x-feed-shell {
+      width: 598px;
+      background: var(--xh-x-page);
+      border-radius: 14px;
+      box-shadow: var(--xh-shadow-window);
+      border: 1px solid var(--xh-border);
+      overflow: hidden;
+      position: relative;
+    }
+
+    .x-feed-header {
+      height: 46px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--xh-x-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .x-tweet {
+      position: relative;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--xh-x-border);
+      display: flex;
+      gap: 12px;
+    }
+
+    .x-tweet.is-menu-host {
+      z-index: 25;
+    }
+
+    .x-tweet-avatar {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      background: var(--xh-surface-subtle);
+      border: 1px solid var(--xh-border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--xh-text-secondary);
+      flex: none;
+    }
+
+    .x-tweet-body {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .x-tweet-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+    }
+
+    .x-tweet-actions-top {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      position: relative;
+    }
+
+    /* Subtle Shield Button integrated into X post top-right */
+    .x-shield-trigger {
+      position: relative;
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--xh-text-muted);
+      opacity: 0.72;
+      transition: background-color 120ms var(--ease-out-quint), color 120ms var(--ease-out-quint), opacity 120ms var(--ease-out-quint);
+    }
+
+    .x-shield-trigger:hover,
+    .x-shield-trigger[aria-expanded="true"] {
+      opacity: 1;
+      background: var(--xh-accent-surface);
+      color: var(--xh-accent);
+    }
+
+    .x-shield-reunion-dot {
+      position: absolute;
+      top: 5px;
+      right: 5px;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--xh-accent);
+    }
+
+    .x-onpost-menu {
+      position: absolute;
+      top: 32px;
+      right: 0;
+      width: 236px;
+      background: var(--xh-floating);
+      border-radius: var(--r-menu);
+      box-shadow: var(--xh-shadow-popover), var(--xh-inset-top);
+      padding: 6px;
+      z-index: 40;
+      transform-origin: top right;
+      animation: menuIn 160ms var(--ease-out-quint);
+    }
+
+    .x-tweet-engagement {
+      margin-top: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      max-width: 400px;
+      color: var(--xh-text-muted);
+      font-size: 12px;
+    }
+
+    .x-eng-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 6px;
+      border-radius: 6px;
+      color: var(--xh-text-muted);
+      font-size: 12px;
+    }
+
+    .x-eng-btn:hover {
+      background: var(--xh-hover);
+      color: var(--xh-text-primary);
+    }
+
+    .x-eng-btn.is-bookmarked {
+      color: var(--xh-accent);
+    }
+
+    /* Equal-Height Non-Jarring Feed Mask */
+    .x-equal-mask {
+      position: absolute;
+      inset: 0;
+      background: var(--xh-x-mask);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      font-size: 12.5px;
+      color: var(--xh-text-muted);
+      z-index: 5;
+    }
+
+    /* Lightweight Toast with Undo */
+    .xh-toast {
+      position: absolute;
+      left: 50%;
+      bottom: 14px;
+      transform: translateX(-50%);
+      background: var(--xh-floating);
+      border-radius: 9px;
+      box-shadow: var(--xh-shadow-toast), var(--xh-inset-top);
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12.5px;
+      color: var(--xh-text-primary);
+      z-index: 45;
+      white-space: nowrap;
+      animation: toastIn 210ms var(--ease-out-quint);
+    }
+
+    @keyframes toastIn {
+      from { opacity: 0; transform: translate(-50%, 6px); }
+      to { opacity: 1; transform: translate(-50%, 0); }
+    }
+
+    .xh-toast-action {
+      color: var(--xh-accent);
+      font-weight: 600;
+      font-size: 12.5px;
+    }
+
+    .xh-toast-action:hover {
+      text-decoration: underline;
+    }
+
+    /* =========================================================================
+       10. Light vs Dark Split Comparison & Token Matrix View
+       ========================================================================= */
+    .compare-grid {
+      width: 100%;
+      max-width: 1380px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+
+    .compare-dual {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+    }
+
+    .theme-pod {
+      padding: 22px;
+      border-radius: 16px;
+      background: var(--stage-bg);
+      border: 1px solid var(--xh-border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+    }
+
+    .token-sheet {
+      background: var(--xh-canvas);
+      border: 1px solid var(--xh-border);
+      border-radius: 14px;
+      padding: 22px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .swatch-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(204px, 1fr));
+      gap: 10px;
+    }
+
+    .swatch-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--xh-border);
+      background: var(--xh-sidebar);
+    }
+
+    .swatch-chip {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px solid var(--xh-border-strong);
+      flex: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Studio Showcase Top Navigation -->
+  <header class="studio-header" aria-label="原型视图切换栏">
+    <nav class="studio-nav" id="studio-nav"></nav>
+    <div class="studio-controls">
+      <div class="xh-segmented" role="tablist" aria-label="明暗主题切换">
+        <button type="button" class="xh-seg-item" id="btn-theme-light" role="tab">浅色 Light</button>
+        <button type="button" class="xh-seg-item" id="btn-theme-dark" role="tab">深色 Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Context-Sensitive Preset & Interactive State Bar -->
+  <div class="studio-subbar">
+    <div class="preset-group" id="preset-bar"></div>
+    <div id="studio-hint">快捷键：↑↓ 选择 · Enter 复制外链 · ⌘Enter 复制原帖 · Tab 操作菜单 · Esc 逐层返回 · ⌥T 切主题</div>
+  </div>
+
+  <!-- Main Stage -->
+  <main class="studio-stage" id="stage"></main>
+
+  <script>
+    /* =========================================================================
+       Unified 16-20px SVG Icon System (1.65px stroke, zero emojis)
+       ========================================================================= */
+    const ICONS = {
+      logo: (size = 20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--xh-accent-fill)"/>
+        <path d="M6.75 8.25h10.5M8.75 12h6.5M10.5 15.75h3" stroke="var(--xh-accent-on-fill)" stroke-width="2" stroke-linecap="round"/>
+      </svg>`,
+      search: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>`,
+      arrowLeft: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>`,
+      chevronRight: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>`,
+      external: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M10 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></svg>`,
+      bookmark: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v17l-6-4-6 4V4Z"/></svg>`,
+      footprint: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.8"/></svg>`,
+      timeline: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="16" rx="2.5"/><path d="M8 3v3m8-3v3M3.5 9.5h17"/></svg>`,
+      shield: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 19 6v5.5c0 4.6-3 7.9-7 9.5-4-1.6-7-4.9-7-9.5V6l7-3Z"/></svg>`,
+      shieldCheck: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 19 6v5.5c0 4.6-3 7.9-7 9.5-4-1.6-7-4.9-7-9.5V6l7-3Z"/><path d="m9 12 2 2 4-4.2"/></svg>`,
+      listSub: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>`,
+      filterOff: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M6.2 6.2 17.8 17.8"/></svg>`,
+      allowUser: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="8" r="3.5"/><path d="M4 19c0-3 2.7-5 6-5m5 1.5 2 2 3.5-3.8"/></svg>`,
+      settings: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>`,
+      pin: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 7 3 3H7l3-3-1-7ZM12 14v6"/></svg>`,
+      copy: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>`,
+      check: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`,
+      close: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>`,
+      minus: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 12h12"/></svg>`,
+      link: (size = 14) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.1 0l2.8-2.8a5 5 0 0 0-7.1-7.1L11 4.8"/><path d="M14 11a5 5 0 0 0-7.1 0l-2.8 2.8a5 5 0 0 0 7.1 7.1L13 19.2"/></svg>`,
+      bell: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9a6 6 0 1 1 12 0c0 5 2 6.5 2 6.5H4S6 14 6 9Zm4.3 10a2 2 0 0 0 3.4 0"/></svg>`,
+      cmd: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3Z"/></svg>`,
+      more: (size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>`,
+      user: (size = 15) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M5 20c0-3.5 3.1-6 7-6s7 2.5 7 6"/></svg>`,
+    };
+
+    /* =========================================================================
+       Synthetic Desensitized Dataset (@mori, @work, @linye, @paperfold, @kitelab)
+       ========================================================================= */
+    const POSTS = [
+      {
+        id: 'p_contour',
+        initials: '林',
+        authorName: '林野',
+        authorHandle: 'linye',
+        titleSummary: 'Contour · 让矢量线条在 GPU 细分曲面上长出等高地形',
+        fullText: '把这周写的开源小工具 Contour 整理出来了：直接把 SVG 矢量路径投射到 GPU 细分网格上生成等高地形线，零第三方运行时依赖，WebGPU 与 Metal 后端都能稳定跑满 120fps。\n\n仓库里附带了完整的帧耗时采样和离线导出命令行，适合拿来做技术文档配图或地图底纹。',
+        codeSnippet: 'pnpm dlx @contour/cli render terrain.svg \\\n  --fps 120 --out contour.webp',
+        relativeTime: '刚刚',
+        publishedAt: '2026-12-27 20:42',
+        sourceLabel: '我的收藏',
+        sourceKind: 'bookmark',
+        unread: true,
+        isExcerpt: false,
+        hasMedia: true,
+        mediaPartialFailed: false,
+        links: [
+          { label: 'github.com/contour-rs/contour', url: 'https://github.com/contour-rs/contour' }
+        ],
+        memoryBadges: ['收藏过 · 今天', '看过 · 20分钟前'],
+        postUrl: 'https://x.com/linye/status/1872501'
+      },
+      {
+        id: 'p_paperfold',
+        initials: 'PF',
+        authorName: 'Paperfold Studio',
+        authorHandle: 'paperfold',
+        titleSummary: '从纸张到屏幕的留白：桌面阅读工具为什么不该滥用卡片嵌套',
+        fullText: '很多效率软件让人疲惫，不是因为字太小，而是每一行数据外面都套了一层圆角卡片、阴影和高亮胶囊。把容器退回到安静的纸白或炭灰平面，只保留 1px 低对比分割线和 4px 间距节奏，连续读两小时眼睛也不会发紧。\n\n排版应当服务正文，而不是抢正文的风头。',
+        codeSnippet: '',
+        relativeTime: '18分钟前',
+        publishedAt: '2026-12-27 19:15',
+        sourceLabel: '我的收藏',
+        sourceKind: 'bookmark',
+        unread: true,
+        isExcerpt: false,
+        hasMedia: false,
+        mediaPartialFailed: false,
+        links: [],
+        memoryBadges: ['收藏过 · 今天'],
+        postUrl: 'https://x.com/paperfold/status/1872488'
+      },
+      {
+        id: 'p_kitelab',
+        initials: 'KL',
+        authorName: 'KiteLab',
+        authorHandle: 'kitelab',
+        titleSummary: '给独立开发者的 16px 像素对齐线性图标规范与两份对照实现',
+        fullText: '小尺寸工具栏图标最怕粗细不均：16px 视口统一用 1.65px 描边并对齐半像素网格，比盲目缩放 24px 图标清晰得多。这里放了图标库源码和在线网格检查器两份地址，按需自取。',
+        codeSnippet: '',
+        relativeTime: '1小时前',
+        publishedAt: '2026-12-27 18:04',
+        sourceLabel: '浏览足迹 · 6天后到期',
+        sourceKind: 'footprint',
+        unread: false,
+        isExcerpt: false,
+        hasMedia: false,
+        mediaPartialFailed: false,
+        links: [
+          { label: 'github.com/kitelab/micro-icons', url: 'https://github.com/kitelab/micro-icons' },
+          { label: 'icons.example.com/grid-inspector', url: 'https://icons.example.com/grid-inspector' }
+        ],
+        memoryBadges: ['看过 · 1小时前'],
+        postUrl: 'https://x.com/kitelab/status/1872410'
+      },
+      {
+        id: 'p_sqlite',
+        initials: 'MO',
+        authorName: 'Mori',
+        authorHandle: 'mori',
+        titleSummary: 'Electron 主进程零阻塞：把 node:sqlite 放进单连接 Worker 串行队列',
+        fullText: '记录一下本地存储选型复盘：不需要额外编译 C++ 原生模块，直接用 Node 22 内置的 node:sqlite DatabaseSync 放进专用 worker_threads，配合排他锁 core.lock 串行跑事务。大体积官方档案导入期间，按快捷键唤起搜索浮窗依然保持即时响应。',
+        codeSnippet: 'const db = new DatabaseSync(dbPath, { open: true });\ndb.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");',
+        relativeTime: '12月19日',
+        publishedAt: '2026-12-19 22:10',
+        sourceLabel: '个人时间轴 · 2026-12',
+        sourceKind: 'timeline',
+        unread: false,
+        isExcerpt: false,
+        hasMedia: false,
+        mediaPartialFailed: false,
+        links: [
+          { label: 'github.com/electron/fuses', url: 'https://github.com/electron/fuses' }
+        ],
+        memoryBadges: ['本人发布 · 2026-12', '收藏过 · 12月19日'],
+        postUrl: 'https://x.com/mori/status/1869102'
+      },
+      {
+        id: 'p_shortlink',
+        initials: 'TC',
+        authorName: 'TypeCraft',
+        authorHandle: 'typecraft',
+        titleSummary: '零配置命令行参数解析器对比笔记（仅含 t.co 短链样本）',
+        fullText: '整理了一份轻量 CLI 参数解析器的体积与冷启动对比表，详情见短链 t.co/x9Km2pQ 。',
+        codeSnippet: '',
+        relativeTime: '昨天',
+        publishedAt: '2026-12-26 16:30',
+        sourceLabel: '我的收藏',
+        sourceKind: 'bookmark',
+        unread: false,
+        isExcerpt: false,
+        hasMedia: false,
+        mediaPartialFailed: false,
+        links: [
+          { label: 't.co/x9Km2pQ', url: 'https://t.co/x9Km2pQ', isShortLink: true }
+        ],
+        memoryBadges: ['已收藏'],
+        postUrl: 'https://x.com/typecraft/status/1871024'
+      },
+      {
+        id: 'p_longstress',
+        initials: 'AK',
+        authorName: 'Alexandros Konstantinidis',
+        authorHandle: 'alexandros_konstantinidis_graphics',
+        titleSummary: 'WebGPU 跨平台着色器编译缓存与细分曲面管线记录',
+        fullText: '折叠长帖未展开即收藏时，仅保存当时屏幕已展开的可见正文并标记 [节选]。超长链接折行示例：https://github.com/contour-graphics/gpu-subdivision-terrain-pipeline/releases/tag/v0.9.4-rc2',
+        codeSnippet: '',
+        relativeTime: '12月12日',
+        publishedAt: '2026-12-12 11:08',
+        sourceLabel: '我的收藏',
+        sourceKind: 'bookmark',
+        unread: false,
+        isExcerpt: true,
+        hasMedia: true,
+        mediaPartialFailed: true,
+        links: [
+          { label: 'github.com/contour-graphics/gpu-subdivision-terrain-pipeline', url: 'https://github.com/contour-graphics/gpu-subdivision-terrain-pipeline/releases/tag/v0.9.4-rc2' }
+        ],
+        memoryBadges: ['已收藏'],
+        postUrl: 'https://x.com/alexandros_konstantinidis_graphics/status/1865009'
+      }
+    ];
+
+    const COMMANDS = [
+      { id: 'cmd_digest', title: '今日待阅（每日回顾）', subtitle: '安静查看最多 3 条未读收藏，打开列表不会自动标为已读', match: ['今日待阅', '待阅', '回顾', 'digest'] },
+      { id: 'cmd_month', title: '定位本人时间轴：2026年12月', subtitle: '直接跳转到 @mori 2026-12 原创发帖月份锚点', match: ['去年', '12月', '2026', '时间轴'] },
+      { id: 'cmd_pause', title: '暂停记录浏览足迹', subtitle: '停止新阅读采样，已有 7 天内有效足迹仍可离线检索', match: ['暂停', '足迹', 'pause'] },
+      { id: 'cmd_settings', title: '打开设置与存储偏好', subtitle: '快捷键、外观主题、双端配对与本地媒体缓存管理', match: ['设置', 'settings', '偏好'] }
+    ];
+
+    /* =========================================================================
+       Application Prototype State
+       ========================================================================= */
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('clean') === '1') {
+      document.body.classList.add('clean-shot');
+    }
+
+    const state = {
+      theme: params.get('theme') === 'light' ? 'light' : 'dark',
+      view: params.get('view') || 'palette',
+      // Palette state
+      palettePreset: params.get('preset') || 'normal', // normal | action | linkpick | privacy | empty_a | empty_b | empty_c | fault | ime
+      paletteQuery: params.get('q') || '',
+      paletteIndex: 0,
+      actionOpen: params.get('preset') === 'action' || params.get('preset') === 'linkpick',
+      actionMode: params.get('preset') === 'linkpick' ? 'links' : 'actions',
+      actionIndex: 0,
+      palettePartition: params.get('preset') === 'privacy' ? null : 'mori',
+      paletteFeedback: '',
+      imeSimulating: params.get('preset') === 'ime',
+
+      // Workbench state
+      wbMode: params.get('wbmode') || 'desktop', // desktop | ext | compact | narrow
+      wbSection: params.get('wbsec') || 'bookmarks', // bookmarks | footprints | timeline | subscriptions | personal_block | allowlist | settings
+      wbFilter: 'all', // all | unread | links
+      wbSelectedId: params.get('post') || 'p_contour',
+      wbMobileDetail: false,
+      wbMediaPartial: params.get('preset') === 'partial_media',
+      wbFeedback: '',
+
+      // Settings state
+      settingsPreset: params.get('spreset') || 'paired', // paired | sleeping | pending_verify | confirm_danger
+      settingsShortcut: '⌥ ⇧ Space',
+      settingsDiagOpen: false,
+      settingsDangerConfirm: params.get('spreset') === 'confirm_danger',
+      settingsDailyDigest: true,
+      settingsReunion: false,
+      settingsFootprint: true,
+      settingsLaunchAtLogin: true,
+
+      // Reference Window state
+      refPreset: params.get('rpreset') || 'normal', // normal | folded | hidden_switch | cross_confirm | saved
+      refPinned: true,
+      refFolded: params.get('rpreset') === 'folded',
+      refSaved: params.get('rpreset') === 'saved',
+      refConfirmingSave: params.get('rpreset') === 'cross_confirm',
+      refClosed: false,
+      refFeedback: '',
+
+      // Extension Popup state
+      popupPreset: params.get('ppreset') || 'paired', // paired | zero_hidden | temp_showing | post_detail | standalone | core_paused | logged_out
+      popupFilterOn: true,
+      popupHiddenCount: params.get('ppreset') === 'zero_hidden' ? 0 : 12,
+      popupTempShowing: params.get('ppreset') === 'temp_showing',
+      popupPostSaved: false,
+
+      // X On-Post state
+      xPreset: params.get('xpreset') || 'auto_collapse', // auto_collapse | menu_open | compact_shared | diag_mask | toast_undo | core_offline
+      xMenuOpen: params.get('xpreset') === 'menu_open',
+      xFeedMode: params.get('xpreset') === 'diag_mask' ? 'diag_mask' : params.get('xpreset') === 'compact_shared' ? 'compact_shared' : 'auto_collapse',
+      xMenuIndex: 0,
+      xMaskRevealed: false,
+      xBookmarked: true,
+      xAllowlisted: false,
+      xBlockedProtected: false,
+      xToast: params.get('xpreset') === 'toast_undo'
+        ? { text: '已加入个人过滤 · 当前因已关注仍保留显示', undo: true }
+        : params.get('xpreset') === 'core_offline'
+          ? { text: '已存到 X，本机未保存。启动 X-Helper 后可重试', retry: true }
+          : null,
+    };
+
+    const VIEWS = [
+      { id: 'palette', label: '1. 快捷搜索浮窗' },
+      { id: 'workbench', label: '2. 三栏工作台' },
+      { id: 'settings', label: '3. 设置界面' },
+      { id: 'reference', label: '4. 临时参考卡' },
+      { id: 'popup', label: '5. Chrome 扩展弹窗' },
+      { id: 'onpost', label: '6. X 原帖菜单与遮罩' },
+      { id: 'ext_workbench', label: '7. 扩展独立工作台' },
+      { id: 'compare', label: '8. 明暗对照与 Token' }
+    ];
+
+    function setTheme(next) {
+      state.theme = next;
+      document.documentElement.setAttribute('data-xh-theme', next);
+      document.getElementById('btn-theme-light').setAttribute('aria-selected', String(next === 'light'));
+      document.getElementById('btn-theme-dark').setAttribute('aria-selected', String(next === 'dark'));
+      render();
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    /* =========================================================================
+       View 1: Electron PaletteWindow (660 x 470px)
+       ========================================================================= */
+    function getFilteredPaletteEntries() {
+      const q = state.paletteQuery.trim().toLowerCase();
+      const entries = [];
+      if (q) {
+        for (const cmd of COMMANDS) {
+          if (cmd.title.toLowerCase().includes(q) || cmd.match.some(m => m.includes(q) || q.includes(m))) {
+            entries.push({ kind: 'command', cmd });
+          }
+        }
+      }
+      for (const post of POSTS) {
+        if (!q ||
+            post.titleSummary.toLowerCase().includes(q) ||
+            post.fullText.toLowerCase().includes(q) ||
+            post.authorHandle.toLowerCase().includes(q) ||
+            post.authorName.toLowerCase().includes(q) ||
+            post.links.some(l => l.url.toLowerCase().includes(q) || l.label.toLowerCase().includes(q))) {
+          entries.push({ kind: 'post', post });
+        }
+      }
+      return entries;
+    }
+
+    // Strict AC-F04-02 Enter decision: incomplete excerpts, t.co-only short links, and linkless posts ALWAYS open Action Panel!
+    function classifyEnterDecision(post) {
+      const clearLinks = (post.links || []).filter(l => !l.isShortLink);
+      if (post.isExcerpt) {
+        return { kind: 'open_action_menu', reason: 'excerpt_incomplete' };
+      }
+      if (clearLinks.length > 1) {
+        return { kind: 'choose_multiple_links', links: clearLinks };
+      }
+      if (clearLinks.length === 1) {
+        return { kind: 'copy_single_link', link: clearLinks[0] };
+      }
+      if ((post.links || []).some(l => l.isShortLink)) {
+        return { kind: 'open_action_menu', reason: 'short_link' };
+      }
+      return { kind: 'open_action_menu', reason: 'no_external_link' };
+    }
+
+    function buildPaletteActions(entry) {
+      if (!entry) return [];
+      if (entry.kind === 'command') {
+        return [
+          { id: 'run_cmd', icon: ICONS.cmd(14), label: '执行此命令', kbd: ['↵'] }
+        ];
+      }
+      const p = entry.post;
+      const clearLinks = p.links.filter(l => !l.isShortLink);
+      if (state.actionMode === 'links' && clearLinks.length > 1) {
+        return clearLinks.map((l, i) => ({
+          id: 'link_' + i,
+          icon: ICONS.link(14),
+          label: `复制外链 ${i + 1}：${l.label}`,
+          kbd: [String(i + 1), '↵'],
+          feedback: `已复制外链：${l.label}`
+        }));
+      }
+      const list = [];
+      if (clearLinks.length === 1) {
+        list.push({
+          id: 'copy_ext',
+          icon: ICONS.link(14),
+          label: p.isExcerpt ? `复制可见外链（${clearLinks[0].label}）` : `复制外链（${clearLinks[0].label}）`,
+          kbd: p.isExcerpt ? [] : ['↵'],
+          feedback: `已复制外链：${clearLinks[0].label}`
+        });
+      } else if (clearLinks.length > 1) {
+        list.push({ id: 'pick_ext', icon: ICONS.link(14), label: `选择并复制外链（共 ${clearLinks.length} 条）`, kbd: ['↵'], switchToLinks: true });
+      }
+      list.push(
+        { id: 'copy_post', icon: ICONS.copy(14), label: '复制原帖地址', kbd: ['⌘', '↵'], feedback: `已复制原帖地址：x.com/${p.authorHandle}` },
+        { id: 'open_post', icon: ICONS.external(14), label: '在浏览器打开原帖', kbd: ['⌘', 'O'], feedback: '已在默认浏览器打开原帖' },
+        { sep: true },
+        { id: 'pin_ref', icon: ICONS.pin(14), label: '发到桌面参考卡', kbd: ['⌘', 'P'], feedback: '已置于桌面临时参考卡' },
+        { id: 'toggle_read', icon: ICONS.check(14), label: p.unread ? '标为已读' : '标为未读', kbd: ['⌘', 'M'], toggleRead: p },
+        { id: 'copy_md', icon: ICONS.bookmark(14), label: p.isExcerpt ? '复制 Markdown（含 [节选]）' : '复制 Markdown 引用', kbd: ['⌘', '⇧', 'C'], feedback: '已复制 Markdown 引用' }
+      );
+      return list;
+    }
+
+    function renderPaletteHTML() {
+      const preset = state.palettePreset;
+      const isPrivacy = preset === 'privacy' || !state.palettePartition;
+      const isFault = preset === 'fault';
+      const isEmpty = ['empty_a', 'empty_b', 'empty_c'].includes(preset);
+      const entries = isEmpty ? [] : getFilteredPaletteEntries();
+      if (state.paletteIndex >= entries.length) state.paletteIndex = Math.max(0, entries.length - 1);
+      const selectedEntry = entries[state.paletteIndex] || null;
+
+      // Primary Enter label linked dynamically via AC-F04-02 classifyEnterDecision
+      let primaryActionLabel = '展开操作';
+      if (selectedEntry?.kind === 'post') {
+        const dec = classifyEnterDecision(selectedEntry.post);
+        if (dec.kind === 'copy_single_link') primaryActionLabel = '复制外链';
+        else if (dec.kind === 'choose_multiple_links') primaryActionLabel = `选择外链 (${dec.links.length})`;
+        else primaryActionLabel = '展开操作';
+      } else if (selectedEntry?.kind === 'command') {
+        primaryActionLabel = '执行命令';
+      }
+
+      // Repo query extraction hint
+      const repoMatch = state.paletteQuery.match(/([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)/);
+
+      let bodyHTML = '';
+      if (isPrivacy) {
+        bodyHTML = `
+          <div style="padding: 28px 24px; display: flex; flex-direction: column; gap: 16px;">
+            <div>
+              <div style="font-size: 15px; font-weight: 600; color: var(--xh-text-primary); margin-bottom: 4px;">
+                选择要查看的本机账号
+              </div>
+              <div style="font-size: 12.5px; color: var(--xh-text-muted);">
+                为保护多账号隐私，选择前不显示任何收藏、足迹或每日回顾：
+              </div>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 6px;">
+              <button type="button" class="palette-row" aria-selected="true" data-act="pick-part" data-part="mori" style="border: 1px solid var(--xh-border); justify-content: space-between;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                  <span class="xh-avatar">MO</span>
+                  <div style="text-align: left;">
+                    <div style="font-size: 13.5px; font-weight: 600;">@mori</div>
+                    <div style="font-size: 12px; color: var(--xh-text-muted);">个人阅读 · 18 条收藏 · 102 条足迹</div>
+                  </div>
+                </div>
+                <span class="xh-kbd">1</span>
+              </button>
+              <button type="button" class="palette-row" data-act="pick-part" data-part="work" style="border: 1px solid var(--xh-border); justify-content: space-between;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                  <span class="xh-avatar">WK</span>
+                  <div style="text-align: left;">
+                    <div style="font-size: 13.5px; font-weight: 600;">@work</div>
+                    <div style="font-size: 12px; color: var(--xh-text-muted);">工作账号 · 9 条收藏 · 足迹已关闭</div>
+                  </div>
+                </div>
+                <span class="xh-kbd">2</span>
+              </button>
+            </div>
+          </div>`;
+      } else if (isFault) {
+        bodyHTML = `
+          <div style="padding: 46px 28px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px;" role="alert">
+            <div class="xh-tag xh-tag-danger">本地服务未响应</div>
+            <div style="font-size: 15px; font-weight: 600;">本地数据服务暂时不可读，无法执行检索</div>
+            <div style="font-size: 12.5px; color: var(--xh-text-muted); max-width: 420px;">
+              请检查 X-Helper 桌面服务状态后重试。网页端的首页过滤仍正常生效。
+            </div>
+            <div style="margin-top: 6px; display: flex; gap: 8px;">
+              <button type="button" class="xh-btn xh-btn-primary" data-act="reset-palette">重试连接</button>
+              <button type="button" class="xh-btn" data-act="goto-settings">打开设置</button>
+            </div>
+          </div>`;
+      } else if (isEmpty || entries.length === 0) {
+        const emptyCopy = preset === 'empty_b'
+          ? {
+              title: `未找到匹配（当前浏览足迹已关闭）`,
+              desc: `仅检索了 @${state.palettePartition} 分区的本地收藏与个人时间轴。开启浏览足迹后可找回最近 7 天读过的原帖。`,
+              cta: '去设置开启浏览足迹'
+            }
+          : preset === 'empty_c'
+            ? {
+                title: '桌面库暂无匹配',
+                desc: '浏览器扩展内的已有收藏与时间轴需完成本机一键配对迁移后，方可在关闭 Chrome 时离线检索。',
+                cta: '前往配对并迁移'
+              }
+            : {
+                title: `已查 @${state.palettePartition} 分区（收藏 · 本人时间轴 · 有效足迹），未找到匹配`,
+                desc: '即使 Chrome 已完全退出，本次查询也已覆盖全部已迁移本地资料。可尝试输入作者 @handle 或 GitHub 仓库 owner/repo。',
+                cta: '清空搜索词'
+              };
+        bodyHTML = `
+          <div style="padding: 54px 32px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 8px;">
+            <div style="color: var(--xh-text-muted); margin-bottom: 2px;">${ICONS.search(22)}</div>
+            <div style="font-size: 14px; font-weight: 600; color: var(--xh-text-primary);">${escapeHtml(emptyCopy.title)}</div>
+            <div style="font-size: 12.5px; color: var(--xh-text-muted); max-width: 440px; line-height: 1.5;">${escapeHtml(emptyCopy.desc)}</div>
+            <button type="button" class="xh-btn" style="margin-top: 8px;" data-act="reset-palette">${escapeHtml(emptyCopy.cta)}</button>
+          </div>`;
+      } else {
+        const sectionTitle = state.paletteQuery.trim()
+          ? `匹配结果 (${entries.length})`
+          : '最近保存与浏览';
+        const rowsHTML = entries.map((entry, idx) => {
+          const selected = idx === state.paletteIndex;
+          if (entry.kind === 'command') {
+            return `
+              <div class="palette-row" role="option" aria-selected="${selected}" data-idx="${idx}">
+                <span class="xh-avatar xh-avatar-cmd">${ICONS.cmd(14)}</span>
+                <div class="palette-row-main">
+                  <div class="palette-row-line1">
+                    <span class="palette-row-title">${escapeHtml(entry.cmd.title)}</span>
+                    <span class="xh-tag">命令</span>
+                  </div>
+                  <div class="palette-row-line2">${escapeHtml(entry.cmd.subtitle)}</div>
+                </div>
+                <div class="palette-row-meta">
+                  <span>执行</span>
+                  <span class="xh-kbd">↵</span>
+                </div>
+              </div>`;
+          }
+          const p = entry.post;
+          const secondaryParts = [`@${p.authorHandle}`];
+          if (p.links.length === 1) secondaryParts.push(p.links[0].label);
+          else if (p.links.length > 1) secondaryParts.push(`${p.links[0].label} 等 ${p.links.length} 条外链`);
+          else secondaryParts.push(p.sourceLabel);
+          if (p.memoryBadges.length > 1) secondaryParts.push(p.memoryBadges.join(' · '));
+
+          const srcIcon = p.sourceKind === 'bookmark'
+            ? ICONS.bookmark(13)
+            : p.sourceKind === 'timeline'
+              ? ICONS.timeline(13)
+              : ICONS.footprint(13);
+
+          return `
+            <div class="palette-row" role="option" aria-selected="${selected}" data-idx="${idx}">
+              <span class="xh-avatar">${escapeHtml(p.initials)}</span>
+              <div class="palette-row-main">
+                <div class="palette-row-line1">
+                  ${p.unread ? '<span class="xh-dot" title="未读收藏"></span>' : ''}
+                  <span class="palette-row-title">${escapeHtml(p.titleSummary)}</span>
+                  ${p.isExcerpt ? '<span class="xh-tag xh-tag-warn">[节选]</span>' : ''}
+                </div>
+                <div class="palette-row-line2">${escapeHtml(secondaryParts.join(' · '))}</div>
+              </div>
+              <div class="palette-row-meta tabular">
+                <span>${escapeHtml(p.relativeTime)}</span>
+                <span style="opacity: 0.72;" title="${escapeHtml(p.sourceLabel)}">${srcIcon}</span>
+              </div>
+            </div>`;
+        }).join('');
+
+        bodyHTML = `
+          <div class="palette-list" role="listbox" aria-label="快捷搜索结果">
+            <div class="palette-group-title">
+              <span>${escapeHtml(sectionTitle)}</span>
+              ${!state.paletteQuery.trim() ? '<span>今日待阅 2 条 · 按 ↑↓ 浏览</span>' : ''}
+            </div>
+            ${rowsHTML}
+          </div>`;
+      }
+
+      // Action Panel Overlay
+      let actionPanelHTML = '';
+      if (!isPrivacy && !isFault && state.actionOpen && selectedEntry) {
+        const rawActions = buildPaletteActions(selectedEntry);
+        const selectableActions = rawActions.filter(a => !a.sep);
+        if (state.actionIndex >= selectableActions.length) state.actionIndex = 0;
+        let selCursor = -1;
+        const itemsHTML = rawActions.map(item => {
+          if (item.sep) return '<div class="action-sep" role="separator"></div>';
+          selCursor += 1;
+          const isActSel = selCursor === state.actionIndex;
+          const kbds = item.kbd.map(k => `<span class="xh-kbd">${escapeHtml(k)}</span>`).join('');
+          return `
+            <button type="button" class="action-item" role="menuitem" aria-selected="${isActSel}" data-action-idx="${selCursor}">
+              <span class="action-item-left">
+                <span style="color: var(--xh-text-muted); display: inline-flex;">${item.icon}</span>
+                <span>${escapeHtml(item.label)}</span>
+              </span>
+              <span class="xh-kbd-group">${kbds}</span>
+            </button>`;
+        }).join('');
+
+        const headTitle = selectedEntry.kind === 'post'
+          ? (state.actionMode === 'links' ? '选择要复制的外链' : `@${selectedEntry.post.authorHandle} · 操作`)
+          : '命令操作';
+
+        actionPanelHTML = `
+          <div class="action-panel" role="menu" aria-label="上下文操作菜单">
+            <div class="action-panel-head">
+              <span>${escapeHtml(headTitle)}</span>
+              <span class="xh-kbd">Esc</span>
+            </div>
+            ${itemsHTML}
+          </div>`;
+      }
+
+      return `
+        <section class="palette-window" aria-label="X-Helper 快捷搜索浮窗">
+          <div class="palette-top">
+            <button type="button" class="xh-icon-btn" data-act="palette-back" aria-label="返回或收起">
+              ${state.paletteQuery || state.actionOpen ? ICONS.arrowLeft(16) : ICONS.search(16)}
+            </button>
+            <input
+              id="palette-input"
+              class="palette-search-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="${isPrivacy ? '请先选择本机账号分区…' : '搜索帖子、作者或网址…'}"
+              value="${escapeHtml(state.paletteQuery)}"
+              ${isPrivacy ? 'disabled' : ''}
+            />
+            ${repoMatch ? `<span class="xh-tag xh-tag-accent">${escapeHtml(repoMatch[1])}</span>` : ''}
+            ${state.imeSimulating ? `<span class="xh-tag xh-tag-warn" title="isComposing === true 期间方向键与回车仅交由输入法选词">拼音选词中 · IME 保护</span>` : ''}
+            <button type="button" class="xh-tag" data-act="toggle-partition" title="点击切换账号分区（不可变 partitionId 隔离）">
+              <span class="xh-dot ${isPrivacy ? 'xh-dot-warn' : ''}"></span>
+              <span>${isPrivacy ? '未选分区' : '@' + escapeHtml(state.palettePartition)}</span>
+            </button>
+          </div>
+
+          ${bodyHTML}
+          ${actionPanelHTML}
+
+          <footer class="palette-footer">
+            <div class="palette-footer-brand">
+              ${ICONS.logo(16)}
+              <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                ${escapeHtml(state.paletteFeedback || 'X-Helper')}
+              </span>
+            </div>
+            ${!isPrivacy && !isFault ? `
+            <div class="palette-footer-actions">
+              <button type="button" class="footer-action-btn" data-act="primary-enter">
+                <span>${escapeHtml(primaryActionLabel)}</span>
+                <span class="xh-kbd">↵</span>
+              </button>
+              <span class="footer-divider"></span>
+              <button type="button" class="footer-action-btn" data-act="copy-origin">
+                <span>复制原帖</span>
+                <span class="xh-kbd-group"><span class="xh-kbd">⌘</span><span class="xh-kbd">↵</span></span>
+              </button>
+              <span class="footer-divider"></span>
+              <button type="button" class="footer-action-btn" data-act="toggle-actions">
+                <span>操作</span>
+                <span class="xh-kbd">Tab</span>
+              </button>
+            </div>` : `
+            <div class="palette-footer-actions">
+              <span style="font-size: 11.5px;">收起浮窗</span>
+              <span class="xh-kbd">Esc</span>
+            </div>`}
+          </footer>
+        </section>`;
+    }
+
+    /* =========================================================================
+       View 2 & 7: Three-Column Workbench (Desktop & Extension Standalone)
+       ========================================================================= */
+    function renderFilteringPaneHTML(section) {
+      if (section === 'subscriptions') {
+        return `
+          <div class="wb-full-pane">
+            <div class="wb-detail-toolbar">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <strong style="font-size: 15px;">名单订阅</strong>
+                <span class="xh-tag">2 个订阅源生效中</span>
+              </div>
+              <button type="button" class="xh-btn xh-btn-primary" data-act="wb-toast" data-msg="已打开静态 HTTPS 纯数据订阅导入框">+ 添加订阅源</button>
+            </div>
+            <div class="settings-wrap">
+              <div class="settings-inner">
+                <div class="xh-banner xh-banner-warn">
+                  <div>
+                    <strong style="display: block; margin-bottom: 2px;">「中文时间流高噪营销号整理」有更新待确认</strong>
+                    <span>本次新增 14 个账号、移除 2 个账号。确认前继续使用当前版本。</span>
+                  </div>
+                  <div style="display: flex; gap: 6px; flex: none;">
+                    <button type="button" class="xh-btn" data-act="wb-toast" data-msg="已展开 16 项变动明细">查看明细</button>
+                    <button type="button" class="xh-btn xh-btn-primary" data-act="wb-toast" data-msg="名单更新已生效">确认更新</button>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-row">
+                    <div class="settings-row-info">
+                      <div class="settings-row-label">
+                        <span>中文时间流高噪营销号整理</span>
+                        <span class="xh-tag tabular">386 项</span>
+                        <span class="xh-tag xh-tag-warn">有更新</span>
+                      </div>
+                      <div class="settings-row-desc">lists.example.com/x-noise-curated-zh.json · 更新于 12月20日</div>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                      <button type="button" class="xh-btn" data-act="wb-toast" data-msg="已恢复到上一版本">恢复旧版</button>
+                      <button type="button" class="xh-switch" role="switch" aria-checked="true" aria-label="启用该订阅"></button>
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-info">
+                      <div class="settings-row-label">
+                        <span>加密货币自动回复机器人名单</span>
+                        <span class="xh-tag tabular">512 项</span>
+                      </div>
+                      <div class="settings-row-desc">lists.example.com/crypto-spam-bots.json · 已是最新</div>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                      <button type="button" class="xh-btn xh-btn-ghost" data-act="wb-toast" data-msg="已是最新版本">检查更新</button>
+                      <button type="button" class="xh-switch" role="switch" aria-checked="true" aria-label="启用该订阅"></button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      }
+
+      const isAllow = section === 'allowlist';
+      const handles = isAllow
+        ? [
+            { h: 'linye', note: '从原帖盾牌菜单添加 · 始终显示（最高优先级）', date: '12月27日' },
+            { h: 'paperfold', note: '设计系统参考作者 · 始终显示', date: '12月21日' },
+            { h: 'electronjs', note: '官方发布账号 · 始终显示', date: '12月05日' }
+          ]
+        : [
+            { h: 'noise_daily', note: '首页高频搬运营销 · 仅在未关注且证据明确时遮罩', date: '12月26日' },
+            { h: 'viral_clip_farm', note: '从原帖盾牌添加 · 本地过滤', date: '12月24日' },
+            { h: 'engagement_bait_01', note: '批量导入 · 本地过滤', date: '12月19日' },
+            { h: 'auto_reply_bot99', note: '批量导入 · 本地过滤', date: '12月15日' },
+            { h: 'promo_giveaway_x', note: '从原帖盾牌添加 · 本地过滤', date: '12月10日' }
+          ];
+
+      return `
+        <div class="wb-full-pane">
+          <div class="wb-detail-toolbar">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <strong style="font-size: 15px;">${isAllow ? '白名单（始终显示）' : '个人过滤名单'}</strong>
+              <span class="xh-tag tabular">${handles.length} 位作者</span>
+            </div>
+            <div style="display: flex; gap: 8px;">
+              <button type="button" class="xh-btn" data-act="wb-toast" data-msg="已导出当前分区纯文本名单">导出文本</button>
+              <button type="button" class="xh-btn xh-btn-primary" data-act="wb-toast" data-msg="已打开批量添加句柄抽屉">+ 批量添加</button>
+            </div>
+          </div>
+          <div class="settings-wrap">
+            <div class="settings-inner">
+              <div class="xh-banner">
+                <span>${isAllow
+                  ? '白名单优先级高于一切个人过滤与社区订阅名单；仅作用于当前 @mori 分区，不修改 X 线上关注关系。'
+                  : '仅在本机对 X 首页主栏未关注作者进行等高遮罩；本人、已关注作者及关系未确认帖子一律保守原样放行。'}</span>
+              </div>
+              <div class="settings-group">
+                ${handles.map(item => `
+                  <div class="settings-row">
+                    <div class="settings-row-info">
+                      <div class="settings-row-label"><span style="font-family: var(--xh-font-mono);">@${escapeHtml(item.h)}</span></div>
+                      <div class="settings-row-desc">${escapeHtml(item.note)} · 添加于 ${escapeHtml(item.date)}</div>
+                    </div>
+                    <button type="button" class="xh-btn xh-btn-ghost" data-act="wb-toast" data-msg="已从名单移除 @${escapeHtml(item.h)}">移除</button>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function renderSettingsInnerHTML() {
+      const sp = state.settingsPreset;
+      const filterSub = sp === 'sleeping'
+        ? '浏览器扩展当前未连接或处于休眠 · 打开 X 页面或扩展弹窗后可同步'
+        : sp === 'pending_verify'
+          ? '状态待核对 · 重新连接浏览器后自动同步最新状态'
+          : '已与浏览器扩展同步 · 仅作用于 X 首页「为你推荐」，保留已关注作者';
+
+      return `
+        <div class="settings-wrap">
+          <div class="settings-inner">
+            <div class="settings-header">
+              <div>
+                <h1 style="font-size: 18px; font-weight: 600; margin: 0 0 3px;">设置</h1>
+                <div style="font-size: 12.5px; color: var(--xh-text-muted);">当前账号 @mori</div>
+              </div>
+              <span class="xh-tag ${sp === 'pending_verify' ? 'xh-tag-warn' : ''}">
+                <span class="xh-dot ${sp === 'sleeping' ? 'xh-dot-muted' : sp === 'pending_verify' ? 'xh-dot-warn' : ''}"></span>
+                <span>${sp === 'sleeping' ? '扩展休眠中' : sp === 'pending_verify' ? '状态待核对' : '已连接浏览器'}</span>
+              </span>
+            </div>
+
+            <!-- Section 1: 通用与外观 -->
+            <section>
+              <h2 class="settings-section-title">通用与快捷搜索</h2>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div class="settings-row-info">
+                    <div class="settings-row-label">外观主题</div>
+                    <div class="settings-row-desc">浅色与深色模式独立调校对比度，适合长时间阅读</div>
+                  </div>
+                  <div class="xh-segmented">
+                    <button type="button" class="xh-seg-item" aria-selected="${state.theme === 'light'}" data-act="set-theme" data-theme="light">浅色</button>
+                    <button type="button" class="xh-seg-item" aria-selected="${state.theme === 'dark'}" data-act="set-theme" data-theme="dark">深色</button>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-row-info">
+                    <div class="settings-row-label">快捷搜索热键</div>
+                    <div class="settings-row-desc">在任意应用内随时唤起搜索并复制链接</div>
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 6px;">
+                    <span class="xh-kbd-group">
+                      <span class="xh-kbd">⌥</span><span class="xh-kbd">⇧</span><span class="xh-kbd">Space</span>
+                    </span>
+                    <button type="button" class="xh-btn xh-btn-ghost" data-act="wb-toast" data-msg="请按下新的快捷键组合（按 Esc 取消）">修改</button>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-row-info">
+                    <div class="settings-row-label">登录时驻留菜单栏</div>
+                    <div class="settings-row-desc">关闭工作台窗口后仍在顶部菜单栏运行，随时响应快捷键与网页收藏</div>
+                  </div>
+                  <button type="button" class="xh-switch" role="switch" aria-checked="${state.settingsLaunchAtLogin}" data-act="toggle-setting" data-key="settingsLaunchAtLogin" aria-label="开机驻留菜单栏"></button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Section 2: 网页过滤与阅读记录 -->
+            <section>
+              <h2 class="settings-section-title">过滤与阅读</h2>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div class="settings-row-info">
+                    <div class="settings-row-label">
+                      <span>首页过滤</span>
+                      ${sp === 'pending_verify' ? '<span class="xh-tag xh-tag-warn">状态待核对</span>' : ''}
+                    </div>
+                    <div class="settings-row-desc" style="${sp === 'pending_verify' ? 'color: var(--xh-warn-text);' : ''}">${escapeHtml(filterSub)}</div>
+                  </div>
+                  <button
+                    type="button"
+                    class="xh-switch"
+                    role="switch"
+                    aria-checked="true"
+                    aria-disabled="${sp !== 'paired'}"
+                    ${sp !== 'paired' ? 'disabled' : ''}
+                    data-act="wb-toast"
+                    data-msg="已同步首页过滤开关"
+                    aria-label="首页过滤总开关"
+                  ></button>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-row-info">
+                    <div class="settings-row-label">浏览足迹</div>
+                    <div class="settings-row-desc">记录最近 7 天实际读过的原创帖文字与链接（最多 1,000 条），不自动下载图片</div>
+                  </div>
+                  <button type="button" class="xh-switch" role="switch" aria-checked="${state.settingsFootprint}" data-act="toggle-setting" data-key="settingsFootprint" aria-label="浏览足迹"></button>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-row-info">
+                    <div class="settings-row-label">每日回顾</div>
+                    <div class="settings-row-desc">在工作台安静展示最多 3 条未读收藏，默认不发送系统通知</div>
+                  </div>
+                  <button type="button" class="xh-switch" role="switch" aria-checked="${state.settingsDailyDigest}" data-act="toggle-setting" data-key="settingsDailyDigest" aria-label="每日回顾"></button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Section 3: 本地存储 -->
+            <section>
+              <h2 class="settings-section-title">本地存储</h2>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div class="settings-row-info">
+                    <div class="settings-row-label">
+                      <span>本地收藏与时间轴</span>
+                      <span class="xh-tag tabular">14.2 MB</span>
+                    </div>
+                    <div class="settings-row-desc">浏览器与桌面端共享同一份本机资料；彻底退出桌面应用期间将暂停新增网页收藏</div>
+                  </div>
+                  <button type="button" class="xh-btn" data-act="wb-toast" data-msg="已导出 @mori 本地备份">导出备份</button>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-row-info">
+                    <div class="settings-row-label">
+                      <span>本地图片缓存</span>
+                      <span class="xh-tag tabular">128.6 MB</span>
+                    </div>
+                    <div class="settings-row-desc">可单独清理离线图片释放空间，所有已保存的帖子正文与链接均会保留</div>
+                  </div>
+                  <button type="button" class="xh-btn" data-act="wb-toast" data-msg="清理图片前将二次确认，帖子文字与链接完整保留">清理图片</button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Progressive Disclosure: Diagnostics -->
+            <section>
+              <button type="button" class="xh-btn xh-btn-ghost" data-act="toggle-diag" style="padding: 0 4px; font-size: 12.5px;">
+                <span>${state.settingsDiagOpen ? '▾ 收起高级选项' : '▸ 高级与性能诊断'}</span>
+              </button>
+              ${state.settingsDiagOpen ? `
+              <div class="settings-group" style="margin-top: 8px;">
+                <div class="settings-row">
+                  <div class="settings-row-info">
+                    <div class="settings-row-label">临时响应耗时统计（默认关闭）</div>
+                    <div class="settings-row-desc">仅在当前运行期间统计搜索窗响应速度，不记录任何账号或帖子内容，关闭即清空</div>
+                  </div>
+                  <button type="button" class="xh-btn" data-act="wb-toast" data-msg="已开启临时耗时统计">开启统计</button>
+                </div>
+              </div>` : ''}
+            </section>
+
+            <!-- Isolated Danger Zone with Secondary Confirmation -->
+            <section class="settings-danger-zone" aria-label="解绑与清理操作">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;">
+                <div>
+                  <div style="font-size: 13.5px; font-weight: 600; color: var(--xh-danger-text);">断开连接或清空浏览足迹</div>
+                  <div style="font-size: 12px; color: var(--xh-text-muted); margin-top: 2px;">断开桌面连接不会删除已有收藏，也可选择先将资料导回浏览器扩展</div>
+                </div>
+                <div style="display: flex; gap: 8px;">
+                  <button type="button" class="xh-btn" data-act="toggle-danger">断开桌面连接…</button>
+                  <button type="button" class="xh-btn xh-btn-danger" data-act="toggle-danger">清空浏览足迹…</button>
+                </div>
+              </div>
+              ${state.settingsDangerConfirm ? `
+              <div style="padding-top: 10px; border-top: 1px solid var(--xh-danger-border); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+                <span style="font-size: 12.5px; color: var(--xh-danger-text); font-weight: 500;">
+                  确认清空 @mori 的 102 条浏览足迹？此操作不可撤销，已保存的收藏不受影响。
+                </span>
+                <div style="display: flex; gap: 6px;">
+                  <button type="button" class="xh-btn" data-act="toggle-danger">取消</button>
+                  <button type="button" class="xh-btn xh-btn-danger" data-act="confirm-clear-fp">确认清空</button>
+                </div>
+              </div>` : ''}
+            </section>
+          </div>
+        </div>`;
+    }
+
+    function renderWorkbenchHTML(forceExtPage = false, forceSettings = false) {
+      const isExt = forceExtPage || state.wbMode === 'ext';
+      const isCompact = !isExt && state.wbMode === 'compact';
+      const isNarrow = !isExt && state.wbMode === 'narrow';
+      const activeSec = forceSettings ? 'settings' : state.wbSection;
+
+      const filteredPosts = POSTS.filter(p => {
+        if (activeSec === 'footprints') return p.sourceKind === 'footprint' || p.memoryBadges.some(b => b.startsWith('看过'));
+        if (activeSec === 'timeline') return p.authorHandle === 'mori';
+        if (state.wbFilter === 'unread') return p.unread;
+        if (state.wbFilter === 'links') return p.links.length > 0;
+        return true;
+      });
+
+      const selectedPost = filteredPosts.find(p => p.id === state.wbSelectedId) || filteredPosts[0] || POSTS[0];
+      const showPartialMedia = state.wbMediaPartial || selectedPost.mediaPartialFailed;
+
+      const navButton = (id, icon, label, count) => `
+        <button type="button" class="wb-nav-item" aria-current="${activeSec === id ? 'page' : 'false'}" data-act="wb-nav" data-sec="${id}" title="${escapeHtml(label)}">
+          <span class="wb-nav-left">
+            ${icon}
+            <span class="wb-label-text">${escapeHtml(label)}</span>
+          </span>
+          ${count !== undefined ? `<span class="wb-nav-count">${count}</span>` : ''}
+        </button>`;
+
+      const sidebarHTML = `
+        <aside class="wb-sidebar" aria-label="主导航">
+          ${!isExt ? `
+          <div class="macos-lights" aria-hidden="true">
+            <span class="macos-light c-close"></span>
+            <span class="macos-light c-min"></span>
+            <span class="macos-light c-max"></span>
+          </div>` : ''}
+          <div class="wb-brand">
+            ${ICONS.logo(20)}
+            <span class="wb-label-text">X-Helper</span>
+            ${isExt ? '<span class="xh-tag wb-label-text" style="margin-left: auto; font-size: 10.5px;">扩展页</span>' : ''}
+          </div>
+
+          <button type="button" class="wb-search-trigger" data-act="goto-palette" title="唤起快捷搜索 (⌥⇧Space)">
+            <span style="display: inline-flex; align-items: center; gap: 7px;">
+              ${ICONS.search(14)}
+              <span class="wb-label-text">搜索…</span>
+            </span>
+            <span class="xh-kbd wb-kbd-hint">${isExt ? '/' : '⌥⇧Space'}</span>
+          </button>
+
+          <div class="wb-group-label">资料库</div>
+          ${navButton('bookmarks', ICONS.bookmark(15), isExt ? '收藏与回顾' : '我的收藏', 18)}
+          ${navButton('footprints', ICONS.footprint(15), '浏览足迹', 102)}
+          ${navButton('timeline', ICONS.timeline(15), '个人时间轴', '2026')}
+
+          <div class="wb-group-label">首页过滤</div>
+          ${navButton('subscriptions', ICONS.listSub(15), '名单订阅', 2)}
+          ${navButton('personal_block', ICONS.filterOff(15), '个人过滤', 5)}
+          ${navButton('allowlist', ICONS.allowUser(15), '白名单', 3)}
+
+          <div class="wb-sidebar-foot">
+            ${navButton('settings', ICONS.settings(15), isExt ? '设置与存储' : '设置')}
+            <button type="button" class="wb-nav-item" data-act="wb-toast" data-msg="当前查看账号 @mori" title="当前账号 @mori">
+              <span class="wb-nav-left">
+                <span class="xh-dot"></span>
+                <span class="wb-label-text" style="font-family: var(--xh-font-mono); font-size: 12.5px;">@mori</span>
+              </span>
+              <span class="wb-nav-count">${isExt ? '本地存储' : '已同步'}</span>
+            </button>
+          </div>
+        </aside>`;
+
+      let contentColumnsHTML = '';
+      if (activeSec === 'settings') {
+        contentColumnsHTML = `<div class="wb-full-pane">${renderSettingsInnerHTML()}</div>`;
+      } else if (['subscriptions', 'personal_block', 'allowlist'].includes(activeSec)) {
+        contentColumnsHTML = renderFilteringPaneHTML(activeSec);
+      } else {
+        const secTitle = activeSec === 'footprints' ? '浏览足迹' : activeSec === 'timeline' ? '个人时间轴' : (isExt ? '收藏与每日回顾' : '我的收藏');
+        const listColumnHTML = `
+          <section class="wb-list-col" aria-label="${escapeHtml(secTitle)}列表" style="${isNarrow && state.wbMobileDetail ? 'display:none;' : ''}">
+            <div class="wb-list-head">
+              <div class="wb-list-title-row">
+                <h2 class="wb-list-title">${escapeHtml(secTitle)}</h2>
+                <span style="font-size: 12px; color: var(--xh-text-muted);" class="tabular">${filteredPosts.length} 条记录</span>
+              </div>
+              ${activeSec === 'bookmarks' ? `
+              <div class="xh-segmented" style="width: 100%; display: grid; grid-template-columns: repeat(3, 1fr);">
+                <button type="button" class="xh-seg-item" aria-selected="${state.wbFilter === 'all'}" data-act="wb-filter" data-val="all">全部</button>
+                <button type="button" class="xh-seg-item" aria-selected="${state.wbFilter === 'unread'}" data-act="wb-filter" data-val="unread">未读 (2)</button>
+                <button type="button" class="xh-seg-item" aria-selected="${state.wbFilter === 'links'}" data-act="wb-filter" data-val="links">外链</button>
+              </div>` : activeSec === 'footprints' ? `
+              <div style="display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--xh-text-muted);">
+                <span>保留 7 天 · 自动过期剔除</span>
+                <button type="button" class="xh-btn xh-btn-ghost" style="height: 24px; font-size: 12px;" data-act="wb-toast" data-msg="已暂停新足迹采样，旧记录仍可检索">暂停记录</button>
+              </div>` : `
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <span class="xh-tag">2026 年 12 月</span>
+                <button type="button" class="xh-btn" style="height: 24px; font-size: 12px;" data-act="wb-toast" data-msg="支持导入 X 官方导出 ZIP（无 eval 安全解析，不倒删增量帖）">导入官方档案</button>
+              </div>`}
+            </div>
+            <div class="wb-list-scroll" role="listbox" aria-label="帖子列表">
+              ${isExt && activeSec === 'bookmarks' ? `
+              <div style="padding: 8px 10px; margin-bottom: 6px; border-radius: 8px; background: var(--xh-sidebar); border: 1px solid var(--xh-border); font-size: 12px; color: var(--xh-text-secondary); display: flex; justify-content: space-between; align-items: center;">
+                <span>每日回顾 · 今日 2 条待读</span>
+                <span style="color: var(--xh-text-muted);">本地存储</span>
+              </div>` : ''}
+              ${filteredPosts.map(p => `
+                <article class="wb-item-row" role="option" aria-selected="${p.id === selectedPost.id}" data-act="wb-select" data-id="${p.id}">
+                  <div class="wb-item-top">
+                    <div class="wb-item-author">
+                      <span class="xh-avatar xh-avatar-sm">${escapeHtml(p.initials)}</span>
+                      <span class="wb-item-name">${escapeHtml(p.authorName)}</span>
+                      <span class="wb-item-handle">@${escapeHtml(p.authorHandle)}</span>
+                    </div>
+                    <div class="wb-item-time tabular">
+                      ${p.unread ? '<span class="xh-dot" title="未读"></span>' : ''}
+                      <span>${escapeHtml(p.relativeTime)}</span>
+                    </div>
+                  </div>
+                  <p class="wb-item-summary">${p.isExcerpt ? '[节选] ' : ''}${escapeHtml(p.fullText)}</p>
+                </article>
+              `).join('')}
+            </div>
+          </section>`;
+
+        const detailColumnHTML = `
+          <section class="wb-detail-col" aria-label="帖子阅读详情" style="${isNarrow && !state.wbMobileDetail ? 'display:none;' : ''}">
+            <div class="wb-detail-toolbar">
+              <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+                ${isNarrow ? `<button type="button" class="xh-btn xh-btn-ghost" data-act="wb-back-list">${ICONS.arrowLeft(14)} 返回列表</button>` : ''}
+                <span style="font-size: 12.5px; color: var(--xh-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                  ${escapeHtml(selectedPost.memoryBadges.join(' · '))}
+                </span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px; flex: none;">
+                ${!isExt ? `<button type="button" class="xh-btn xh-btn-ghost" data-act="wb-toast" data-msg="已置顶到桌面参考窗（不抢焦点）">${ICONS.pin(14)} 置顶参考</button>` : ''}
+                <button type="button" class="xh-btn xh-btn-ghost" data-act="wb-toast" data-msg="已复制原帖链接">${ICONS.copy(14)} 复制链接</button>
+                <button type="button" class="xh-btn xh-btn-ghost" data-act="wb-toast" data-msg="已在浏览器打开 X 原帖">${ICONS.external(14)} 打开原帖</button>
+              </div>
+            </div>
+
+            <div class="wb-detail-body">
+              <div class="wb-author-bar">
+                <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                  <span class="xh-avatar" style="width: 34px; height: 34px; font-size: 13px;">${escapeHtml(selectedPost.initials)}</span>
+                  <div style="min-width: 0;">
+                    <div style="display: flex; align-items: center; gap: 6px;">
+                      <strong style="font-size: 14px;">${escapeHtml(selectedPost.authorName)}</strong>
+                      ${selectedPost.isExcerpt ? '<span class="xh-tag xh-tag-warn" title="仅保存了当时已展开的可见正文">[节选]</span>' : ''}
+                    </div>
+                    <div style="font-size: 12px; color: var(--xh-text-muted);" class="tabular">
+                      @${escapeHtml(selectedPost.authorHandle)} · ${escapeHtml(selectedPost.publishedAt)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              ${showPartialMedia ? `
+              <div class="xh-banner xh-banner-warn">
+                <span>正文与链接已保存 · 部分图片未完成离线保存（3/4）</span>
+                <button type="button" class="xh-btn" style="height: 24px; font-size: 12px;" data-act="wb-retry-media">重试保存图片</button>
+              </div>` : ''}
+
+              <div class="wb-prose">${escapeHtml(selectedPost.fullText)}</div>
+
+              ${selectedPost.codeSnippet ? `
+              <div style="position: relative;">
+                <pre class="ref-code" style="padding: 11px 14px;">${escapeHtml(selectedPost.codeSnippet)}</pre>
+              </div>` : ''}
+
+              ${selectedPost.hasMedia ? `
+              <div class="wb-media-frame">
+                <svg width="100%" height="156" viewBox="0 0 480 156" fill="none" aria-label="本地压缩图片快照示意" style="display: block;">
+                  <path d="M0 122 Q 95 72, 190 104 T 380 82 T 480 96" stroke="var(--xh-border-strong)" stroke-width="1.4" fill="none"/>
+                  <path d="M0 104 Q 105 46, 205 84 T 390 58 T 480 74" stroke="var(--xh-accent)" stroke-opacity="0.55" stroke-width="1.5" fill="none"/>
+                  <path d="M0 86 Q 115 24, 220 64 T 400 38 T 480 52" stroke="var(--xh-text-muted)" stroke-opacity="0.38" stroke-width="1.2" fill="none"/>
+                  <circle cx="205" cy="84" r="3.5" fill="var(--xh-accent)"/>
+                  <text x="16" y="26" fill="var(--xh-text-muted)" font-family="var(--xh-font-mono)" font-size="11">CONTOUR SUBDIVISION MESH · 120 FPS · OFFLINE SNAPSHOT</text>
+                </svg>
+                <div class="wb-media-caption">
+                  <span>本地图片快照 · 118 KB</span>
+                  <button type="button" class="xh-btn xh-btn-ghost" style="height: 22px; font-size: 11.5px;" data-act="wb-toast" data-msg="正在保存高清原图">保存原图</button>
+                </div>
+              </div>` : ''}
+
+              ${selectedPost.links.length > 0 ? `
+              <div style="display: flex; flex-direction: column; gap: 6px;">
+                <div style="font-size: 12px; font-weight: 500; color: var(--xh-text-muted);">相关外链 (${selectedPost.links.length})</div>
+                ${selectedPost.links.map(l => `
+                  <div class="wb-link-row">
+                    <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+                      <span style="color: var(--xh-text-muted); display: inline-flex;">${ICONS.link(14)}</span>
+                      <span class="wb-link-url">${escapeHtml(l.url)}</span>
+                    </div>
+                    <button type="button" class="xh-btn" style="height: 24px; font-size: 12px;" data-act="wb-toast" data-msg="已复制外链：${escapeHtml(l.label)}">复制</button>
+                  </div>
+                `).join('')}
+              </div>` : ''}
+            </div>
+
+            <footer class="wb-detail-footer">
+              <div style="display: flex; align-items: center; gap: 7px; min-width: 0;">
+                <span class="xh-dot"></span>
+                <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                  ${escapeHtml(state.wbFeedback || '已保存到本机')}
+                </span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px; flex: none;">
+                <button type="button" class="xh-btn xh-btn-ghost" style="height: 26px;" data-act="wb-toast" data-msg="已设为明早 09:00 提醒">${ICONS.bell(14)} 稍后提醒</button>
+                <button type="button" class="xh-btn ${selectedPost.unread ? 'xh-btn-primary' : ''}" style="height: 26px;" data-act="wb-toggle-read" data-id="${selectedPost.id}">
+                  ${ICONS.check(14)} ${selectedPost.unread ? '标为已读' : '已读'}
+                </button>
+              </div>
+            </footer>
+          </section>`;
+
+        contentColumnsHTML = listColumnHTML + detailColumnHTML;
+      }
+
+      const cls = ['workbench-window'];
+      if (isExt) cls.push('is-ext-page');
+      if (isCompact) cls.push('is-compact');
+      if (isNarrow) cls.push('is-narrow');
+
+      return `<section class="${cls.join(' ')}" aria-label="${isExt ? 'X-Helper 扩展独立工作台' : 'X-Helper 桌面三栏工作台'}">
+        ${sidebarHTML}
+        ${contentColumnsHTML}
+      </section>`;
+    }
+
+    /* =========================================================================
+       View 4: ReferenceWindow (360 x 320px Ephemeral Floating HUD)
+       ========================================================================= */
+    function renderReferenceHTML() {
+      const p = POSTS[0];
+      const isHiddenOnSwitch = state.refPreset === 'hidden_switch';
+      const isCrossAccount = state.refPreset === 'cross_confirm';
+
+      if (state.refClosed) {
+        return `
+          <div style="width: 360px; padding: 28px 22px; border-radius: 14px; background: var(--xh-canvas); border: 1px solid var(--xh-border); text-align: center; display: flex; flex-direction: column; gap: 10px; align-items: center;">
+            <span class="xh-tag">临时内容已清除</span>
+            <div style="font-size: 13.5px; color: var(--xh-text-secondary);">参考卡已关闭，未保存的帖子内容不会写入磁盘。</div>
+            <button type="button" class="xh-btn xh-btn-primary" data-act="ref-reopen">重新打开示例参考卡</button>
+          </div>`;
+      }
+
+      if (isHiddenOnSwitch) {
+        return `
+          <div style="width: 380px; padding: 24px 22px; border-radius: 14px; background: var(--xh-canvas); box-shadow: var(--xh-shadow-window); display: flex; flex-direction: column; gap: 12px;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <span class="xh-tag">当前桌面账号 @work</span>
+              <span class="xh-tag xh-tag-accent">跨账号自动隐藏</span>
+            </div>
+            <div style="font-size: 14px; font-weight: 600; color: var(--xh-text-primary);">已自动隐藏来自 @mori 的临时参考卡</div>
+            <div style="font-size: 12.5px; line-height: 1.5; color: var(--xh-text-muted);">
+              切换账号后默认暂隐其他账号的置顶参考卡，不暴露原帖正文。切回 @mori 时自动恢复，也可从顶部菜单栏临时查看。
+            </div>
+            <div style="display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px;">
+              <button type="button" class="xh-btn" data-act="ref-show-cross">从菜单栏临时查看 (@mori)</button>
+            </div>
+          </div>`;
+      }
+
+      return `
+        <section class="ref-window ${state.refFolded ? 'is-folded' : ''}" aria-label="X-Helper 桌面临时参考卡">
+          <header class="ref-head">
+            <div style="display: flex; align-items: center; gap: 7px; min-width: 0;">
+              <button type="button" class="xh-icon-btn" aria-pressed="${state.refPinned}" data-act="ref-pin" title="置顶浮动（不抢当前应用焦点）">
+                ${ICONS.pin(14)}
+              </button>
+              <span class="xh-tag ${isCrossAccount ? 'xh-tag-warn' : 'xh-tag-accent'}">
+                来自 @mori
+              </span>
+              <span style="font-size: 11.5px; color: var(--xh-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                ${state.refFolded ? '@linye · Contour' : (isCrossAccount ? '当前桌面 @work' : '临时参考')}
+              </span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 2px; flex: none;">
+              <button type="button" class="xh-icon-btn" data-act="ref-fold" aria-label="${state.refFolded ? '展开参考卡' : '折叠参考卡'}" title="${state.refFolded ? '展开' : '折叠'}">
+                ${ICONS.minus(14)}
+              </button>
+              <button type="button" class="xh-icon-btn" data-act="ref-close" aria-label="关闭并销毁参考卡" title="关闭并清除临时内容">
+                ${ICONS.close(14)}
+              </button>
+            </div>
+          </header>
+
+          ${!state.refFolded ? `
+          <div class="ref-body">
+            ${state.refConfirmingSave ? `
+            <div class="xh-banner xh-banner-warn" style="flex-direction: column; gap: 8px; padding: 9px 11px;">
+              <span style="font-size: 12px;">该卡片来自 <b>@mori</b>，将保存至 <b>@mori</b> 的收藏（不会混入 @work）。</span>
+              <div style="display: flex; justify-content: flex-end; gap: 6px; width: 100%;">
+                <button type="button" class="xh-btn" style="height: 24px; font-size: 12px;" data-act="ref-cancel-confirm">取消</button>
+                <button type="button" class="xh-btn xh-btn-primary" style="height: 24px; font-size: 12px;" data-act="ref-confirm-save">确认保存到 @mori</button>
+              </div>
+            </div>` : ''}
+
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+                <span class="xh-avatar xh-avatar-sm">林</span>
+                <span style="font-size: 13px; font-weight: 600;">林野</span>
+                <span style="font-size: 12px; color: var(--xh-text-muted);">@linye · 20:42</span>
+              </div>
+            </div>
+
+            <p class="ref-prose">直接把 SVG 矢量路径投射到 GPU 细分网格上生成等高地形线，零运行时依赖，WebGPU 与 Metal 稳定跑满 120fps。</p>
+
+            <pre class="ref-code">${escapeHtml(p.codeSnippet)}</pre>
+
+            <div class="wb-link-row" style="padding: 7px 10px;">
+              <span class="wb-link-url" style="font-size: 12px;">github.com/contour-rs/contour</span>
+              <button type="button" class="xh-btn" style="height: 22px; padding: 0 8px; font-size: 11.5px;" data-act="ref-copy-link">复制</button>
+            </div>
+          </div>
+
+          <footer class="ref-foot">
+            <button type="button" class="xh-btn xh-btn-ghost" style="height: 26px; font-size: 12px;" data-act="ref-copy-post">
+              ${ICONS.copy(13)} ${escapeHtml(state.refFeedback || '复制原帖')}
+            </button>
+            <button type="button" class="xh-btn ${state.refSaved ? '' : 'xh-btn-primary'}" style="height: 26px; font-size: 12px;" data-act="ref-save">
+              ${state.refSaved ? ICONS.check(13) + ' 已保存到 @mori' : ICONS.bookmark(13) + ' 保存收藏'}
+            </button>
+          </footer>` : ''}
+        </section>`;
+    }
+
+    /* =========================================================================
+       View 5: Chrome Extension Toolbar Popup (340px wide)
+       ========================================================================= */
+    function renderPopupHTML(overridePreset) {
+      const preset = overridePreset || state.popupPreset;
+      const loggedOut = preset === 'logged_out';
+      const filterOn = !loggedOut && state.popupFilterOn;
+      const isPostDetail = preset === 'post_detail';
+      const hiddenCount = preset === 'zero_hidden' || isPostDetail ? 0 : state.popupHiddenCount;
+      const tempShowing = preset === 'temp_showing' || state.popupTempShowing;
+
+      let heroSub = '已开启，仅作用于为你推荐';
+      if (loggedOut) heroSub = '请在已登录的 X 页面打开面板';
+      else if (!filterOn) heroSub = '已关闭，首页按原貌显示';
+
+      let contextBarHTML = '';
+      if (!loggedOut && isPostDetail) {
+        contextBarHTML = `
+          <div class="popup-context-bar">
+            <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">当前原帖 <span style="font-family: var(--xh-font-mono);">@linye</span></span>
+            <button type="button" class="xh-btn ${state.popupPostSaved ? '' : 'xh-btn-primary'}" style="height: 24px; padding: 0 9px; font-size: 12px;" data-act="popup-save-post">
+              ${state.popupPostSaved ? '已保存到本机' : '保存当前原帖'}
+            </button>
+          </div>`;
+      } else if (!loggedOut && filterOn && (tempShowing || hiddenCount > 0)) {
+        contextBarHTML = `
+          <div class="popup-context-bar">
+            <span>${tempShowing ? '本页暂时显示全部' : `本页已隐藏 ${hiddenCount} 条`}</span>
+            <button type="button" class="xh-btn" style="height: 24px; padding: 0 9px; font-size: 12px;" data-act="popup-toggle-temp">
+              ${tempShowing ? '恢复隐藏' : '临时显示'}
+            </button>
+          </div>`;
+      }
+
+      let footLeft = `<span style="display: inline-flex; align-items: center; gap: 6px;"><span class="xh-dot"></span><span>已连接桌面</span></span>`;
+      if (preset === 'standalone') {
+        footLeft = `<span style="display: inline-flex; align-items: center; gap: 6px;"><span class="xh-dot xh-dot-muted"></span><span>本地存储</span></span>`;
+      } else if (preset === 'core_paused') {
+        footLeft = `<span style="display: inline-flex; align-items: center; gap: 6px; color: var(--xh-warn-text);"><span class="xh-dot xh-dot-warn"></span><span>桌面已退出 · 共享收藏暂停</span></span>`;
+      } else if (loggedOut) {
+        footLeft = `<span>未识别到登录账号</span>`;
+      }
+
+      return `
+        <section class="popup-window" aria-label="X-Helper 浏览器工具栏弹窗">
+          <header class="popup-head">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              ${ICONS.logo(19)}
+              <strong style="font-size: 14px; font-weight: 600;">X-Helper</strong>
+            </div>
+            <span class="xh-tag" style="font-family: var(--xh-font-mono);">
+              ${loggedOut ? '未登录' : '@mori'}
+            </span>
+          </header>
+
+          <div
+            class="popup-hero ${loggedOut ? 'is-disabled' : ''}"
+            data-act="${loggedOut ? '' : 'popup-toggle-filter'}"
+            role="button"
+            tabindex="${loggedOut ? '-1' : '0'}"
+            aria-disabled="${loggedOut}"
+          >
+            <div class="popup-hero-top">
+              <span class="popup-hero-title">首页过滤</span>
+              <span
+                class="xh-switch"
+                role="switch"
+                aria-checked="${filterOn}"
+                aria-disabled="${loggedOut}"
+                aria-label="首页过滤总开关"
+              ></span>
+            </div>
+            <div class="popup-hero-sub">${escapeHtml(heroSub)}</div>
+          </div>
+
+          ${contextBarHTML}
+
+          <nav class="popup-nav-list" aria-label="过滤规则快捷入口">
+            <button type="button" class="popup-nav-row" ${loggedOut ? 'disabled' : ''} data-act="popup-jump" data-sec="subscriptions">
+              <span class="popup-nav-left">
+                ${ICONS.listSub(16)}
+                <span style="color: var(--xh-text-primary);">名单订阅</span>
+              </span>
+              <span class="popup-nav-right">
+                ${!loggedOut ? '<span class="xh-dot xh-dot-warn" title="有更新待确认"></span>' : ''}
+                <span>2</span>
+                ${ICONS.chevronRight(14)}
+              </span>
+            </button>
+
+            <button type="button" class="popup-nav-row" ${loggedOut ? 'disabled' : ''} data-act="popup-jump" data-sec="personal_block">
+              <span class="popup-nav-left">
+                ${ICONS.filterOff(16)}
+                <span style="color: var(--xh-text-primary);">个人过滤</span>
+              </span>
+              <span class="popup-nav-right">
+                <span>5</span>
+                ${ICONS.chevronRight(14)}
+              </span>
+            </button>
+
+            <button type="button" class="popup-nav-row" ${loggedOut ? 'disabled' : ''} data-act="popup-jump" data-sec="allowlist">
+              <span class="popup-nav-left">
+                ${ICONS.allowUser(16)}
+                <span style="color: var(--xh-text-primary);">白名单</span>
+              </span>
+              <span class="popup-nav-right">
+                <span>3</span>
+                ${ICONS.chevronRight(14)}
+              </span>
+            </button>
+          </nav>
+
+          <footer class="popup-foot">
+            ${footLeft}
+            <button type="button" class="xh-btn xh-btn-ghost" style="height: 26px; padding: 0 7px; font-size: 12px; color: var(--xh-accent);" data-act="goto-ext-wb">
+              <span>打开工作台</span>
+              ${ICONS.external(12)}
+            </button>
+          </footer>
+        </section>`;
+    }
+
+    /* =========================================================================
+       View 6: X On-Post Shield Trigger, Auto-Collapse (AC-F01-09) & Fallback Modes
+       ========================================================================= */
+    function renderOnPostHTML() {
+      const menuItems = [
+        {
+          id: 'x_allow',
+          icon: ICONS.allowUser(15),
+          label: state.xAllowlisted ? '从白名单移出' : '始终显示这位作者'
+        },
+        {
+          id: 'x_block',
+          icon: ICONS.filterOff(15),
+          label: state.xBlockedProtected ? '移出个人过滤' : '加入个人过滤'
+        },
+        { sep: true },
+        {
+          id: 'x_save',
+          icon: ICONS.bookmark(15),
+          label: '保存到本地收藏'
+        },
+        {
+          id: 'x_ref',
+          icon: ICONS.pin(15),
+          label: '发到桌面参考'
+        }
+      ];
+
+      let cursor = -1;
+      const menuRows = menuItems.map(item => {
+        if (item.sep) return '<div class="action-sep" role="separator"></div>';
+        cursor += 1;
+        const sel = cursor === state.xMenuIndex;
+        return `
+          <button type="button" class="action-item" role="menuitem" aria-selected="${sel}" data-xmenu-id="${item.id}" data-xmenu-idx="${cursor}">
+            <span class="action-item-left">
+              <span style="color: var(--xh-text-muted); display: inline-flex;">${item.icon}</span>
+              <span>${escapeHtml(item.label)}</span>
+            </span>
+          </button>`;
+      }).join('');
+
+      let filteredRowHTML = '';
+      if (state.xFeedMode === 'auto_collapse' && !state.xMaskRevealed) {
+        // Default AC-F01-09: 0px auto-collapsed! Zero screen space wasted; adjacent posts connect seamlessly!
+        filteredRowHTML = '';
+      } else if (state.xFeedMode === 'compact_shared' && !state.xMaskRevealed) {
+        // Fallback when multiple outer articles share one cellInnerDiv or focus is inside
+        filteredRowHTML = `
+          <div class="x-compact-strip">
+            <span>本地名单已过滤 <span style="font-family: var(--xh-font-mono);">@noise_daily</span>（同格含正常回复 · 仅折叠目标帖）</span>
+            <button type="button" class="xh-btn xh-btn-ghost" style="height: 22px; font-size: 11.5px;" data-act="x-reveal-mask">展开这条</button>
+          </div>`;
+      } else if (state.xFeedMode === 'diag_mask' && !state.xMaskRevealed) {
+        filteredRowHTML = `
+          <article class="x-tweet" style="min-height: 112px;">
+            <div class="x-equal-mask">
+              <span>[诊断模式等高遮罩] 本地名单已过滤 <span style="font-family: var(--xh-font-mono);">@noise_daily</span></span>
+              <button type="button" class="xh-btn" style="height: 26px; font-size: 12px;" data-act="x-reveal-mask">展开这条</button>
+            </div>
+          </article>`;
+      } else {
+        filteredRowHTML = `
+          <article class="x-tweet">
+            <div class="x-tweet-avatar">ND</div>
+            <div class="x-tweet-body">
+              <div class="x-tweet-top">
+                <div><strong style="font-size: 14px;">Noise Daily</strong> <span style="font-size: 13px; color: var(--xh-text-muted);">@noise_daily · 42分钟</span></div>
+                <button type="button" class="xh-btn xh-btn-ghost" style="height: 24px; font-size: 12px;" data-act="x-remask">恢复隐藏</button>
+              </div>
+              <div style="font-size: 13.5px; line-height: 1.55; color: var(--xh-text-secondary);">
+                【临时显示中 · 不记入浏览足迹】热门搬运合集清单……
+              </div>
+            </div>
+          </article>`;
+      }
+
+      const modeBadge = state.xFeedMode === 'diag_mask'
+        ? '诊断模式 · 等高占位'
+        : state.xFeedMode === 'compact_shared'
+          ? '多帖同格回退 · 32px 折叠'
+          : state.xMaskRevealed
+            ? '本页临时显示全部'
+            : '已自动收起 1 条命中帖';
+
+      return `
+        <section class="x-feed-shell" aria-label="X 首页信息流原帖操作与自动收起预览">
+          <header class="x-feed-header">
+            <span>为你推荐</span>
+            <span class="xh-tag" style="font-weight: 500;">${escapeHtml(modeBadge)}</span>
+          </header>
+
+          <!-- Post 1: Followed Author with Subtle Shield Icon & Floating Context Menu -->
+          <article class="x-tweet ${state.xMenuOpen ? 'is-menu-host' : ''}">
+            <div class="x-tweet-avatar">林</div>
+            <div class="x-tweet-body">
+              <div class="x-tweet-top">
+                <div style="display: flex; align-items: center; gap: 6px; min-width: 0;">
+                  <strong style="font-size: 14px;">林野</strong>
+                  <span style="font-size: 13px; color: var(--xh-text-muted);">@linye · 18分钟</span>
+                </div>
+                <div class="x-tweet-actions-top">
+                  <button
+                    type="button"
+                    id="x-shield-btn"
+                    class="x-shield-trigger"
+                    aria-label="X-Helper 原帖操作菜单"
+                    aria-haspopup="menu"
+                    aria-expanded="${state.xMenuOpen}"
+                    data-act="x-toggle-menu"
+                    title="X-Helper 原帖操作"
+                  >
+                    ${ICONS.shield(15)}
+                    <span class="x-shield-reunion-dot" title="你有这位作者的未读收藏"></span>
+                  </button>
+                  <button type="button" class="x-shield-trigger" aria-label="X 原生更多操作" style="opacity: 0.55;">
+                    ${ICONS.more(15)}
+                  </button>
+
+                  ${state.xMenuOpen ? `
+                  <div class="x-onpost-menu" role="menu" aria-label="X-Helper 原帖操作">
+                    <div class="action-panel-head">
+                      <span>@linye · 已关注</span>
+                      <span class="xh-kbd">Esc</span>
+                    </div>
+                    ${menuRows}
+                  </div>` : ''}
+                </div>
+              </div>
+
+              <div style="font-size: 14px; line-height: 1.58; color: var(--xh-text-primary);">
+                把这周写的开源小工具 Contour 整理出来了：直接把 SVG 矢量路径投射到 GPU 细分网格上生成等高地形线，WebGPU 与 Metal 稳定跑满 120fps。
+                <span style="color: var(--xh-accent);">github.com/contour-rs/contour</span>
+              </div>
+
+              <div class="x-tweet-engagement">
+                <span class="x-eng-btn">回复 12</span>
+                <span class="x-eng-btn">转发 38</span>
+                <span class="x-eng-btn">喜欢 246</span>
+                <button type="button" class="x-eng-btn ${state.xBookmarked ? 'is-bookmarked' : ''}" data-act="x-native-bookmark" title="点击 X 原生书签自动保存本机快照">
+                  ${ICONS.bookmark(14)}
+                  <span>${state.xBookmarked ? '已书签' : '书签'}</span>
+                </button>
+              </div>
+            </div>
+          </article>
+
+          ${filteredRowHTML}
+
+          <!-- Post 3: Adjacent Visible Post seamlessly fills space when Post 2 auto-collapses! -->
+          <article class="x-tweet" style="border-bottom: 0; padding-bottom: 46px;">
+            <div class="x-tweet-avatar">PF</div>
+            <div class="x-tweet-body">
+              <div class="x-tweet-top">
+                <div><strong style="font-size: 14px;">Paperfold Studio</strong> <span style="font-size: 13px; color: var(--xh-text-muted);">@paperfold · 1小时</span></div>
+                <div class="x-tweet-actions-top">
+                  <span class="x-shield-trigger">${ICONS.shield(15)}</span>
+                  <span class="x-shield-trigger" style="opacity: 0.55;">${ICONS.more(15)}</span>
+                </div>
+              </div>
+              <div style="font-size: 14px; line-height: 1.58; color: var(--xh-text-primary);">
+                把容器退回到安静的纸白或炭灰平面，只保留 1px 低对比分割线和 4px 间距节奏，连续读两小时眼睛也不会发紧。
+              </div>
+            </div>
+          </article>
+
+          ${state.xToast ? `
+          <div class="xh-toast" role="status">
+            <span>${escapeHtml(state.xToast.text)}</span>
+            ${state.xToast.undo ? `<button type="button" class="xh-toast-action" data-act="x-toast-undo">撤销</button>` : ''}
+            ${state.xToast.retry ? `<button type="button" class="xh-toast-action" data-act="x-toast-retry">重试</button>` : ''}
+          </div>` : ''}
+        </section>`;
+    }
+
+    /* =========================================================================
+       View 8: Light vs Dark Side-by-Side Comparison & Design System Token Sheet
+       ========================================================================= */
+    function renderCompareAndTokensHTML() {
+      const tokens = [
+        { name: '--xh-canvas', role: '主窗口画布', light: '#FDFDFE', dark: '#222327' },
+        { name: '--xh-sidebar', role: '侧边栏与底栏', light: '#F4F4F7', dark: '#1D1E22' },
+        { name: '--xh-floating', role: '悬浮菜单 / Action Panel', light: '#FFFFFF', dark: '#303137' },
+        { name: '--xh-hover', role: '列表悬停背景', light: '#EDEDF2', dark: '#2C2D33' },
+        { name: '--xh-selected', role: '键盘选中行背景', light: '#E7E8EF', dark: '#3B3C44' },
+        { name: '--xh-text-primary', role: '主要正文 (>13:1)', light: '#202128', dark: '#F4F4F6' },
+        { name: '--xh-text-secondary', role: '次要信息 (>7.5:1)', light: '#454650', dark: '#D5D6DF' },
+        { name: '--xh-text-muted', role: '时间 / 账号 / 键帽 (≥4.86:1)', light: '#626370', dark: '#AFB0BC' },
+        { name: '--xh-accent', role: '低饱和靛蓝强调文字/圆点', light: '#3E52C6', dark: '#B0BAFF' },
+        { name: '--xh-accent-fill', role: 'Switch 开启态与主操作填充', light: '#3E52C6', dark: '#4A5ED4' },
+        { name: '--xh-accent-surface', role: '轻量强调底色', light: '#EAEDFF', dark: '#343952' },
+        { name: '--xh-focus-ring', role: '键盘 :focus-visible 外框', light: '#465DDE', dark: '#A8B5FF' }
+      ];
+
+      return `
+        <div class="compare-grid">
+          <!-- Side-by-Side Light vs Dark Live Render -->
+          <div class="compare-dual">
+            <div class="theme-pod" data-xh-theme="light">
+              <div style="width: 100%; display: flex; justify-content: space-between; align-items: center;">
+                <strong style="font-size: 13.5px; color: var(--xh-text-primary);">浅色模式（Paper White · 纸白与炭墨）</strong>
+                <span class="xh-tag">Canvas #FDFDFE · Sidebar #F4F4F7</span>
+              </div>
+              ${renderPopupHTML('paired')}
+            </div>
+
+            <div class="theme-pod" data-xh-theme="dark">
+              <div style="width: 100%; display: flex; justify-content: space-between; align-items: center;">
+                <strong style="font-size: 13.5px; color: var(--xh-text-primary);">深色模式（Graphite Slate · 石墨层次）</strong>
+                <span class="xh-tag">Canvas #222327 · Sidebar #1D1E22</span>
+              </div>
+              ${renderPopupHTML('paired')}
+            </div>
+          </div>
+
+          <!-- Token & Reusable Component Specification Sheet -->
+          <section class="token-sheet" aria-label="设计系统 Token 与组件状态矩阵">
+            <div style="display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px;">
+              <div>
+                <h2 style="font-size: 17px; font-weight: 600; margin: 0 0 3px;">UI-03 设计 Token 与可复用原子组件矩阵</h2>
+                <div style="font-size: 12.5px; color: var(--xh-text-muted);">对应 packages/ui/styles/tokens.css · 全部色阶通过 WCAG AA/AAA 双主题对比度核验</div>
+              </div>
+              <span class="xh-tag xh-tag-accent">4px 基准间距 · 16–20px 统一线性图标</span>
+            </div>
+
+            <div class="swatch-grid">
+              ${tokens.map(t => `
+                <div class="swatch-item">
+                  <span class="swatch-chip" style="background: var(${t.name});"></span>
+                  <div style="min-width: 0;">
+                    <div style="font: 600 11.5px/1.3 var(--xh-font-mono); color: var(--xh-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${t.name}</div>
+                    <div style="font-size: 11px; color: var(--xh-text-muted);">${escapeHtml(t.role)}</div>
+                    <div style="font: 10.5px/1.3 var(--xh-font-mono); color: var(--xh-text-secondary);">${t.light} / ${t.dark}</div>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; padding-top: 8px; border-top: 1px solid var(--xh-border);">
+              <div>
+                <div style="font-size: 12.5px; font-weight: 600; margin-bottom: 10px; color: var(--xh-text-secondary);">控件状态（Default / Primary / Ghost / Disabled）</div>
+                <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+                  <button type="button" class="xh-btn xh-btn-primary">主操作按钮</button>
+                  <button type="button" class="xh-btn">常规次按钮</button>
+                  <button type="button" class="xh-btn xh-btn-ghost">轻量幽灵态</button>
+                  <button type="button" class="xh-btn" disabled>禁用态</button>
+                  <button type="button" class="xh-switch" role="switch" aria-checked="true" aria-label="开启态示例"></button>
+                  <button type="button" class="xh-switch" role="switch" aria-checked="false" aria-label="关闭态示例"></button>
+                </div>
+              </div>
+              <div>
+                <div style="font-size: 12.5px; font-weight: 600; margin-bottom: 10px; color: var(--xh-text-secondary);">字体层级（系统原生字体 + 等宽快捷键）</div>
+                <div style="display: flex; flex-direction: column; gap: 4px;">
+                  <div style="font-size: 18px; font-weight: 600;">页面标题 18px Semibold · 深度阅读工具</div>
+                  <div style="font-size: 15px; font-weight: 600;">模块标题 15px Semibold · 最近保存与浏览</div>
+                  <div style="font-size: 14px;">主要正文 14px Regular · 中英文与数字 120fps 基线对齐</div>
+                  <div style="font-size: 12px; color: var(--xh-text-muted);">辅助信息 12px · @mori · 18分钟前 · <span class="xh-kbd">⌥</span> <span class="xh-kbd">⇧</span> <span class="xh-kbd">Space</span></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>`;
+    }
+
+    /* =========================================================================
+       Context-Sensitive Studio Preset Bar & Main Render Loop
+       ========================================================================= */
+    function getPresetsForView(view) {
+      if (view === 'palette') {
+        return [
+          { id: 'normal', label: '常规检索', active: state.palettePreset === 'normal' && !state.actionOpen },
+          { id: 'action', label: 'Action Panel (Tab)', active: state.palettePreset === 'action' },
+          { id: 'excerpt_enter', label: '节选/短链回车展开菜单 (AC-F04-02)', active: state.palettePreset === 'excerpt_enter' },
+          { id: 'linkpick', label: '多外链选择子菜单', active: state.actionOpen && state.actionMode === 'links' },
+          { id: 'privacy', label: '多账号未选防窥', active: state.palettePreset === 'privacy' || !state.palettePartition },
+          { id: 'ime', label: '中文输入法保护', active: state.imeSimulating },
+          { id: 'empty_a', label: '空状态: 无匹配', active: state.palettePreset === 'empty_a' },
+          { id: 'fault', label: '异常态: 服务未响应', active: state.palettePreset === 'fault' }
+        ];
+      }
+      if (view === 'workbench') {
+        return [
+          { id: 'wb_desktop', label: '1020×680 标准三栏', active: state.wbMode === 'desktop' && !state.wbMediaPartial },
+          { id: 'wb_partial', label: '部分图片未保存提示', active: state.wbMediaPartial },
+          { id: 'wb_sub', label: '名单订阅更新确认', active: state.wbSection === 'subscriptions' },
+          { id: 'wb_compact', label: '780px 窄窗折叠导航', active: state.wbMode === 'compact' },
+          { id: 'wb_narrow', label: '520px 列表/详情分层', active: state.wbMode === 'narrow' }
+        ];
+      }
+      if (view === 'settings') {
+        return [
+          { id: 'sp_paired', label: '已连接正常态', active: state.settingsPreset === 'paired' && !state.settingsDangerConfirm },
+          { id: 'sp_sleeping', label: '扩展休眠只读态', active: state.settingsPreset === 'sleeping' },
+          { id: 'sp_verify', label: '状态待核对', active: state.settingsPreset === 'pending_verify' },
+          { id: 'sp_danger', label: '清空足迹二次确认', active: state.settingsDangerConfirm }
+        ];
+      }
+      if (view === 'reference') {
+        return [
+          { id: 'ref_normal', label: '360×320 标准置顶态', active: state.refPreset === 'normal' && !state.refFolded && !state.refClosed },
+          { id: 'ref_hidden_switch', label: '切换账号默认自动隐藏', active: state.refPreset === 'hidden_switch' },
+          { id: 'ref_cross_confirm', label: '跨账号保存二次确认 (@mori)', active: state.refPreset === 'cross_confirm' },
+          { id: 'ref_folded', label: '折叠窄条态', active: state.refFolded }
+        ];
+      }
+      if (view === 'popup') {
+        return [
+          { id: 'pp_paired', label: '本页已隐藏 12 条 + 临时显示', active: state.popupPreset === 'paired' && !state.popupTempShowing },
+          { id: 'pp_temp', label: '临时显示全部 + 恢复隐藏', active: state.popupPreset === 'temp_showing' || state.popupTempShowing },
+          { id: 'pp_zero', label: '无隐藏内容 (自动省略提示行)', active: state.popupPreset === 'zero_hidden' },
+          { id: 'pp_post', label: '原帖详情页 · 保存当前原帖', active: state.popupPreset === 'post_detail' },
+          { id: 'pp_standalone', label: '纯扩展本地存储 (零警告)', active: state.popupPreset === 'standalone' },
+          { id: 'pp_loggedout', label: '未识别登录账号', active: state.popupPreset === 'logged_out' }
+        ];
+      }
+      if (view === 'onpost') {
+        return [
+          { id: 'xp_collapse', label: '默认自动收起命中帖 (AC-F01-09)', active: state.xFeedMode === 'auto_collapse' && !state.xMenuOpen && !state.xToast && !state.xMaskRevealed },
+          { id: 'xp_menu', label: '原帖盾牌菜单展开', active: state.xMenuOpen },
+          { id: 'xp_compact', label: '多帖同格回退 · 32px 紧凑条', active: state.xFeedMode === 'compact_shared' },
+          { id: 'xp_diag', label: '诊断模式 · 等高遮罩 (仅 G1)', active: state.xFeedMode === 'diag_mask' },
+          { id: 'xp_undo', label: '已关注作者过滤提示 + 撤销', active: !!state.xToast?.undo }
+        ];
+      }
+      return [];
+    }
+
+    function applyPreset(id) {
+      if (state.view === 'palette') {
+        state.paletteFeedback = '';
+        state.imeSimulating = id === 'ime';
+        if (id === 'privacy') {
+          state.palettePreset = 'privacy';
+          state.palettePartition = null;
+          state.actionOpen = false;
+        } else {
+          state.palettePartition = 'mori';
+          state.palettePreset = id;
+          if (id === 'action') {
+            state.paletteIndex = 0;
+            state.actionMode = 'actions';
+            state.actionOpen = true;
+            state.actionIndex = 0;
+          } else if (id === 'excerpt_enter') {
+            state.paletteQuery = '';
+            state.paletteIndex = 5; // p_longstress: isExcerpt=true with 1 external link -> MUST open Action Panel!
+            state.actionMode = 'actions';
+            state.actionOpen = true;
+            state.actionIndex = 0;
+            state.paletteFeedback = '当前为未展开节选，已展开操作菜单（不直接复制不完整外链）';
+          } else if (id === 'linkpick') {
+            state.paletteQuery = '';
+            state.paletteIndex = 2; // KiteLab has 2 links
+            state.actionMode = 'links';
+            state.actionOpen = true;
+            state.actionIndex = 0;
+          } else {
+            state.actionOpen = false;
+          }
+        }
+      } else if (state.view === 'workbench') {
+        if (id === 'wb_desktop') { state.wbMode = 'desktop'; state.wbSection = 'bookmarks'; state.wbMediaPartial = false; }
+        if (id === 'wb_partial') { state.wbMode = 'desktop'; state.wbSection = 'bookmarks'; state.wbMediaPartial = true; }
+        if (id === 'wb_sub') { state.wbMode = 'desktop'; state.wbSection = 'subscriptions'; }
+        if (id === 'wb_compact') { state.wbMode = 'compact'; state.wbSection = 'bookmarks'; }
+        if (id === 'wb_narrow') { state.wbMode = 'narrow'; state.wbSection = 'bookmarks'; state.wbMobileDetail = false; }
+      } else if (state.view === 'settings') {
+        state.settingsDangerConfirm = id === 'sp_danger';
+        state.settingsPreset = id === 'sp_sleeping' ? 'sleeping' : id === 'sp_verify' ? 'pending_verify' : 'paired';
+      } else if (state.view === 'reference') {
+        state.refClosed = false;
+        state.refFolded = id === 'ref_folded';
+        state.refSaved = false;
+        state.refConfirmingSave = id === 'ref_cross_confirm';
+        state.refPreset = id === 'ref_hidden_switch' ? 'hidden_switch' : id === 'ref_cross_confirm' ? 'cross_confirm' : 'normal';
+      } else if (state.view === 'popup') {
+        state.popupTempShowing = id === 'pp_temp';
+        state.popupPostSaved = false;
+        const map = {
+          pp_paired: 'paired',
+          pp_temp: 'temp_showing',
+          pp_zero: 'zero_hidden',
+          pp_post: 'post_detail',
+          pp_standalone: 'standalone',
+          pp_loggedout: 'logged_out'
+        };
+        state.popupPreset = map[id] || 'paired';
+      } else if (state.view === 'onpost') {
+        state.xMaskRevealed = false;
+        if (id === 'xp_collapse') { state.xFeedMode = 'auto_collapse'; state.xMenuOpen = false; state.xToast = null; }
+        if (id === 'xp_menu') { state.xFeedMode = 'auto_collapse'; state.xMenuOpen = true; state.xToast = null; }
+        if (id === 'xp_compact') { state.xFeedMode = 'compact_shared'; state.xMenuOpen = false; state.xToast = null; }
+        if (id === 'xp_diag') { state.xFeedMode = 'diag_mask'; state.xMenuOpen = false; state.xToast = null; }
+        if (id === 'xp_undo') { state.xFeedMode = 'auto_collapse'; state.xMenuOpen = false; state.xToast = { text: '已加入个人过滤 · 当前因已关注仍保留显示', undo: true }; }
+      }
+      render();
+    }
+
+    function render() {
+      // Top Tabs
+      const nav = document.getElementById('studio-nav');
+      nav.innerHTML = VIEWS.map(v => `
+        <button type="button" class="studio-tab" aria-current="${state.view === v.id}" data-view="${v.id}">
+          ${escapeHtml(v.label)}
+        </button>
+      `).join('');
+
+      // Presets
+      const presets = getPresetsForView(state.view);
+      const presetBar = document.getElementById('preset-bar');
+      presetBar.innerHTML = presets.length
+        ? `<span style="margin-right: 4px; font-weight: 500;">状态预览：</span>` + presets.map(p => `
+            <button type="button" class="preset-chip" aria-pressed="${p.active}" data-preset="${p.id}">
+              ${escapeHtml(p.label)}
+            </button>
+          `).join('')
+        : '<span>双端共享同一套 CSS Variables 与原子组件规范</span>';
+
+      // Stage Content (Preserve focus if typing in palette search)
+      const activeId = document.activeElement?.id;
+      const selectionStart = document.activeElement?.selectionStart;
+      const stage = document.getElementById('stage');
+
+      if (state.view === 'palette') stage.innerHTML = renderPaletteHTML();
+      else if (state.view === 'workbench') stage.innerHTML = renderWorkbenchHTML(false, false);
+      else if (state.view === 'settings') stage.innerHTML = renderWorkbenchHTML(false, true);
+      else if (state.view === 'reference') stage.innerHTML = renderReferenceHTML();
+      else if (state.view === 'popup') stage.innerHTML = renderPopupHTML();
+      else if (state.view === 'onpost') stage.innerHTML = renderOnPostHTML();
+      else if (state.view === 'ext_workbench') stage.innerHTML = renderWorkbenchHTML(true, false);
+      else if (state.view === 'compare') stage.innerHTML = renderCompareAndTokensHTML();
+
+      if (activeId === 'palette-input') {
+        const input = document.getElementById('palette-input');
+        if (input && !input.disabled) {
+          input.focus();
+          if (typeof selectionStart === 'number') {
+            input.setSelectionRange(selectionStart, selectionStart);
+          }
+        }
+      }
+    }
+
+    /* =========================================================================
+       Event Delegation & Strict X-Helper Keyboard Contract
+       ========================================================================= */
+    function executePalettePrimary() {
+      const entries = getFilteredPaletteEntries();
+      const entry = entries[state.paletteIndex];
+      if (!entry) return;
+      if (entry.kind === 'command') {
+        if (entry.cmd.id === 'cmd_settings') {
+          state.view = 'settings';
+        } else {
+          state.paletteFeedback = `已执行命令：${entry.cmd.title}`;
+        }
+        state.actionOpen = false;
+        render();
+        return;
+      }
+      const decision = classifyEnterDecision(entry.post);
+      if (decision.kind === 'copy_single_link') {
+        state.paletteFeedback = `已复制外链：${decision.link.label}`;
+        state.actionOpen = false;
+      } else if (decision.kind === 'choose_multiple_links') {
+        state.actionMode = 'links';
+        state.actionOpen = true;
+        state.actionIndex = 0;
+      } else {
+        // Incomplete excerpt, t.co short link only, or no external link -> Open Action Panel!
+        state.actionMode = 'actions';
+        state.actionOpen = true;
+        state.actionIndex = 0;
+        state.paletteFeedback = decision.reason === 'excerpt_incomplete'
+          ? '当前为未展开节选，请选择操作'
+          : decision.reason === 'short_link'
+            ? '仅含短链（不自动跳转），请选择操作'
+            : '无外部链接，请选择操作';
+      }
+      render();
+    }
+
+    function executeActionMenuSelection(actionIdx) {
+      const entries = getFilteredPaletteEntries();
+      const entry = entries[state.paletteIndex];
+      const selectable = buildPaletteActions(entry).filter(a => !a.sep);
+      const chosen = selectable[actionIdx];
+      if (!chosen) return;
+      if (chosen.switchToLinks) {
+        state.actionMode = 'links';
+        state.actionIndex = 0;
+      } else if (chosen.toggleRead) {
+        chosen.toggleRead.unread = !chosen.toggleRead.unread;
+        state.paletteFeedback = chosen.toggleRead.unread ? '已标为未读' : '已标为已读（双端共享同步）';
+        state.actionOpen = false;
+      } else {
+        state.paletteFeedback = chosen.feedback || `已执行：${chosen.label}`;
+        state.actionOpen = false;
+      }
+      render();
+    }
+
+    document.addEventListener('click', (e) => {
+      const target = e.target.closest('button, [data-idx], [data-act], [data-view], [data-preset], [data-action-idx], [data-xmenu-id]');
+      if (!target) {
+        if (state.view === 'onpost' && state.xMenuOpen && !e.target.closest('.x-onpost-menu')) {
+          state.xMenuOpen = false;
+          render();
+          document.getElementById('x-shield-btn')?.focus();
+        }
+        return;
+      }
+
+      if (target.id === 'btn-theme-light') return setTheme('light');
+      if (target.id === 'btn-theme-dark') return setTheme('dark');
+
+      if (target.dataset.view) {
+        state.view = target.dataset.view;
+        if (state.view === 'workbench' && state.wbSection === 'settings') state.wbSection = 'bookmarks';
+        render();
+        return;
+      }
+
+      if (target.dataset.preset) {
+        applyPreset(target.dataset.preset);
+        return;
+      }
+
+      if (target.dataset.idx !== undefined) {
+        state.paletteIndex = Number(target.dataset.idx);
+        executePalettePrimary();
+        return;
+      }
+
+      if (target.dataset.actionIdx !== undefined) {
+        executeActionMenuSelection(Number(target.dataset.actionIdx));
+        return;
+      }
+
+      if (target.dataset.xmenuId) {
+        const id = target.dataset.xmenuId;
+        state.xMenuOpen = false;
+        if (id === 'x_allow') {
+          state.xAllowlisted = !state.xAllowlisted;
+          state.xToast = { text: state.xAllowlisted ? '已将 @linye 加入白名单（始终显示）' : '已将 @linye 移出白名单', undo: true };
+        } else if (id === 'x_block') {
+          state.xBlockedProtected = !state.xBlockedProtected;
+          state.xToast = {
+            text: state.xBlockedProtected
+              ? '已加入个人过滤 · 当前因已关注仍保留显示'
+              : '已将 @linye 移出个人过滤',
+            undo: true
+          };
+        } else if (id === 'x_save') {
+          state.xBookmarked = true;
+          state.xToast = { text: '已保存到 @mori 本地收藏 · 含离线图文快照', undo: true };
+        } else if (id === 'x_ref') {
+          state.xToast = { text: '已发到桌面临时参考窗（不抢浏览器焦点）', undo: false };
+        }
+        render();
+        document.getElementById('x-shield-btn')?.focus();
+        return;
+      }
+
+      const act = target.dataset.act;
+      if (!act) return;
+
+      switch (act) {
+        case 'pick-part':
+          state.palettePartition = target.dataset.part;
+          state.palettePreset = 'normal';
+          render();
+          document.getElementById('palette-input')?.focus();
+          break;
+        case 'toggle-partition':
+          state.palettePartition = state.palettePartition ? null : 'mori';
+          state.palettePreset = state.palettePartition ? 'normal' : 'privacy';
+          state.actionOpen = false;
+          render();
+          break;
+        case 'reset-palette':
+          state.palettePreset = 'normal';
+          state.palettePartition = 'mori';
+          state.paletteQuery = '';
+          state.actionOpen = false;
+          render();
+          break;
+        case 'palette-back':
+          if (state.actionOpen) state.actionOpen = false;
+          else if (state.paletteQuery) state.paletteQuery = '';
+          else state.paletteFeedback = '已收起浮窗并将焦点退回原全屏应用';
+          render();
+          break;
+        case 'primary-enter':
+          executePalettePrimary();
+          break;
+        case 'copy-origin': {
+          const entry = getFilteredPaletteEntries()[state.paletteIndex];
+          if (entry?.kind === 'post') {
+            state.paletteFeedback = `已复制原帖地址：x.com/${entry.post.authorHandle}/status/…`;
+            state.actionOpen = false;
+            render();
+          }
+          break;
+        }
+        case 'toggle-actions':
+          state.actionMode = 'actions';
+          state.actionOpen = !state.actionOpen;
+          state.actionIndex = 0;
+          render();
+          break;
+        case 'goto-palette':
+          state.view = 'palette';
+          render();
+          document.getElementById('palette-input')?.focus();
+          break;
+        case 'goto-settings':
+          state.view = 'settings';
+          render();
+          break;
+        case 'goto-ext-wb':
+          state.view = 'ext_workbench';
+          state.wbSection = 'bookmarks';
+          render();
+          break;
+        case 'wb-nav':
+          state.wbSection = target.dataset.sec;
+          if (state.view === 'settings' && state.wbSection !== 'settings') state.view = 'workbench';
+          state.wbMobileDetail = false;
+          render();
+          break;
+        case 'wb-filter':
+          state.wbFilter = target.dataset.val;
+          render();
+          break;
+        case 'wb-select':
+          state.wbSelectedId = target.dataset.id;
+          state.wbMobileDetail = true;
+          state.wbFeedback = '';
+          render();
+          break;
+        case 'wb-back-list':
+          state.wbMobileDetail = false;
+          render();
+          break;
+        case 'wb-toggle-read': {
+          const p = POSTS.find(x => x.id === target.dataset.id);
+          if (p) {
+            p.unread = !p.unread;
+            state.wbFeedback = p.unread ? '已标为未读' : '已标为已读（双端实时一致）';
+            render();
+          }
+          break;
+        }
+        case 'wb-retry-media':
+          state.wbMediaPartial = false;
+          POSTS.forEach(p => { p.mediaPartialFailed = false; });
+          state.wbFeedback = '缺失媒体补齐完成（4/4 张离线快照已落盘）';
+          render();
+          break;
+        case 'wb-toast':
+          state.wbFeedback = target.dataset.msg || '';
+          render();
+          break;
+        case 'set-theme':
+          setTheme(target.dataset.theme);
+          break;
+        case 'toggle-setting':
+          state[target.dataset.key] = !state[target.dataset.key];
+          render();
+          break;
+        case 'toggle-diag':
+          state.settingsDiagOpen = !state.settingsDiagOpen;
+          render();
+          break;
+        case 'toggle-danger':
+          state.settingsDangerConfirm = !state.settingsDangerConfirm;
+          render();
+          break;
+        case 'confirm-clear-fp':
+          state.settingsDangerConfirm = false;
+          state.wbFeedback = '已清空 @mori 的浏览足迹';
+          render();
+          break;
+        case 'ref-show-cross':
+          state.refPreset = 'cross_confirm';
+          state.refConfirmingSave = false;
+          render();
+          break;
+        case 'ref-cancel-confirm':
+          state.refConfirmingSave = false;
+          render();
+          break;
+        case 'ref-confirm-save':
+          state.refConfirmingSave = false;
+          state.refSaved = true;
+          state.refFeedback = '已保存到 @mori';
+          render();
+          break;
+        case 'ref-pin':
+          state.refPinned = !state.refPinned;
+          render();
+          break;
+        case 'ref-fold':
+          state.refFolded = !state.refFolded;
+          render();
+          break;
+        case 'ref-close':
+          state.refClosed = true;
+          render();
+          break;
+        case 'ref-reopen':
+          state.refClosed = false;
+          state.refFolded = false;
+          state.refPreset = 'normal';
+          render();
+          break;
+        case 'ref-copy-link':
+          state.refFeedback = '已复制仓库链接';
+          render();
+          break;
+        case 'ref-copy-post':
+          state.refFeedback = '已复制原帖地址';
+          render();
+          break;
+        case 'ref-save':
+          if (state.refPreset === 'cross_confirm' && !state.refSaved) {
+            state.refConfirmingSave = true;
+          } else {
+            state.refSaved = true;
+            state.refFeedback = '已保存到本机';
+          }
+          render();
+          break;
+        case 'popup-toggle-filter':
+          state.popupFilterOn = !state.popupFilterOn;
+          render();
+          break;
+        case 'popup-toggle-temp':
+          state.popupTempShowing = !state.popupTempShowing;
+          if (state.popupPreset === 'temp_showing' && !state.popupTempShowing) state.popupPreset = 'paired';
+          render();
+          break;
+        case 'popup-save-post':
+          state.popupPostSaved = true;
+          render();
+          break;
+        case 'popup-jump':
+          state.view = 'ext_workbench';
+          state.wbSection = target.dataset.sec;
+          render();
+          break;
+        case 'x-toggle-menu':
+          state.xMenuOpen = !state.xMenuOpen;
+          state.xMenuIndex = 0;
+          render();
+          break;
+        case 'x-native-bookmark':
+          state.xBookmarked = !state.xBookmarked;
+          state.xToast = state.xBookmarked
+            ? { text: '正文已保存，离线压缩快照已归档至 @mori', undo: false }
+            : { text: '已取消 X 线上书签 · 本机收藏快照完整保留', undo: false };
+          render();
+          break;
+        case 'x-reveal-mask':
+          state.xMaskRevealed = true;
+          render();
+          break;
+        case 'x-remask':
+          state.xMaskRevealed = false;
+          render();
+          break;
+        case 'x-toast-undo':
+          state.xBlockedProtected = false;
+          state.xAllowlisted = false;
+          state.xToast = { text: '已撤销刚才的操作', undo: false };
+          render();
+          break;
+        case 'x-toast-retry':
+          state.xToast = { text: '已连接本机服务，原帖图文快照补存成功', undo: false };
+          render();
+          break;
+      }
+    });
+
+    document.addEventListener('input', (e) => {
+      if (e.target.id === 'palette-input') {
+        state.paletteQuery = e.target.value;
+        state.palettePreset = 'normal';
+        state.paletteIndex = 0;
+        state.actionOpen = false;
+        render();
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      // Chinese IME composition protection (never hijack Enter or Arrow keys during candidate selection)
+      if (e.isComposing || e.keyCode === 229 || state.imeSimulating) return;
+
+      // Global prototype theme toggle: Option/Alt + T
+      if (e.altKey && e.code === 'KeyT') {
+        e.preventDefault();
+        setTheme(state.theme === 'dark' ? 'light' : 'dark');
+        return;
+      }
+
+      if (state.view === 'palette') {
+        if (!state.palettePartition) {
+          if (e.key === '1') { state.palettePartition = 'mori'; state.palettePreset = 'normal'; render(); }
+          if (e.key === '2') { state.palettePartition = 'work'; state.palettePreset = 'normal'; render(); }
+          return;
+        }
+        const entries = getFilteredPaletteEntries();
+        if (state.actionOpen) {
+          const selectable = buildPaletteActions(entries[state.paletteIndex]).filter(a => !a.sep);
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            state.actionIndex = (state.actionIndex + 1) % Math.max(1, selectable.length);
+            render();
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            state.actionIndex = (state.actionIndex - 1 + Math.max(1, selectable.length)) % Math.max(1, selectable.length);
+            render();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            executeActionMenuSelection(state.actionIndex);
+          } else if (e.key === 'Escape' || e.key === 'Tab') {
+            e.preventDefault();
+            state.actionOpen = false;
+            render();
+          }
+          return;
+        }
+
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          state.paletteIndex = Math.min(entries.length - 1, state.paletteIndex + 1);
+          render();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          state.paletteIndex = Math.max(0, state.paletteIndex - 1);
+          render();
+        } else if (e.key === 'Tab') {
+          e.preventDefault();
+          state.actionMode = 'actions';
+          state.actionOpen = true;
+          state.actionIndex = 0;
+          render();
+        } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          const entry = entries[state.paletteIndex];
+          if (entry?.kind === 'post') {
+            state.paletteFeedback = `已复制原帖地址：x.com/${entry.post.authorHandle}/status/…`;
+            render();
+          }
+        } else if ((e.key === 'o' || e.key === 'O') && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          const entry = entries[state.paletteIndex];
+          if (entry?.kind === 'post') {
+            state.paletteFeedback = `已在默认浏览器打开原帖 (@${entry.post.authorHandle})`;
+            render();
+          }
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          executePalettePrimary();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          if (state.paletteQuery) {
+            state.paletteQuery = '';
+            state.paletteIndex = 0;
+          } else {
+            state.paletteFeedback = '已收起浮窗并归还焦点（独立置顶的 ReferenceWindow 保持可见）';
+          }
+          render();
+        }
+      } else if (state.view === 'onpost' && state.xMenuOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          state.xMenuOpen = false;
+          render();
+          document.getElementById('x-shield-btn')?.focus();
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          state.xMenuIndex = (state.xMenuIndex + 1) % 4;
+          render();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          state.xMenuIndex = (state.xMenuIndex + 3) % 4;
+          render();
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          const btn = document.querySelector(`[data-xmenu-idx="${state.xMenuIndex}"]`);
+          btn?.click();
+        }
+      }
+    });
+
+    // Boot
+    if (params.get('preset')) {
+      applyPreset(params.get('preset'));
+    }
+    setTheme(state.theme);
+  </script>
+</body>
+</html>

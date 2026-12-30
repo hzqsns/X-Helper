@@ -1,0 +1,172 @@
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it } from 'vitest';
+import { createRoot } from 'react-dom/client';
+import { act } from 'react';
+import type { ReferenceCardData } from '../../../../ipc/registry';
+import { ReferenceCardView } from '../../../pages/reference-card/ReferenceCardView';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function makeCard(cardId: string, postId: string, sourcePartitionId = 'part_01alice'): ReferenceCardData {
+  return {
+    cardId,
+    sourcePartitionId,
+    sourceDisplayHandle: 'alice',
+    row: {
+      partitionId: sourcePartitionId,
+      postId,
+      postUrl: `https://x.com/mori/status/${postId}`,
+      authorHandle: 'mori',
+      authorName: 'Mori',
+      publishedDate: '2026-12-28',
+      text: `Fixture ${postId}`,
+      isExcerpt: false,
+      externalLinks: [],
+      matchedRepoKeys: [],
+      memoryBadges: {},
+      isSyntheticSample: false,
+    },
+  };
+}
+
+afterEach(() => {
+  document.body.replaceChildren();
+});
+
+describe('ReferenceCardView card replacement & async save race isolation (P2-01)', () => {
+  it('resets saved, cross-partition confirmation, and late in-flight save responses when replacing Card A with Card B', async () => {
+    const cardA = makeCard('ref_1_999001', '999001');
+    const cardB = makeCard('ref_2_999002', '999002');
+    const savedCards: string[] = [];
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+
+    // 1. Save Card A -> shows "已保存到 @alice", then re-render with same cardId (theme change) keeps saved state
+    await act(async () => {
+      root.render(
+        <ReferenceCardView
+          theme="light"
+          card={cardA}
+          currentDesktopPartitionId="part_01alice"
+          onCopyText={async () => {}}
+          onSaveCard={async id => {
+            savedCards.push(id);
+            return { ok: true, savedHandle: 'alice' };
+          }}
+          onCloseDestroy={async () => {}}
+        />,
+      );
+    });
+
+    const findSaveBtn = () =>
+      [...container.querySelectorAll<HTMLButtonElement>('footer button')].find(
+        b => b.textContent?.includes('保存收藏') || b.textContent?.includes('已保存到'),
+      )!;
+
+    await act(async () => {
+      findSaveBtn().click();
+    });
+    expect(findSaveBtn().textContent).toContain('已保存到 @alice');
+    expect(savedCards).toEqual(['ref_1_999001']);
+
+    // Same cardId theme update must preserve saved state
+    await act(async () => {
+      root.render(
+        <ReferenceCardView
+          theme="dark"
+          card={cardA}
+          currentDesktopPartitionId="part_01alice"
+          onCopyText={async () => {}}
+          onSaveCard={async () => ({ ok: true })}
+          onCloseDestroy={async () => {}}
+        />,
+      );
+    });
+    expect(findSaveBtn().textContent).toContain('已保存到 @alice');
+
+    // 2. Pin Card B directly without closing window -> MUST NOT inherit "已保存到 @alice"!
+    await act(async () => {
+      root.render(
+        <ReferenceCardView
+          theme="dark"
+          card={cardB}
+          currentDesktopPartitionId="part_01alice"
+          onCopyText={async () => {}}
+          onSaveCard={async () => ({ ok: true })}
+          onCloseDestroy={async () => {}}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('Fixture 999002');
+    expect(findSaveBtn().textContent).toContain('保存收藏');
+    expect(findSaveBtn().textContent).not.toContain('已保存到');
+
+    // 3. Open cross-partition confirmation on Card B, then replace with Card C -> confirmation banner disappears
+    await act(async () => {
+      root.render(
+        <ReferenceCardView
+          theme="dark"
+          card={cardB}
+          currentDesktopPartitionId="part_02work"
+          onCopyText={async () => {}}
+          onSaveCard={async () => ({ ok: true })}
+          onCloseDestroy={async () => {}}
+        />,
+      );
+    });
+    await act(async () => {
+      findSaveBtn().click();
+    });
+    expect(container.textContent).toContain('确认保存到 @alice');
+
+    const cardC = makeCard('ref_3_999003', '999003');
+    let resolveInFlightC!: (val: { ok: boolean; savedHandle?: string }) => void;
+    await act(async () => {
+      root.render(
+        <ReferenceCardView
+          theme="dark"
+          card={cardC}
+          currentDesktopPartitionId="part_01alice"
+          onCopyText={async () => {}}
+          onSaveCard={() =>
+            new Promise(resolve => {
+              resolveInFlightC = resolve;
+            })
+          }
+          onCloseDestroy={async () => {}}
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain('确认保存到 @alice');
+    expect(findSaveBtn().textContent).toContain('保存收藏');
+
+    // 4. Trigger in-flight save on Card C, switch to Card D before C resolves, then resolve C -> D stays unsaved!
+    await act(async () => {
+      findSaveBtn().click();
+    });
+    const cardD = makeCard('ref_4_999004', '999004');
+    await act(async () => {
+      root.render(
+        <ReferenceCardView
+          theme="dark"
+          card={cardD}
+          currentDesktopPartitionId="part_01alice"
+          onCopyText={async () => {}}
+          onSaveCard={async () => ({ ok: true })}
+          onCloseDestroy={async () => {}}
+        />,
+      );
+    });
+    await act(async () => {
+      resolveInFlightC({ ok: true, savedHandle: 'alice' });
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('Fixture 999004');
+    expect(findSaveBtn().textContent).toContain('保存收藏');
+    expect(findSaveBtn().textContent).not.toContain('已保存到');
+
+    await act(async () => root.unmount());
+  });
+});
