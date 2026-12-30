@@ -304,7 +304,9 @@ try {
   await hidden(31);
   await page.bringToFront();
   await popup.reload();
-  await popup.getByRole('switch').uncheck();
+  // During hydration the disabled switch is unchecked, so uncheck() would do nothing.
+  await popup.getByRole('switch', { name: '首页过滤', checked: true }).waitFor();
+  await popup.getByRole('switch', { name: '首页过滤' }).uncheck();
   await popup.getByText('首页过滤已关闭').waitFor();
   await count(0);
   await hidden(0);
