@@ -335,6 +335,7 @@ export interface SearchPartitionResult {
   partitionId: string;
   selectedPartition: PartitionSummary;
   querySeq: number;
+  partitionRevision?: number;
   sourceEpochSnapshot: SourceEpochSnapshot;
   normalizedRepoQuery: string | null;
   commands: MatchedCommand[];
@@ -393,3 +394,202 @@ export function isValidPostId(id: unknown): id is string {
   return typeof id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(id);
 }
 
+declare const URL: new (input: string) => { protocol: string; hostname: string };
+
+export const MAX_REF_CARD_PAYLOAD_BYTES = 64 * 1024;
+export const MAX_REF_CARD_TEXT_CHARS = 16_000;
+export const MAX_REF_CARD_CODE_CHARS = 8_000;
+export const MAX_REF_CARD_LINKS = 32;
+
+export interface DisplayedRefCardPost {
+  postId: string;
+  authorHandle: string;
+  authorName: string;
+  publishedDate: string;
+  text: string;
+  isExcerpt: boolean;
+  codeSnippet?: string;
+  externalLinks: readonly ExternalLink[];
+}
+
+export interface OpenRefCardPayload {
+  partitionId: string;
+  reqId: string;
+  sourceViewer: string;
+  displayedPost: DisplayedRefCardPost;
+}
+
+export interface OpenRefCardReceipt {
+  reqId: string;
+  cardId: string;
+  uiReady: true;
+  deduplicated: boolean;
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function utf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function isValidRefCardReqId(id: unknown): id is string {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(id);
+}
+
+export function isValidNumericPostId(id: unknown): id is string {
+  return typeof id === 'string' && /^[0-9]{1,32}$/.test(id);
+}
+
+export function isValidSafeHttpsUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > 2048) return false;
+  if (hasControlChars(rawUrl) || /\s/.test(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function isValidDisplayedRefCardPost(value: unknown): value is DisplayedRefCardPost {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const p = value as Record<string, unknown>;
+  if (!isValidNumericPostId(p.postId)) return false;
+  if (typeof p.authorHandle !== 'string' || !/^[a-z0-9_]{1,15}$/.test(p.authorHandle)) return false;
+  if (
+    typeof p.authorName !== 'string' ||
+    p.authorName.trim().length === 0 ||
+    p.authorName.length > 80 ||
+    hasControlChars(p.authorName)
+  ) {
+    return false;
+  }
+  if (
+    typeof p.publishedDate !== 'string' ||
+    p.publishedDate.trim().length === 0 ||
+    p.publishedDate.length > 40 ||
+    hasControlChars(p.publishedDate)
+  ) {
+    return false;
+  }
+  if (
+    typeof p.text !== 'string' ||
+    p.text.length > MAX_REF_CARD_TEXT_CHARS ||
+    p.text.includes('\u0000')
+  ) {
+    return false;
+  }
+  if (typeof p.isExcerpt !== 'boolean') return false;
+  if (
+    p.codeSnippet !== undefined &&
+    (typeof p.codeSnippet !== 'string' ||
+      p.codeSnippet.length > MAX_REF_CARD_CODE_CHARS ||
+      p.codeSnippet.includes('\u0000'))
+  ) {
+    return false;
+  }
+  if (!Array.isArray(p.externalLinks) || p.externalLinks.length > MAX_REF_CARD_LINKS) {
+    return false;
+  }
+  for (const item of p.externalLinks) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const link = item as Record<string, unknown>;
+    if (!isValidSafeHttpsUrl(link.url)) return false;
+    if (
+      typeof link.label !== 'string' ||
+      link.label.trim().length === 0 ||
+      link.label.length > 512 ||
+      hasControlChars(link.label)
+    ) {
+      return false;
+    }
+    if (link.isShortLink !== undefined && typeof link.isShortLink !== 'boolean') {
+      return false;
+    }
+  }
+  if (p.text.trim().length === 0 && p.externalLinks.length === 0) {
+    return false;
+  }
+  return true;
+}
+
+export function isValidOpenRefCardPayload(value: unknown): value is OpenRefCardPayload {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const p = value as Record<string, unknown>;
+  if ('bundle' in p && p.bundle !== undefined) return false;
+  if (!isValidPartitionId(p.partitionId)) return false;
+  if (!isValidRefCardReqId(p.reqId)) return false;
+  if (typeof p.sourceViewer !== 'string' || !/^@?[A-Za-z0-9_]{1,15}$/.test(p.sourceViewer)) {
+    return false;
+  }
+  if (!isValidDisplayedRefCardPost(p.displayedPost)) return false;
+  try {
+    if (utf8ByteLength(JSON.stringify(value)) > MAX_REF_CARD_PAYLOAD_BYTES) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+export interface PartitionInvalidationEvent {
+  readonly event: true;
+  readonly type: 'core.partitionInvalidated';
+  readonly partitionId: string;
+  readonly revision: number;
+}
+
+export interface WatchPartitionResult {
+  readonly watching: boolean;
+  readonly partitionId: string;
+  readonly revision?: number;
+}
+
+export function sameDisplayedRefCardPost(a: DisplayedRefCardPost, b: DisplayedRefCardPost): boolean {
+  if (
+    a.postId !== b.postId ||
+    a.authorHandle !== b.authorHandle ||
+    a.authorName !== b.authorName ||
+    a.publishedDate !== b.publishedDate ||
+    a.text !== b.text ||
+    a.isExcerpt !== b.isExcerpt ||
+    (a.codeSnippet ?? undefined) !== (b.codeSnippet ?? undefined) ||
+    a.externalLinks.length !== b.externalLinks.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.externalLinks.length; i += 1) {
+    const la = a.externalLinks[i]!;
+    const lb = b.externalLinks[i]!;
+    if (la.url !== lb.url || la.label !== lb.label || Boolean(la.isShortLink) !== Boolean(lb.isShortLink)) {
+      return false;
+    }
+  }
+  return true;
+}

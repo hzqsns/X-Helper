@@ -1,6 +1,14 @@
 import type { DiagnosticSummary } from '../content/diagnostics';
 import { handleOf } from '@xh/domain';
-import type { LibraryReply, LibraryRequest, SaveRequest, SaveResult } from '../../messaging/registry';
+import {
+  LIBRARY_WATCH_PORT_NAME,
+  type LibraryReply,
+  type LibraryRequest,
+  type LibraryWatchClientMessage,
+  type LibraryWatchServerEvent,
+  type SaveRequest,
+  type SaveResult,
+} from '../../messaging/registry';
 
 export interface XPageContext {
   viewer: string;
@@ -69,20 +77,33 @@ export interface FeedVisibility {
   showing: boolean;
   count: number;
   manualCount?: number;
+  unknown?: number;
+  protectedHits?: number;
 }
 
 export async function controlVisibility(
   viewer: string,
   action: 'status' | 'show' | 'hide' | 'clearManual',
   explicitTabId?: number,
+  expectedRevision?: string,
 ): Promise<FeedVisibility | null> {
   try {
     const ctx = await resolveXContext(explicitTabId, viewer);
-    const result: unknown = await chrome.tabs.sendMessage(
+    const requestStatus = (): Promise<unknown> => chrome.tabs.sendMessage(
       ctx.tabId,
-      { type: 'filter.visibility', viewer, action },
+      { type: 'filter.visibility', viewer, action, expectedRevision },
       { frameId: 0 },
     );
+    // The local storage event can race a successful save. Never present counts
+    // computed against the previous revision or replay a mutating action.
+    let result = await requestStatus();
+    if (action === 'status' && expectedRevision) {
+      for (const ms of [16, 32, 64, 128]) {
+        if (!result || typeof result !== 'object' || !('pending' in result) || result.pending !== true) break;
+        await new Promise(resolve => setTimeout(resolve, ms));
+        result = await requestStatus();
+      }
+    }
     if (
       result &&
       typeof result === 'object' &&
@@ -103,6 +124,9 @@ export async function controlVisibility(
       return {
         showing: result.showing,
         count: result.count,
+        ...('unknown' in result && typeof result.unknown === 'number' && result.unknown > 0 ? { unknown: result.unknown } : {}),
+        ...('protectedHits' in result && typeof result.protectedHits === 'number' && result.protectedHits > 0
+          ? { protectedHits: result.protectedHits } : {}),
         ...(manualCount !== undefined ? { manualCount } : {}),
       };
     }
@@ -179,4 +203,67 @@ export function saveRules(request: SaveRequest): Promise<SaveResult> {
 
 export function libraryRequest(input: LibraryRequest): Promise<LibraryReply> {
   return chrome.runtime.sendMessage(input);
+}
+
+export function subscribeLibraryPartitionWatch(
+  params: {
+    viewer: string;
+    partitionId: string;
+    sourceTabId?: number;
+  },
+  onEvent: (event: LibraryWatchServerEvent) => void,
+): () => void {
+  if (typeof chrome === 'undefined' || typeof chrome.runtime?.connect !== 'function') {
+    return () => {};
+  }
+  let closed = false;
+  let port: chrome.runtime.Port;
+  try {
+    port = chrome.runtime.connect({ name: LIBRARY_WATCH_PORT_NAME });
+  } catch {
+    return () => {};
+  }
+
+  port.onMessage.addListener((raw: unknown) => {
+    if (closed || !raw || typeof raw !== 'object') return;
+    const msg = raw as Partial<LibraryWatchServerEvent>;
+    if (
+      (msg.type === 'library.watchReady' || msg.type === 'library.partitionInvalidated') &&
+      typeof msg.partitionId === 'string' &&
+      typeof msg.revision === 'number'
+    ) {
+      onEvent(msg as LibraryWatchServerEvent);
+    }
+  });
+
+  port.onDisconnect.addListener(() => {
+    closed = true;
+  });
+
+  const watchMsg: LibraryWatchClientMessage = {
+    type: 'watch',
+    viewer: params.viewer,
+    partitionId: params.partitionId,
+    ...(params.sourceTabId !== undefined ? { sourceTabId: params.sourceTabId } : {}),
+  };
+  try {
+    port.postMessage(watchMsg);
+  } catch {
+    closed = true;
+  }
+
+  return () => {
+    if (closed) return;
+    closed = true;
+    try {
+      port.postMessage({ type: 'unwatch' } satisfies LibraryWatchClientMessage);
+    } catch {
+      /* ignore */
+    }
+    try {
+      port.disconnect();
+    } catch {
+      /* ignore */
+    }
+  };
 }

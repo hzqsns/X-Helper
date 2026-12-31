@@ -9,6 +9,10 @@ export interface Settings {
   blocked: string[];
   allowed: string[];
   subscribedBlocked?: string[];
+  // Set only by individual confirmation. Never infer this from ordinary list membership.
+  forYouMuted?: string[];
+  mutePartitionId?: string;
+  revision?: string;
 }
 
 function isHandleList(list: unknown, maxLen = 2000): list is string[] {
@@ -26,6 +30,9 @@ export function isSettings(value: unknown): value is Settings {
     typeof data.enabled === 'boolean' &&
     isHandleList(data.blocked) &&
     isHandleList(data.allowed) &&
+    (data.forYouMuted === undefined || isHandleList(data.forYouMuted)) &&
+    (data.mutePartitionId === undefined || (typeof data.mutePartitionId === 'string' && /^part_[a-f0-9-]{36}$/.test(data.mutePartitionId))) &&
+    (data.revision === undefined || typeof data.revision === 'string') &&
     (data.subscribedBlocked === undefined || isHandleList(data.subscribedBlocked, 20000))
   );
 }
@@ -35,28 +42,8 @@ export interface Post {
   author: string;
   relation: 'following' | 'not-following' | 'unknown';
   viaOtherAccount: boolean;
-}
-
-// Run the same pure policy against an immutable local snapshot, never per scroll event.
-// Automatic list filtering (both personal `blocked` and remote `subscribedBlocked`) strictly
-// requires confirmed `not-following` evidence, conservatively leaving `unknown` cards untouched
-// (`AGENTS.md` §4.1 & `ADR-001`), while manual on-post "隐藏这条" handles explicit single-post hides.
-export function createFilter(viewer: string, settings: Settings) {
-  const personalBlocked = new Set(settings.blocked);
-  const subscribedBlocked = new Set(settings.subscribedBlocked ?? []);
-  const allowed = new Set(settings.allowed);
-  return (post: Post): boolean => {
-    if (!settings.enabled) return false;
-    if (
-      viewer === post.author ||
-      allowed.has(post.author) ||
-      post.viaOtherAccount ||
-      post.relation !== 'not-following'
-    ) {
-      return false;
-    }
-    return personalBlocked.has(post.author) || subscribedBlocked.has(post.author);
-  };
+  // A mismatched/ambiguous control is not the same as a missing one.
+  relationConflict?: boolean;
 }
 
 export type FilterVerdict =
@@ -68,21 +55,28 @@ export type FilterVerdict =
   | 'not_matched'
   | 'should_mask';
 
-/**
- * Pure diagnostic classifier aligned 1:1 with `createFilter` without altering its recognition rules.
- */
-export function evaluateFilterVerdict(viewer: string, settings: Settings, post: Post): FilterVerdict {
-  const personalBlocked = new Set(settings.blocked);
-  const subscribedBlocked = new Set(settings.subscribedBlocked ?? []);
+// Build the three lookups once per settings change, never once per scroll event.
+export function createFilterVerdict(viewer: string, settings: Settings) {
+  const ordinary = new Set([...settings.blocked, ...(settings.subscribedBlocked ?? [])]);
+  const explicit = new Set(settings.forYouMuted ?? []);
   const allowed = new Set(settings.allowed);
-  if (viewer === post.author) return 'self';
-  if (allowed.has(post.author)) return 'whitelist';
-  if (post.viaOtherAccount) return 'repost_protected';
-  if (post.relation === 'following') return 'following';
-  const inPersonal = personalBlocked.has(post.author);
-  const inSubscribed = subscribedBlocked.has(post.author);
-  if ((!inPersonal && !inSubscribed) || !settings.enabled) return 'not_matched';
-  if (post.relation === 'unknown') return 'relation_unknown';
-  return createFilter(viewer, settings)(post) ? 'should_mask' : 'not_matched';
+  return (post: Post): FilterVerdict => {
+    if (viewer === post.author) return 'self';
+    if (allowed.has(post.author)) return 'whitelist';
+    if (post.viaOtherAccount) return 'repost_protected';
+    if (post.relation === 'following') return 'following';
+    if (!settings.enabled || (!explicit.has(post.author) && !ordinary.has(post.author))) return 'not_matched';
+    if (post.relationConflict) return 'relation_unknown';
+    if (post.relation === 'not-following' || (post.relation === 'unknown' && explicit.has(post.author))) return 'should_mask';
+    return 'relation_unknown';
+  };
 }
 
+export function createFilter(viewer: string, settings: Settings) {
+  const verdict = createFilterVerdict(viewer, settings);
+  return (post: Post) => verdict(post) === 'should_mask';
+}
+
+export function evaluateFilterVerdict(viewer: string, settings: Settings, post: Post): FilterVerdict {
+  return createFilterVerdict(viewer, settings)(post);
+}

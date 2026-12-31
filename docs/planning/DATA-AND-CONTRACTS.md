@@ -7,6 +7,12 @@
 
 ---
 
+## F01 扩展本地逐作者偏好
+
+保留 `filter.v1.<viewer>` 的普通名单和开关。扩展后台串行写入新版本号 `revision` 和引用 `mutePartitionId`。由扩展随机生成的本地标识仅用于过滤偏好，与资料库分区独立。作者数组只保存在 `filter.mutes.<id>`，附所属设置键，两份记录同批更新。白名单优先。旧表单的版本冲突、损坏数据和失效撤销不得覆盖新设置。原帖确认须核对顶层标签页、当前账号、推荐栏目、外层作者及帖子 ID。
+
+浏览器会话内以 `storage.session` 记录明确确认的本机绑定。会话丢失时返回锁定状态，工作台核对用户名后再激活，不依据同名跨会话自动关联。仅保存用户名偏好，不能识别同一会话内用户名易主。关注保护仅驻留当前页面内存。没有桌面端、Core、IPC 或迁移协议联动。
+
 ## 方案 C 已接入的契约与版本
 
 此节对应 [ADR-010](./DECISIONS.md#adr-010)。下文列有后续产品接口，当前可调用方法以 [存储契约](../../packages/contracts/storage.ts)、[分片契约](../../packages/contracts/transfer.ts)、[RPC 分发器](../../packages/data-service/server/dispatcher.ts) 和 [角色表](../../apps/desktop/src/ipc/roles.ts) 为准。
@@ -16,7 +22,7 @@
 | 身份 | `partitionId` 不随显示名变化。`core.ping` 仅报告就绪。`core.pairProfile` 接受配置名称、账号、分区和能力申请。桌面默认拒绝，确认后 Core 签发随机配对标识。每次 RPC 核验配对、认证版本、会话纪元、能力和目标分区。迁移还要核对发起配对和方向。 |
 | 配对与时间 | 同时只受理一项桌面配对确认。已有分区句柄或稳定账号 ID 冲突时拒绝请求。Socket 使用 Core 墙钟，忽略来端 `nowMs` 并将请求创建时间限制在当前时刻以内。 |
 | 收藏 | 提醒写入须提供 `authorityEpoch`。同分区请求编号不能跨帖子、保存、状态更新和删除操作复用。`mutationId` 用于请求去重，`saveId` 标识收藏代次。更新正文、状态、提醒、媒体及迁移均延续原代次。删除保留 `deletedSaveId`。自动采集遇墓碑返回 `TOMBSTONE_SUPPRESSED`。手动恢复须同时提交 `clearTombstone`、匹配的删除代次和更新的请求时间。回执清单随正文双向迁移。重放失效成功请求返回 `superseded`。 |
-| 检索 | 仅查询授权分区，混合数据在存储侧统一匹配和排序。SQLite 对适用的 ASCII 正文查询预选 FTS 候选，中文、短词和索引查询失败走规则匹配。桌面启动消息只含分区摘要、空记录与失效版本，样本仅限显式演示。界面丢弃过时序号。 |
+| 检索 | 仅查询授权分区，混合数据在存储侧统一匹配和排序。SQLite 对适用的 ASCII 正文查询预选 FTS 候选，中文、短词和索引查询失败走规则匹配。桌面启动消息只含分区摘要、空记录与失效版本，样本仅限显式演示。界面丢弃过时序号。已打开且可见的扩展共享工作台在存在已执行检索时，经 `store.watchPartition` / `store.unwatchPartition`（核验 `read_search` 与 `SHARED_SQLITE`）按单分区订阅无正文失效事件 `core.partitionInvalidated`，隐藏即退订、恢复可见补查。 |
 | 持久化 | IDB v2 从 `snapshot_kv/state_v1` 升级为实体对象仓。升级异常中止整个版本事务。SQLite 将历史未登记和 v1 结构升级到 v2，为收藏、墓碑、提醒、媒体链接和已应用请求补代次。提醒按分区及提醒 ID 联合去重。SQLite v2 增补状态请求标记表和检索索引，旧版缺失代次的孤立提醒停止调度。拒绝未知后续版本。 |
 | 切换权威 | 仅配对不会改变写主。先冻结源端，再按 `migrationId` 传送 160 KiB 原始字节分片，逐片和整包校验 SHA-256。完整 Native 帧含 4 字节长度头上限 1 MiB。正向从 Core 已收连续分片继续，回迁在扩展临时 IDB 暂存已验分片。Core 将会话回执、写主切换和新 `authorityEpoch` 放入同一事务。 |
 | 迁移设置 | 整包校验覆盖 `settings` 的 `footprintState`、`clearEpoch`、`footprintMutationRev`、`dailyDigestEnabled`。双端须一起升级，升级前完成旧协议在途操作。非权威 Core 接受不低于封存纪元的源快照并替换旧行。只有活跃共享分区做增量合并，沿用目标清空纪元，任一方关闭足迹时保持关闭。回迁以 Core 当前设置替换扩展旧账本。 |

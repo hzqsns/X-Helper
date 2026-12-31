@@ -1,8 +1,20 @@
 import { downloadCache } from '../core/storage/download-cache';
 import { nextMedia, finishSwitched } from '../business/migration/media';
+import {
+  createExtensionRefCardSender,
+  type VerifyTabDisplayedPostReply,
+} from '../business/reference-card';
 import { handleOf } from '@xh/domain';
 import { isValidPartitionId } from '@xh/contracts';
-import { actions, type LibraryRequest, type LibraryReply } from '../../messaging/registry';
+import {
+  actions,
+  validLibraryWatchMessage,
+  type LibraryRequest,
+  type LibraryReply,
+  type LibraryWatchServerEvent,
+  type SendRefCardRequest,
+  type SendRefCardResult,
+} from '../../messaging/registry';
 import { createExtensionStorageRouter } from './router';
 import { binding } from '../core/storage/bindings';
 import { createIndexedDbExtensionBackend } from '../core/storage/idb-backend';
@@ -22,23 +34,75 @@ export interface AssembleLibraryDeps {
   bindingStore?: typeof binding;
   activeTabFn?: typeof activeTab;
   activePostFn?: typeof activePost;
+  verifyTabPostFn?: (params: {
+    tabId: number;
+    viewer: string;
+    postId: string;
+    authorHandle: string;
+    routePathname: string;
+  }) => Promise<VerifyTabDisplayedPostReply | null>;
   createPartitionId?: () => string;
   createMutationId?: () => string;
   now?: () => number;
 }
 
-export function assembleLibrary(deps: AssembleLibraryDeps = {}) {
+async function defaultVerifyTabPost(params: {
+  tabId: number;
+  viewer: string;
+  postId: string;
+  authorHandle: string;
+  routePathname: string;
+}): Promise<VerifyTabDisplayedPostReply | null> {
+  const tab = await chrome.tabs.get(params.tabId);
+  if (tab.url) {
+    const parsed = new URL(tab.url);
+    if (parsed.origin !== 'https://x.com' || parsed.pathname !== params.routePathname) {
+      return { ok: false, code: 'STALE_CONTEXT' };
+    }
+  }
+  return (await chrome.tabs.sendMessage(
+    params.tabId,
+    {
+      type: 'ref.verifyAndReadPost',
+      viewer: params.viewer,
+      postId: params.postId,
+      authorHandle: params.authorHandle,
+      routePathname: params.routePathname,
+    },
+    { frameId: 0 },
+  )) as VerifyTabDisplayedPostReply | null;
+}
+
+export interface LibraryWatchPortLike {
+  postMessage(msg: LibraryWatchServerEvent): void;
+  disconnect(): void;
+  onMessage: { addListener(fn: (msg: unknown) => void): void };
+  onDisconnect: { addListener(fn: () => void): void };
+}
+
+export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
+  library: (input: LibraryRequest) => Promise<LibraryReply>;
+  sendRefCard: (tabId: number, input: Omit<SendRefCardRequest, 'type'>) => Promise<SendRefCardResult>;
+  attachWatchPort: (port: LibraryWatchPortLike) => void;
+} {
   const backend = deps.backend ?? createIndexedDbExtensionBackend();
   const extIdb = createExtensionIdbProvider(backend);
   const sharedRpc = deps.sharedRpc ?? createSharedCoreRpcClient({ connectNative });
   const bindingStore = deps.bindingStore ?? binding;
   const activeTabFn = deps.activeTabFn ?? activeTab;
   const activePostFn = deps.activePostFn ?? activePost;
+  const verifyTabPost = deps.verifyTabPostFn ?? defaultVerifyTabPost;
   const createPartitionId = deps.createPartitionId ?? (() => 'part_' + crypto.randomUUID().replaceAll('-', ''));
   const createMutationId = deps.createMutationId ?? (() => crypto.randomUUID());
   const now = deps.now ?? (() => Date.now());
   const router = createExtensionStorageRouter({ extIdb, sharedRpc, cache: deps.cache ?? downloadCache });
   const busy = new Set<string>();
+  const sendRefCard = createExtensionRefCardSender({
+    extIdb,
+    sharedRpc,
+    bindingStore: id => bindingStore(id),
+    verifyTabPost,
+  });
 
   async function perform(input: LibraryRequest): Promise<LibraryReply> {
     const { action, viewer, partitionId } = input;
@@ -77,7 +141,9 @@ export function assembleLibrary(deps: AssembleLibraryDeps = {}) {
     const linked = await bindingStore(partitionId);
     if (linked) {
       router.setPairingAuth(linked.token);
-      await finishSwitched(backend, linked, ledger);
+      if (action !== 'search' || !busy.has(partitionId)) {
+        await finishSwitched(backend, linked, ledger);
+      }
     }
     if (action === 'cancelMigration') {
       const migrationId = ledger.activeMigrationId;
@@ -175,6 +241,7 @@ export function assembleLibrary(deps: AssembleLibraryDeps = {}) {
       const bookmarkItems = out.items.filter(row => row.memoryBadges.bookmarkStatus !== undefined);
       return {
         ok: true,
+        ...(out.partitionRevision !== undefined ? { partitionRevision: out.partitionRevision } : {}),
         message: bookmarkItems.length ? '当前账号的收藏结果' : '未找到匹配的收藏',
         items: bookmarkItems.slice(0, 30).map(row => ({
           text: row.text.slice(0, 360),
@@ -256,17 +323,145 @@ export function assembleLibrary(deps: AssembleLibraryDeps = {}) {
     };
   }
 
-  return async (input: LibraryRequest) => {
-    const key = input.partitionId ?? input.viewer;
-    if (busy.has(key)) return failure('当前分区正在处理上一项操作');
-    busy.add(key);
-    try { return await perform(input); }
-    catch (error) {
+  const runPerformSafely = async (input: LibraryRequest): Promise<LibraryReply> => {
+    try {
+      return await perform(input);
+    } catch (error) {
       if (error instanceof Error && error.message.startsWith('IDB_')) {
         return failure('本机资料库打开或升级失败。请关闭其他扩展页面后重试，仍失败请保留原库并从备份恢复');
       }
       return failure('无法确认当前账号或原帖，请在原帖详情页重试');
     }
-    finally { busy.delete(key); }
   };
+
+  const library = async (input: LibraryRequest) => {
+    if (input.action === 'search') {
+      return runPerformSafely(input);
+    }
+    const key = input.partitionId ?? input.viewer;
+    if (busy.has(key)) return failure('当前分区正在处理上一项操作');
+    busy.add(key);
+    try {
+      return await runPerformSafely(input);
+    } finally {
+      busy.delete(key);
+    }
+  };
+
+  function attachWatchPort(port: LibraryWatchPortLike): void {
+    let closed = false;
+    let watchSeq = 0;
+    let watchedPartitionId: string | null = null;
+    let unsubscribeRpc: (() => void) | null = null;
+    let opChain = Promise.resolve();
+
+    const enqueueOp = (task: () => Promise<void>): void => {
+      opChain = opChain.then(async () => {
+        try {
+          await task();
+        } catch {
+          /* Contain transient storage or RPC throws per step without auto-retry or breaking opChain */
+        }
+      });
+    };
+
+    const releaseActive = async () => {
+      if (unsubscribeRpc) {
+        const unsub = unsubscribeRpc;
+        unsubscribeRpc = null;
+        try {
+          unsub();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (watchedPartitionId !== null) {
+        const prev = watchedPartitionId;
+        watchedPartitionId = null;
+        await sharedRpc.releasePartitionWatch(prev);
+      }
+    };
+
+    port.onMessage.addListener((raw: unknown) => {
+      if (closed || !validLibraryWatchMessage(raw)) return;
+      const mySeq = ++watchSeq;
+      enqueueOp(async () => {
+        await releaseActive();
+        if (closed || mySeq !== watchSeq || raw.type === 'unwatch') {
+          return;
+        }
+        if (raw.viewer !== handleOf(raw.viewer)) {
+          return;
+        }
+        try {
+          await activeTabFn(raw.viewer, raw.sourceTabId);
+        } catch {
+          return;
+        }
+        if (closed || mySeq !== watchSeq) return;
+
+        // Strictly avoid activating Native Messaging for unpaired or unmigrated EXT_IDB partitions!
+        const ledger = await extIdb.getAuthorityState(raw.partitionId);
+        if (
+          closed ||
+          mySeq !== watchSeq ||
+          !ledger ||
+          ledger.displayHandle !== raw.viewer ||
+          ledger.mode !== 'SHARED_SQLITE'
+        ) {
+          return;
+        }
+        const linked = await bindingStore(raw.partitionId);
+        if (closed || mySeq !== watchSeq || !linked || linked.token.partitionId !== raw.partitionId) {
+          return;
+        }
+
+        const res = await sharedRpc.acquirePartitionWatch(linked.token);
+        if (!res.ok) return;
+        if (closed || mySeq !== watchSeq) {
+          await sharedRpc.releasePartitionWatch(raw.partitionId);
+          return;
+        }
+
+        watchedPartitionId = raw.partitionId;
+        unsubscribeRpc = sharedRpc.onPartitionInvalidated(ev => {
+          if (closed || watchedPartitionId !== raw.partitionId || ev.partitionId !== raw.partitionId) {
+            return;
+          }
+          try {
+            port.postMessage({
+              type: 'library.partitionInvalidated',
+              partitionId: ev.partitionId,
+              revision: ev.revision,
+            });
+          } catch {
+            /* port already closed */
+          }
+        });
+
+        try {
+          port.postMessage({
+            type: 'library.watchReady',
+            partitionId: raw.partitionId,
+            revision: res.revision,
+          });
+        } catch {
+          /* port already closed */
+        }
+      });
+    });
+
+    port.onDisconnect.addListener(() => {
+      if (closed) return;
+      closed = true;
+      watchSeq += 1;
+      enqueueOp(releaseActive);
+    });
+  }
+
+  return { library, sendRefCard, attachWatchPort };
+}
+
+export function assembleLibrary(deps: AssembleLibraryDeps = {}) {
+  return assembleExtensionRuntime(deps).library;
 }

@@ -167,6 +167,67 @@ describe('ReferenceCardView card replacement & async save race isolation (P2-01)
     expect(findSaveBtn().textContent).toContain('保存收藏');
     expect(findSaveBtn().textContent).not.toContain('已保存到');
 
+    // 5. When currentDesktopPartitionId is null (e.g. paired EXT_IDB before migration), delegates directly to main so main can report unmigrated/permission error or requiresConfirm
+    await act(async () => {
+      root.render(
+        <ReferenceCardView
+          theme="dark"
+          card={cardD}
+          currentDesktopPartitionId={null}
+          onCopyText={async () => {}}
+          onSaveCard={async () => ({ ok: false, error: '该账号尚未启用桌面本地共享存储' })}
+          onCloseDestroy={async () => {}}
+        />,
+      );
+    });
+    await act(async () => {
+      findSaveBtn().click();
+    });
+    expect(container.textContent).toContain('该账号尚未启用桌面本地共享存储');
+
+    // 6. Short-link-only card renders readable [短链] row and data-xh-card-id attribute without blank body
+    const shortOnlyCard: ReferenceCardData = {
+      cardId: 'ref_5',
+      sourcePartitionId: 'part_01alice',
+      sourceDisplayHandle: 'alice',
+      row: {
+        partitionId: 'part_01alice',
+        postId: '999005',
+        postUrl: 'https://x.com/mori/status/999005',
+        authorHandle: 'mori',
+        authorName: 'Mori',
+        publishedDate: '2026-12-28',
+        text: '',
+        isExcerpt: false,
+        externalLinks: [{ url: 'https://t.co/shortOnlyCard', label: 't.co/shortOnlyCard', isShortLink: true }],
+        matchedRepoKeys: [],
+        memoryBadges: {},
+        isSyntheticSample: false,
+      },
+    };
+    const copiedTexts: string[] = [];
+    await act(async () => {
+      root.render(
+        <ReferenceCardView
+          theme="dark"
+          card={shortOnlyCard}
+          currentDesktopPartitionId="part_01alice"
+          onCopyText={async text => {
+            copiedTexts.push(text);
+          }}
+          onCloseDestroy={async () => {}}
+        />,
+      );
+    });
+    expect(container.querySelector('.xh-refcard')?.getAttribute('data-xh-card-id')).toBe('ref_5');
+    expect(container.textContent).toContain('[短链]');
+    expect(container.textContent).toContain('t.co/shortOnlyCard');
+    const copyShortBtn = [...container.querySelectorAll<HTMLButtonElement>('.xh-wb-link-row button')][0]!;
+    await act(async () => {
+      copyShortBtn.click();
+    });
+    expect(copiedTexts).toEqual(['https://t.co/shortOnlyCard']);
+
     await act(async () => root.unmount());
   });
 });

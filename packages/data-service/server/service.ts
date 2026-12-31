@@ -17,10 +17,13 @@ import type {
   BookmarkDeleteInput,
   BookmarkUpdateStateInput,
   BookmarkUpsertInput,
+  DisplayedRefCardPost,
   FootprintControlInput,
   FootprintRecordInput,
+  OpenRefCardReceipt,
   PairingCapability,
   PairingGrant,
+  PartitionInvalidationEvent,
   PartitionMigrationBundle,
   SearchPartitionInput,
   SearchPartitionResult,
@@ -31,6 +34,7 @@ import type {
 } from '@xh/contracts';
 import type { MediaStoreInput, WorkerResponseEnvelope } from '../engine/models';
 
+import { writeNativeFrame } from '../protocol';
 import { dispatchSocketRpc } from './dispatcher';
 import { handlePeerConnection } from './socket-server';
 import { ALL_PAIRING_CAPABILITIES, isValidPartitionId } from '@xh/contracts';
@@ -66,6 +70,23 @@ export interface SocketRpcResponse {
   data?: unknown;
 }
 
+export interface VerifiedOpenRefCardContext {
+  pairingId: string;
+  partitionId: string;
+  sourceDisplayHandle: string;
+  reqId: string;
+  grantCapabilities: readonly PairingCapability[];
+  displayedPost: DisplayedRefCardPost;
+}
+
+export type OpenRefCardHostResult =
+  | ({ ok: true } & OpenRefCardReceipt)
+  | {
+      ok: false;
+      code: 'DESKTOP_GUI_OFFLINE' | 'SUPERSEDED' | 'INVALID_INPUT' | 'FORBIDDEN';
+      error: string;
+    };
+
 export interface LocalCoreServiceOptions {
   userDataDir: string;
   workerScriptPath: string;
@@ -74,6 +95,7 @@ export interface LocalCoreServiceOptions {
   clock?: () => number;
   onUnavailable?: () => void;
   guiReady?: () => boolean;
+  openRefCard?: (ctx: VerifiedOpenRefCardContext) => Promise<OpenRefCardHostResult> | OpenRefCardHostResult;
   customMediaDir?: string;
   onDataChanged?: () => void;
 }
@@ -135,6 +157,8 @@ export class LocalCoreService {
   private worker: Worker | null = null;
   private server: Server | null = null;
   private readonly peers = new Set<Socket>();
+  private readonly peerWatches = new Map<Socket, Map<string, string>>();
+  private readonly partitionRevisions = new Map<string, number>();
   private reqSeq = 0;
   private readonly pendingWorkerCalls = new Map<
     number,
@@ -316,7 +340,14 @@ export class LocalCoreService {
   private async startUnixSocketServer(): Promise<void> {
     await rm(this.socketPath, { force: true });
     await new Promise<void>((resolve, reject) => {
-      const srv = createServer(socket => handlePeerConnection(socket, this.peers, req => dispatchSocketRpc(this, req)));
+      const srv = createServer(socket =>
+        handlePeerConnection(
+          socket,
+          this.peers,
+          (req, peer) => dispatchSocketRpc(this, req, peer),
+          peer => this.unregisterPeerPartitionWatch(peer),
+        ),
+      );
       srv.once('error', reject);
       srv.listen(this.socketPath, async () => {
         srv.removeListener('error', reject);
@@ -391,9 +422,92 @@ export class LocalCoreService {
 
   revokePairing(pairingId: string, nowMs?: number) {
     return this.callWorker<{ ok: boolean }>('revokePairing', [pairingId, nowMs]).then(result => {
-      if (result.ok) this.notifyChange();
+      if (result.ok) {
+        this.clearPairingWatches(pairingId);
+        this.notifyChange();
+      }
       return result;
     });
+  }
+
+  getPartitionRevision(partitionId: string): number {
+    return this.partitionRevisions.get(partitionId) ?? 0;
+  }
+
+  registerPeerPartitionWatch(
+    socket: Socket | undefined,
+    partitionId: string,
+    pairingId: string,
+  ): number {
+    const rev = this.getPartitionRevision(partitionId);
+    if (!socket || socket.destroyed) return rev;
+    let bucket = this.peerWatches.get(socket);
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.peerWatches.set(socket, bucket);
+    }
+    bucket.set(partitionId, pairingId);
+    return rev;
+  }
+
+  unregisterPeerPartitionWatch(socket: Socket | undefined, partitionId?: string): void {
+    if (!socket) return;
+    if (partitionId === undefined) {
+      this.peerWatches.delete(socket);
+      return;
+    }
+    const bucket = this.peerWatches.get(socket);
+    if (!bucket) return;
+    bucket.delete(partitionId);
+    if (bucket.size === 0) {
+      this.peerWatches.delete(socket);
+    }
+  }
+
+  private clearPairingWatches(pairingId: string): void {
+    for (const [sock, bucket] of this.peerWatches) {
+      for (const [partId, watchedPairingId] of bucket) {
+        if (watchedPairingId === pairingId) {
+          bucket.delete(partId);
+        }
+      }
+      if (bucket.size === 0) {
+        this.peerWatches.delete(sock);
+      }
+    }
+  }
+
+  private clearPartitionWatches(partitionId: string): void {
+    for (const [sock, bucket] of this.peerWatches) {
+      bucket.delete(partitionId);
+      if (bucket.size === 0) {
+        this.peerWatches.delete(sock);
+      }
+    }
+  }
+
+  notifyPartitionInvalidated(partitionId: string): number {
+    const nextRev = (this.partitionRevisions.get(partitionId) ?? 0) + 1;
+    this.partitionRevisions.set(partitionId, nextRev);
+    const frame: PartitionInvalidationEvent = {
+      event: true,
+      type: 'core.partitionInvalidated',
+      partitionId,
+      revision: nextRev,
+    };
+    for (const [sock, bucket] of this.peerWatches) {
+      if (sock.destroyed) {
+        this.peerWatches.delete(sock);
+        continue;
+      }
+      if (!bucket.has(partitionId)) continue;
+      try {
+        writeNativeFrame(sock, frame);
+      } catch {
+        /* ignore closing peer socket */
+      }
+    }
+    return nextRev;
   }
 
   verifyAuth(token: AuthRequestToken, capability: PairingCapability) {
@@ -402,24 +516,34 @@ export class LocalCoreService {
     >('verifyAuth', [token, capability]);
   }
 
-  bookmarkUpsert(input: BookmarkUpsertInput) {
-    return this.callWorker<StorageResult<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number }>>(
-      'bookmarkUpsert',
-      [input],
-    );
+  async bookmarkUpsert(input: BookmarkUpsertInput) {
+    const res = await this.callWorker<
+      StorageResult<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number }>
+    >('bookmarkUpsert', [input]);
+    if (res.ok && !res.superseded) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
-  bookmarkUpdateState(input: BookmarkUpdateStateInput) {
-    return this.callWorker<
+  async bookmarkUpdateState(input: BookmarkUpdateStateInput) {
+    const res = await this.callWorker<
       StorageResult<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number; cancelledReminders: number }>
     >('bookmarkUpdateState', [input]);
+    if (res.ok && !res.superseded) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
-  bookmarkDelete(input: BookmarkDeleteInput) {
-    return this.callWorker<StorageResult<{ deletedSaveId: string; superseded?: boolean; postId: string; deletedAtMs: number }>>(
-      'bookmarkDelete',
-      [input],
-    );
+  async bookmarkDelete(input: BookmarkDeleteInput) {
+    const res = await this.callWorker<
+      StorageResult<{ deletedSaveId: string; superseded?: boolean; postId: string; deletedAtMs: number }>
+    >('bookmarkDelete', [input]);
+    if (res.ok && !res.superseded) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
   getBookmark(partitionId: string, postId: string) {
@@ -442,25 +566,37 @@ export class LocalCoreService {
     >('storeMediaAsset', [input]);
   }
 
-  footprintRecord(input: FootprintRecordInput) {
-    return this.callWorker<StorageResult<{ countAfterWrite: number }>>('footprintRecord', [input]);
+  async footprintRecord(input: FootprintRecordInput) {
+    const res = await this.callWorker<StorageResult<{ countAfterWrite: number }>>('footprintRecord', [input]);
+    if (res.ok) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
-  footprintControl(input: FootprintControlInput) {
-    return this.callWorker<
+  async footprintControl(input: FootprintControlInput) {
+    const res = await this.callWorker<
       StorageResult<{
         footprintState: AuthorityLedgerRecord['footprintState'];
         clearEpoch: number;
         footprintMutationRev: number;
       }>
     >('footprintControl', [input]);
+    if (res.ok) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
-  timelineImportBatch(input: TimelineImportBatchInput) {
-    return this.callWorker<StorageResult<{ added: number; updated: number; skipped: number }>>(
+  async timelineImportBatch(input: TimelineImportBatchInput) {
+    const res = await this.callWorker<StorageResult<{ added: number; updated: number; skipped: number }>>(
       'timelineImportBatch',
       [input],
     );
+    if (res.ok && (res.added > 0 || res.updated > 0)) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
   searchPartition(input: SearchPartitionInput) {
@@ -506,8 +642,8 @@ export class LocalCoreService {
       }>
     >('commitForwardMigration', [input]);
     if (res.ok) {
+      this.notifyPartitionInvalidated(input.partitionId);
       this.onDataChanged?.();
-
     }
     return res;
   }
@@ -539,14 +675,26 @@ export class LocalCoreService {
       [partitionId, migrationId, nowMs],
     );
     if (res.ok) {
+      this.notifyPartitionInvalidated(partitionId);
+      this.clearPartitionWatches(partitionId);
       this.onDataChanged?.();
-
     }
     return res;
   }
 
   notifyChange() { this.onDataChanged?.(); }
   guiReady() { return this.options.guiReady?.() ?? false; }
+
+  async openRefCard(ctx: VerifiedOpenRefCardContext): Promise<OpenRefCardHostResult> {
+    if (!this.guiReady() || !this.options.openRefCard) {
+      return {
+        ok: false,
+        code: 'DESKTOP_GUI_OFFLINE',
+        error: '桌面参考窗未运行，未发送',
+      };
+    }
+    return await this.options.openRefCard(ctx);
+  }
 
   now() { return this.options.clock?.() ?? Date.now(); }
   private approvalPending = false;
@@ -556,7 +704,7 @@ export class LocalCoreService {
     const handle = typeof p?.incomingHandle === 'string' && handleOf(p.incomingHandle);
     if (!handle || typeof p.profileLabel !== 'string' || !/^[^\p{C}]{1,64}$/u.test(p.profileLabel)
       || !isValidPartitionId(p.requestedPartitionId)) return { reqId, ok: false, code: 'INVALID_INPUT' };
-    const capabilities = p.capabilities ?? ['read_search', 'write_bookmarks', 'import_delete'];
+    const capabilities = p.capabilities ?? ['send_ref_card', 'read_search', 'write_bookmarks', 'import_delete'];
     if (!Array.isArray(capabilities) || !capabilities.length || !capabilities.every(c => ALL_PAIRING_CAPABILITIES.includes(c))) {
       return { reqId, ok: false, code: 'INVALID_INPUT' };
     }
@@ -616,6 +764,7 @@ export class LocalCoreService {
       sock.destroy();
     }
     this.peers.clear();
+    this.peerWatches.clear();
 
     if (this.server) {
       const srv = this.server;

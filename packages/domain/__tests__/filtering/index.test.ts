@@ -62,3 +62,19 @@ describe('local & subscribed filtering rules (ADR-001 / AC-F01-01)', () => {
     expect(evaluateFilterVerdict('reader', { ...settings, enabled: false }, post)).toBe('not_matched');
   });
 });
+
+it('allows only explicit unambiguous authors when evidence is absent, preserving exclusions', () => {
+  const rules = { ...settings, forYouMuted: ['demo', 'reader', 'except'] };
+  const explicit = createFilter('reader', rules);
+  const missing: Post = { ...post, relation: 'unknown' };
+  expect(explicit(missing)).toBe(true);
+  expect(explicit({ ...missing, relationConflict: true })).toBe(false);
+  expect(explicit({ ...missing, viaOtherAccount: true })).toBe(false);
+  expect(explicit({ ...missing, relation: 'following' })).toBe(false);
+  for (const author of ['remote_only', 'both_lists', 'except', 'reader', 'random']) {
+    expect(explicit({ ...missing, author })).toBe(false);
+  }
+  expect(createFilter('reader', { ...rules, enabled: false })(missing)).toBe(false);
+  expect(isSettings({ ...settings, forYouMuted: ['*'] })).toBe(false);
+  expect(isSettings({ ...settings, mutePartitionId: 'demo' })).toBe(false);
+});

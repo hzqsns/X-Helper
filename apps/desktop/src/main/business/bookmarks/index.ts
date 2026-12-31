@@ -21,21 +21,37 @@ export async function updateStatus(
   return service.bookmarkUpdateState({ ...request, authorityEpoch: ledger.authorityEpoch });
 }
 
+export interface ReferencePersistenceRejection {
+  ok: false;
+  requiresConfirm?: boolean;
+  savedHandle?: string;
+  code?: string;
+  error: string;
+}
+
 export async function saveReferenceToOriginPartition(
   params: {
     sourcePartitionId: string;
     row: SearchResultRow;
     mutationId: string;
     nowMs: number;
+    verifyBeforeWrite?: () => ReferencePersistenceRejection | null;
   },
   service: {
     getAuthorityState(id: string): Promise<AuthorityLedgerRecord | null>;
     bookmarkUpsert(input: BookmarkUpsertInput): Promise<StorageResult<object>>;
   },
-) {
+): Promise<StorageResult<object> | ReferencePersistenceRejection> {
   const ledger = await service.getAuthorityState(params.sourcePartitionId);
   if (!ledger || ledger.mode !== 'SHARED_SQLITE') {
-    return { ok: false as const, error: '该账号尚未启用桌面本地共享存储' };
+    return { ok: false as const, code: 'EPOCH_MISMATCH', error: '该账号尚未启用桌面本地共享存储' };
+  }
+  if (ledger.migrationPhase !== 'IDLE') {
+    return { ok: false as const, code: 'MIGRATION_FROZEN', error: '正在迁移本机资料，暂时冻结写入' };
+  }
+  const guardFailure = params.verifyBeforeWrite?.();
+  if (guardFailure) {
+    return guardFailure;
   }
   return service.bookmarkUpsert({
     partitionId: params.sourcePartitionId,
@@ -50,7 +66,7 @@ export async function saveReferenceToOriginPartition(
       publishedDate: params.row.publishedDate,
       text: params.row.text,
       isExcerpt: params.row.isExcerpt,
-      codeSnippet: params.row.codeSnippet,
+      ...(params.row.codeSnippet !== undefined ? { codeSnippet: params.row.codeSnippet } : {}),
       externalLinks: params.row.externalLinks,
     },
   });

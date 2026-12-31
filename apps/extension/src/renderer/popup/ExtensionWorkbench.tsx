@@ -84,7 +84,7 @@ export function ExtensionWorkbench() {
         const ctx = await resolveXContext(targetTabId, expectedViewer);
         if (seq !== verifySeqRef.current) return null;
         const [loaded, d, vis] = await Promise.all([
-          readSettings(ctx.viewer),
+          readSettings(ctx.viewer, ctx.tabId),
           controlDiagnostics('status', ctx.tabId, ctx.viewer),
           controlVisibility(ctx.viewer, 'status', ctx.tabId),
         ]);
@@ -144,8 +144,9 @@ export function ExtensionWorkbench() {
     void revalidateContext(false);
   }
 
-  async function save(form: HTMLFormElement) {
+  async function save(form: HTMLFormElement, action?: { activateMutePartition: true } | { removeMute: string }) {
     if (!viewer || sourceTabId === undefined) return;
+    const seq = verifySeqRef.current;
     const expectedViewer = viewer;
     const expectedTabId = sourceTabId;
     const data = new FormData(form);
@@ -153,6 +154,8 @@ export function ExtensionWorkbench() {
       type: 'filter.save',
       viewer: expectedViewer,
       enabled: data.has('enabled'),
+      expectedRevision: settings?.revision ?? '',
+      ...action,
       blocked: String(data.get('blocked') ?? lines(settings?.blocked ?? [])),
       allowed: String(data.get('allowed') ?? lines(settings?.allowed ?? [])),
       sourceTabId: expectedTabId,
@@ -164,17 +167,22 @@ export function ExtensionWorkbench() {
       const ctx = await resolveXContext(expectedTabId, expectedViewer);
       if (ctx.viewer !== expectedViewer || ctx.tabId !== expectedTabId) throw new Error('STALE_CONTEXT');
       const reply: SaveResult = await saveRules({ ...request, sourceTabId: ctx.tabId });
+      if (seq !== verifySeqRef.current) return;
       if (!reply.ok) {
         setError(reply.error);
         return;
       }
+      setVisibility(null);
+      const updated = await controlVisibility(expectedViewer, 'status', ctx.tabId, reply.settings.revision);
+      if (seq !== verifySeqRef.current || lockedContextRef.current?.viewer !== expectedViewer || lockedContextRef.current.tabId !== ctx.tabId) return;
       setSettings(reply.settings);
-      setVisibility(await controlVisibility(expectedViewer, 'status', ctx.tabId));
+      setVisibility(updated);
       for (const field of ['blocked', 'allowed'] as const) {
         const el = form.elements.namedItem(field) as HTMLTextAreaElement | null;
         if (el) el.value = lines(reply.settings[field]);
       }
-      setStatus(reply.settings.enabled ? '已保存 · 首页过滤已开启' : '已保存 · 首页过滤已关闭');
+      setStatus(action ? ('removeMute' in action ? '已移除自动收起规则' : '已确认本次浏览器会话')
+        : reply.settings.enabled ? '已保存 · 首页过滤已开启' : '已保存 · 首页过滤已关闭');
     } catch {
       verifySeqRef.current += 1;
       clearVerifiedContext('来源 X 标签页已关闭或登录账号已变化，未能保存，请重新打开工作台。');
@@ -392,13 +400,13 @@ export function ExtensionWorkbench() {
                 {section === 'allowed' ? '白名单 · 始终显示' : '首页过滤与个人名单'}
               </h1>
               <p style={{ margin: 0, fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
-                仅在 X 首页「为你推荐」自动收起命中帖。本人、白名单、明确已关注、关注关系未确认与转发帖按保护规则原样保留。
+                仅在「为你推荐」生效。本人、白名单、确认已关注和可识别的转发帖优先显示。普通名单在关注关系未知时保留原帖。
               </p>
             </div>
 
             {settings ? (
               <form
-                key={viewer}
+                key={viewer + (settings.revision ?? '')}
                 onSubmit={event => {
                   event.preventDefault();
                   void save(event.currentTarget);
@@ -428,6 +436,37 @@ export function ExtensionWorkbench() {
                       />
                     </label>
                   </div>
+
+                  {section !== 'allowed' && (
+                    <div className="xh-ext-row-group">
+                      <div className="xh-ext-setting-row">
+                        <div>
+                          <div style={{ fontWeight: 500 }}>在推荐页自动收起</div>
+                          <p style={{ fontSize: 12.5, color: 'var(--xh-text-muted)', margin: '4px 0' }}>
+                            从原帖盾牌逐个确认。仅按用户名匹配，用户名换人后可能误收起。X 未显示关注关系时也会收起。
+                          </p>
+                          {settings.mutePartitionId && !settings.forYouMuted ? (
+                            <>
+                              <p>无法核实稳定账号，已暂停这份名单。请确认 @{viewer} 仍是上次使用的账号。</p>
+                              <button type="button" className="xh-ext-btn"
+                                onClick={e => void save(e.currentTarget.form!, { activateMutePartition: true })}>
+                                确认本次会话使用 @{viewer} 的名单
+                              </button>
+                            </>
+                          ) : !settings.forYouMuted?.length && <span>还没有自动收起规则</span>}
+                        </div>
+                      </div>
+                      {settings.forYouMuted?.map(handle => (
+                        <div className="xh-ext-setting-row" key={handle}>
+                          <span>@{handle}</span>
+                          <button type="button" className="xh-ext-btn" aria-label={'移除 @' + handle}
+                            onClick={e => void save(e.currentTarget.form!, { removeMute: handle })}>
+                            移除
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   <div style={{ display: section === 'allowed' ? 'none' : 'block' }}>
                     <label style={{ display: 'block', fontSize: 13, fontWeight: 500, marginBottom: 6 }}>

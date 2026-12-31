@@ -44,7 +44,7 @@ export function Popup() {
     void resolveXContext()
       .then(async ctx => {
         const [loaded, vis, post, lib] = await Promise.all([
-          readSettings(ctx.viewer),
+          readSettings(ctx.viewer, ctx.tabId),
           controlVisibility(ctx.viewer, 'status', ctx.tabId),
           currentPostPreview(ctx.viewer, ctx.tabId),
           libraryRequest({ type: 'library', action: 'list', viewer: ctx.viewer, sourceTabId: ctx.tabId }).catch(
@@ -85,6 +85,8 @@ export function Popup() {
         type: 'filter.save',
         viewer,
         enabled: nextEnabled,
+        toggleOnly: true,
+        expectedRevision: prevSettings.revision ?? '',
         blocked: lines(prevSettings.blocked),
         allowed: lines(prevSettings.allowed),
         sourceTabId: latest.tabId,
@@ -95,7 +97,7 @@ export function Popup() {
         return;
       }
       setSettings(reply.settings);
-      setVisibility(await controlVisibility(viewer, 'status', latest.tabId));
+      setVisibility(await controlVisibility(viewer, 'status', latest.tabId, reply.settings.revision));
       setStatus(reply.settings.enabled ? '首页过滤已开启' : '首页过滤已关闭');
     } catch {
       setSettings(prevSettings);
@@ -340,9 +342,20 @@ export function Popup() {
           {!settings
             ? status || '请在已登录的 X 网页打开面板'
             : settings.enabled
-              ? '已开启，仅作用于为你推荐'
+              ? settings.mutePartitionId && !settings.forYouMuted
+                ? '请在工作台确认本次会话的自动收起名单'
+                : !visibility ? '当前未识别到「为你推荐」，自动过滤暂停'
+                : !settings.forYouMuted?.length && !settings.blocked.length && !settings.subscribedBlocked?.length
+                  ? '还没有自动收起规则，点击原帖盾牌添加'
+                  : '已开启，仅作用于为你推荐'
               : '已关闭，首页按原貌显示'}
         </p>
+        {settings?.enabled && visibility && !visibility.showing && (visibility.unknown || visibility.protectedHits) && (
+          <p className="xh-popup-hero-sub">
+            {visibility.unknown && <span>本页 {visibility.unknown} 条普通名单帖子因关注关系未知而保留。 </span>}
+            {visibility.protectedHits && <span>另有 {visibility.protectedHits} 条受保护。</span>}
+          </p>
+        )}
       </section>
 
       {showVisibilityBar && visibility && (

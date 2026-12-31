@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatPartitionShortCode } from '@xh/domain';
 import type { ForwardMigrationPreview, LibraryReply, LibraryRequest } from '../../messaging/registry';
-import { libraryRequest } from '../runtime/popup';
+import { libraryRequest, subscribeLibraryPartitionWatch } from '../runtime/popup';
 
 export interface LibraryProps {
   viewer: string;
@@ -20,6 +20,93 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
   const pause = useRef(false);
   const [moving, setMoving] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [committedSearch, setCommittedSearch] = useState<{
+    viewer: string;
+    partitionId: string;
+    query: string;
+  } | null>(null);
+  const [isDocVisible, setIsDocVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
+  );
+
+  const searchSeqRef = useRef(0);
+  const manualOpSeqRef = useRef(0);
+  const lastSearchRevisionRef = useRef<number | null>(null);
+  const committedSearchRef = useRef(committedSearch);
+  committedSearchRef.current = committedSearch;
+  const liveViewerRef = useRef(viewer);
+  liveViewerRef.current = viewer;
+  const liveIdRef = useRef(id);
+  liveIdRef.current = id;
+  const liveSourceTabIdRef = useRef(sourceTabId);
+  liveSourceTabIdRef.current = sourceTabId;
+  const isDocVisibleRef = useRef(isDocVisible);
+  isDocVisibleRef.current = isDocVisible;
+  const autoRefreshInFlightRef = useRef(false);
+  const autoRefreshQueuedRef = useRef(false);
+  const hiddenWhileWatchingRef = useRef<{ viewer: string; partitionId: string } | null>(null);
+
+  const clearActiveSearchWatch = useCallback(() => {
+    searchSeqRef.current += 1;
+    lastSearchRevisionRef.current = null;
+    autoRefreshQueuedRef.current = false;
+    hiddenWhileWatchingRef.current = null;
+    committedSearchRef.current = null;
+    setCommittedSearch(null);
+  }, []);
+
+  const refreshCommittedSearch = useCallback(async () => {
+    const active = committedSearchRef.current;
+    if (
+      mode !== 'bookmarks' ||
+      !active ||
+      !isDocVisibleRef.current ||
+      active.viewer !== liveViewerRef.current ||
+      active.partitionId !== liveIdRef.current
+    ) {
+      return;
+    }
+    if (autoRefreshInFlightRef.current) {
+      autoRefreshQueuedRef.current = true;
+      return;
+    }
+    autoRefreshInFlightRef.current = true;
+    const mySearchSeq = ++searchSeqRef.current;
+    try {
+      const reply = await libraryRequest({
+        type: 'library',
+        action: 'search',
+        viewer: active.viewer,
+        partitionId: active.partitionId,
+        query: active.query,
+        sourceTabId: liveSourceTabIdRef.current,
+      });
+      if (
+        mySearchSeq !== searchSeqRef.current ||
+        !isDocVisibleRef.current ||
+        liveViewerRef.current !== active.viewer ||
+        liveIdRef.current !== active.partitionId ||
+        committedSearchRef.current?.query !== active.query
+      ) {
+        return;
+      }
+      if (reply.ok) {
+        lastSearchRevisionRef.current = reply.partitionRevision ?? null;
+        setResult(reply);
+        setSelectedPostId(prev =>
+          prev && reply.items?.some(i => i.postId === prev) ? prev : (reply.items?.[0]?.postId ?? null),
+        );
+      }
+    } catch {
+      /* Preserve existing view on transient background refresh error */
+    } finally {
+      autoRefreshInFlightRef.current = false;
+      if (autoRefreshQueuedRef.current) {
+        autoRefreshQueuedRef.current = false;
+        void refreshCommittedSearch();
+      }
+    }
+  }, [mode]);
 
   async function run(
     action: LibraryRequest['action'],
@@ -27,6 +114,21 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
     confirmMigration?: boolean,
   ) {
     const targetId = explicitPartitionId ?? id;
+    const opViewer = viewer;
+    const opQuery = query;
+    const myManualSeq = ++manualOpSeqRef.current;
+    const mySearchSeq = action === 'search' ? ++searchSeqRef.current : 0;
+
+    if (action === 'search') {
+      lastSearchRevisionRef.current = null;
+      autoRefreshQueuedRef.current = false;
+      const nextCommitted = targetId
+        ? { viewer: opViewer, partitionId: targetId, query: opQuery }
+        : null;
+      committedSearchRef.current = nextCommitted;
+      setCommittedSearch(nextCommitted);
+    }
+
     setBusy(true);
     if (action !== 'list') setResult(undefined);
     try {
@@ -34,7 +136,14 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         setMoving(true);
         pause.current = false;
         do {
-          const reply = await libraryRequest({ type: 'library', action, viewer, partitionId: targetId, sourceTabId });
+          const reply = await libraryRequest({
+            type: 'library',
+            action,
+            viewer: opViewer,
+            partitionId: targetId,
+            sourceTabId,
+          });
+          if (liveViewerRef.current !== opViewer) return;
           setResult(reply);
           setPartitions(parts =>
             parts?.map(p =>
@@ -50,13 +159,28 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
       const reply = await libraryRequest({
         type: 'library',
         action,
-        viewer,
+        viewer: opViewer,
         partitionId: targetId || undefined,
         profileLabel,
-        query,
+        query: opQuery,
         ...(confirmMigration !== undefined ? { confirmMigration } : {}),
         sourceTabId,
       });
+
+      if (liveViewerRef.current !== opViewer) {
+        return;
+      }
+      if (action === 'search') {
+        if (mySearchSeq !== searchSeqRef.current || liveIdRef.current !== targetId) {
+          return;
+        }
+        if (reply.ok) {
+          lastSearchRevisionRef.current = reply.partitionRevision ?? null;
+        } else {
+          committedSearchRef.current = null;
+          setCommittedSearch(null);
+        }
+      }
       if (action === 'previewMigrate') {
         if (!reply.ok || !reply.migrationPreview) {
           setMigrationPreview(null);
@@ -118,6 +242,8 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
       }
       if (reply.items?.length) {
         setSelectedPostId(reply.items[0]!.postId);
+      } else if (action === 'search') {
+        setSelectedPostId(null);
       }
       if (reply.ok && (action === 'migrate' || action === 'reverse')) {
         setPartitions(parts =>
@@ -134,22 +260,96 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         );
       }
     } catch {
-      setResult({ ok: false, message: '连接中断，请刷新页面并核对进度' });
+      if (liveViewerRef.current === opViewer && (action !== 'search' || mySearchSeq === searchSeqRef.current)) {
+        setResult({ ok: false, message: '连接中断，请刷新页面并核对进度' });
+      }
     } finally {
-      setBusy(false);
-      setMoving(false);
+      if (myManualSeq === manualOpSeqRef.current) {
+        setBusy(false);
+        setMoving(false);
+      }
     }
   }
 
   useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      const nextVisible = document.visibilityState !== 'hidden';
+      isDocVisibleRef.current = nextVisible;
+      setIsDocVisible(nextVisible);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    clearActiveSearchWatch();
     setMigrationPreview(null);
+    setPartitions([]);
+    select('');
+    setResult(undefined);
+    setSelectedPostId(null);
     if (viewer) void run('list');
-  }, [viewer]);
+  }, [viewer, clearActiveSearchWatch]);
 
   const allPartitionIds = partitions?.map(p => p.partitionId) ?? [];
   const currentPart = partitions?.find(p => p.partitionId === id);
   const items = result?.items ?? [];
   const activeItem = items.find(i => i.postId === selectedPostId) ?? items[0] ?? null;
+
+  const shouldWatchSharedPartition =
+    mode === 'bookmarks' &&
+    Boolean(viewer) &&
+    Boolean(id) &&
+    currentPart?.mode === 'SHARED_SQLITE' &&
+    committedSearch !== null &&
+    committedSearch.viewer === viewer &&
+    committedSearch.partitionId === id;
+
+  useEffect(() => {
+    if (!shouldWatchSharedPartition) {
+      hiddenWhileWatchingRef.current = null;
+      return;
+    }
+    if (!isDocVisible) {
+      hiddenWhileWatchingRef.current = { viewer, partitionId: id };
+      autoRefreshQueuedRef.current = false;
+      return;
+    }
+    const resumedFromHidden =
+      hiddenWhileWatchingRef.current?.viewer === viewer &&
+      hiddenWhileWatchingRef.current?.partitionId === id;
+    hiddenWhileWatchingRef.current = null;
+
+    const disconnect = subscribeLibraryPartitionWatch(
+      { viewer, partitionId: id, sourceTabId },
+      event => {
+        if (event.partitionId !== id) return;
+        if (event.type === 'library.watchReady') {
+          if (
+            lastSearchRevisionRef.current !== null &&
+            event.revision !== lastSearchRevisionRef.current
+          ) {
+            void refreshCommittedSearch();
+          }
+          return;
+        }
+        if (event.type === 'library.partitionInvalidated') {
+          void refreshCommittedSearch();
+        }
+      },
+    );
+
+    if (resumedFromHidden) {
+      void refreshCommittedSearch();
+    }
+
+    return () => {
+      disconnect();
+    };
+  }, [shouldWatchSharedPartition, isDocVisible, viewer, id, sourceTabId, refreshCommittedSearch]);
 
   if (mode === 'pairing') {
     return (
@@ -383,8 +583,10 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
               value={id}
               disabled={busy}
               onChange={e => {
+                clearActiveSearchWatch();
                 select(e.target.value);
                 setResult(undefined);
+                setSelectedPostId(null);
               }}
             >
               <option value="">选择账号资料库…</option>

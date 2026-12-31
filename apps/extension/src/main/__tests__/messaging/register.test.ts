@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { isTrustedExtensionUiUrl, isTrustedXTopFrameSender } from '../../../messaging/register';
-import { validLibraryMessage, validPatchPersonalMessage } from '../../../messaging/registry';
+import {
+  validLibraryMessage,
+  validPatchPersonalMessage,
+  validSendRefCardMessage,
+} from '../../../messaging/registry';
 
 describe('extension privileged UI sender allowlist & content sender validation', () => {
   const resolveUrl = (page: string) => `chrome-extension://abcdefghijklmnop/${page}`;
@@ -51,7 +55,7 @@ describe('extension privileged UI sender allowlist & content sender validation',
         viewer: 'mori',
         op: 'restore_handle',
         handle: 'example',
-        restore: { wasBlocked: false, wasAllowed: false, wasEnabled: true, autoEnabled: false },
+        restore: { undoId: 'undo', wasBlocked: false, wasAllowed: false, wasEnabled: true, autoEnabled: false },
       }),
     ).toBe(true);
   });
@@ -62,4 +66,43 @@ describe('extension privileged UI sender allowlist & content sender validation',
     expect(validLibraryMessage({ type: 'library', action: 'list', viewer: 'mori', sourceTabId: -1 })).toBe(false);
     expect(validLibraryMessage({ type: 'library', action: 'list', viewer: 'mori', sourceTabId: 1.5 })).toBe(false);
   });
+
+  it('validates ref.sendToDesktop messages strictly against route, partitionId, and displayed post bounds', () => {
+    const validMsg = {
+      type: 'ref.sendToDesktop',
+      reqId: 'ref_req_01',
+      viewer: 'mori',
+      routePathname: '/home',
+      partitionId: 'part_01mori',
+      post: {
+        postId: '123456',
+        authorHandle: 'linmo_dev',
+        authorName: '林默',
+        publishedDate: '2026-12-28',
+        text: '测试参考卡正文',
+        isExcerpt: false,
+        externalLinks: [{ url: 'https://github.com/electron/fuses', label: 'electron/fuses' }],
+      },
+    };
+    expect(validSendRefCardMessage(validMsg)).toBe(true);
+    expect(validSendRefCardMessage({ ...validMsg, partitionId: undefined })).toBe(true);
+    expect(validSendRefCardMessage({ ...validMsg, viewer: 'MORI' })).toBe(false);
+    expect(validSendRefCardMessage({ ...validMsg, routePathname: 'https://evil.example' })).toBe(false);
+    expect(validSendRefCardMessage({ ...validMsg, routePathname: '/home\nspoof' })).toBe(false);
+    expect(validSendRefCardMessage({ ...validMsg, partitionId: 'bad_id' })).toBe(false);
+    expect(
+      validSendRefCardMessage({
+        ...validMsg,
+        post: { ...validMsg.post, externalLinks: [{ url: 'http://evil.example', label: 'evil' }] },
+      }),
+    ).toBe(false);
+  });
+});
+
+it('does not accept an implicit or unbound author mute', () => {
+  const request = { type: 'filter.patchPersonal', op: 'add_mute', viewer: 'reader', handle: 'example', postId: '123' };
+  expect(validPatchPersonalMessage(request)).toBe(false);
+  expect(validPatchPersonalMessage({ ...request, confirmed: true })).toBe(true);
+  expect(validPatchPersonalMessage({ ...request, postId: undefined, confirmed: true })).toBe(false);
+  expect(validPatchPersonalMessage({ ...request, op: 'remove_mute', postId: undefined })).toBe(false);
 });

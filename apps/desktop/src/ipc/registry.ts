@@ -159,6 +159,7 @@ export interface ReferenceCardData {
   cardId: string;
   sourcePartitionId: string;
   sourceDisplayHandle: string;
+  originPairingId?: string;
   row: SearchResultRow;
 }
 

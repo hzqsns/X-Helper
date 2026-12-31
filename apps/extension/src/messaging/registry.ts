@@ -1,3 +1,9 @@
+import {
+  isValidDisplayedRefCardPost,
+  isValidPartitionId,
+  isValidRefCardReqId,
+  type DisplayedRefCardPost,
+} from '@xh/contracts';
 import type { Settings } from '@xh/domain/filtering';
 
 export type SaveRequest = {
@@ -6,14 +12,19 @@ export type SaveRequest = {
   enabled: boolean;
   blocked: string;
   allowed: string;
+  expectedRevision?: string;
+  removeMute?: string;
+  activateMutePartition?: boolean;
+  toggleOnly?: boolean;
   sourceTabId?: number;
 };
 export type SaveResult = { ok: true; settings: Settings } | { ok: false; error: string };
 
-export const personalOps = ['add_block', 'remove_block', 'add_allow', 'remove_allow', 'restore_handle'] as const;
+export const personalOps = ['add_mute', 'remove_mute', 'add_block', 'remove_block', 'add_allow', 'remove_allow', 'restore_handle'] as const;
 export type PatchPersonalOp = typeof personalOps[number];
 
 export interface HandleMembershipSnapshot {
+  undoId?: string;
   wasBlocked: boolean;
   wasAllowed: boolean;
   wasEnabled: boolean;
@@ -26,10 +37,11 @@ export interface PatchPersonalRequest {
   op: PatchPersonalOp;
   handle: string;
   postId?: string;
+  confirmed?: boolean;
   restore?: HandleMembershipSnapshot;
 }
 
-export type ProtectedFilterReason = 'following' | 'unknown' | 'repost' | 'not_for_you' | null;
+export type ProtectedFilterReason = 'following' | 'unknown' | 'ambiguous' | 'repost' | 'not_for_you' | null;
 
 export type PatchPersonalResult =
   | {
@@ -63,7 +75,8 @@ export function validPatchPersonalMessage(value: unknown): value is PatchPersona
   if (p.postId !== undefined && (typeof p.postId !== 'string' || !/^\d{1,32}$/.test(p.postId))) {
     return false;
   }
-  if ((p.op === 'add_block' || p.op === 'add_allow') && !p.postId) {
+  if (p.op === 'add_mute' && p.confirmed !== true) return false;
+  if ((p.op === 'add_block' || p.op === 'add_allow' || p.op === 'add_mute' || p.op === 'remove_mute') && !p.postId) {
     return false;
   }
   if (p.op === 'restore_handle') {
@@ -71,6 +84,7 @@ export function validPatchPersonalMessage(value: unknown): value is PatchPersona
     if (
       !r ||
       typeof r !== 'object' ||
+      typeof r.undoId !== 'string' || !r.undoId ||
       typeof r.wasBlocked !== 'boolean' ||
       typeof r.wasAllowed !== 'boolean' ||
       typeof r.wasEnabled !== 'boolean' ||
@@ -125,6 +139,7 @@ export interface LibraryReply {
   reconciledPostId?: string;
   requiresMigrationConfirm?: boolean;
   migrationPreview?: ForwardMigrationPreview;
+  partitionRevision?: number;
   pendingMedia?: number; failedMedia?: string[]; canCancel?: boolean;
   partitions?: { partitionId: string; displayHandle: string; mode: string; pendingMedia?: number; failedMedia?: string[]; canCancel?: boolean }[];
   items?: {
@@ -153,4 +168,112 @@ export function validLibraryMessage(value: unknown): value is LibraryRequest {
     (p.expectedPostId === undefined || typeof p.expectedPostId === 'string' && /^\d{1,32}$/.test(p.expectedPostId)) &&
     (p.confirmMigration === undefined || typeof p.confirmMigration === 'boolean') &&
     isValidOptionalTabId(p.sourceTabId);
+}
+
+export interface RefCardPartitionCandidate {
+  partitionId: string;
+  displayHandle: string;
+  paired: boolean;
+}
+
+export interface SendRefCardRequest {
+  type: 'ref.sendToDesktop';
+  reqId: string;
+  viewer: string;
+  routePathname: string;
+  partitionId?: string;
+  post: DisplayedRefCardPost;
+}
+
+export type SendRefCardErrorCode =
+  | 'STALE_CONTEXT'
+  | 'INVALID_INPUT'
+  | 'INVALID_RECEIPT'
+  | 'INVALID_PARTITION'
+  | 'PARTITION_REQUIRED'
+  | 'UNPAIRED'
+  | 'FORBIDDEN'
+  | 'DESKTOP_GUI_OFFLINE'
+  | 'SUPERSEDED'
+  | 'TIMEOUT_UNCONFIRMED';
+
+export type SendRefCardResult =
+  | {
+      ok: true;
+      reqId: string;
+      cardId: string;
+      uiReady: true;
+      deduplicated: boolean;
+    }
+  | {
+      ok: false;
+      code: SendRefCardErrorCode;
+      error: string;
+      candidates?: readonly RefCardPartitionCandidate[];
+    };
+
+function hasUnsafeRouteChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function validSendRefCardMessage(value: unknown): value is SendRefCardRequest {
+  if (!value || typeof value !== 'object') return false;
+  const p = value as Partial<SendRefCardRequest>;
+  if (p.type !== 'ref.sendToDesktop') return false;
+  if (!isValidRefCardReqId(p.reqId)) return false;
+  if (typeof p.viewer !== 'string' || !/^[a-z0-9_]{1,15}$/.test(p.viewer)) return false;
+  if (
+    typeof p.routePathname !== 'string' ||
+    !p.routePathname.startsWith('/') ||
+    p.routePathname.length > 256 ||
+    hasUnsafeRouteChars(p.routePathname)
+  ) {
+    return false;
+  }
+  if (p.partitionId !== undefined && !isValidPartitionId(p.partitionId)) {
+    return false;
+  }
+  return isValidDisplayedRefCardPost(p.post);
+}
+
+export const LIBRARY_WATCH_PORT_NAME = 'xh.library.watch' as const;
+
+export type LibraryWatchClientMessage =
+  | {
+      type: 'watch';
+      viewer: string;
+      partitionId: string;
+      sourceTabId?: number;
+    }
+  | {
+      type: 'unwatch';
+    };
+
+export type LibraryWatchServerEvent =
+  | {
+      type: 'library.watchReady';
+      partitionId: string;
+      revision: number;
+    }
+  | {
+      type: 'library.partitionInvalidated';
+      partitionId: string;
+      revision: number;
+    };
+
+export function validLibraryWatchMessage(value: unknown): value is LibraryWatchClientMessage {
+  if (!value || typeof value !== 'object') return false;
+  const p = value as Partial<LibraryWatchClientMessage>;
+  if (p.type === 'unwatch') return true;
+  if (p.type !== 'watch') return false;
+  return (
+    typeof p.viewer === 'string' &&
+    /^[a-z0-9_]{1,15}$/.test(p.viewer) &&
+    isValidPartitionId(p.partitionId) &&
+    isValidOptionalTabId(p.sourceTabId)
+  );
 }

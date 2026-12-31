@@ -1,4 +1,9 @@
-import type { PatchPersonalRequest, PatchPersonalResult } from '../../messaging/registry';
+import type {
+  PatchPersonalRequest,
+  PatchPersonalResult,
+  SendRefCardRequest,
+  SendRefCardResult,
+} from '../../messaging/registry';
 
 function isTrustedExtensionPage(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false;
@@ -13,6 +18,10 @@ function isTrustedExtensionPage(rawUrl: string | undefined): boolean {
 
 export function patchPersonalRule(input: Omit<PatchPersonalRequest, 'type'>): Promise<PatchPersonalResult> {
   return chrome.runtime.sendMessage({ type: 'filter.patchPersonal', ...input });
+}
+
+export function sendRefCardToDesktop(input: Omit<SendRefCardRequest, 'type'>): Promise<SendRefCardResult> {
+  return chrome.runtime.sendMessage({ type: 'ref.sendToDesktop', ...input });
 }
 
 export function listenToFeed(

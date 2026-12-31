@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { assembleLibrary } from '../../composition/library';
+import { assembleExtensionRuntime, assembleLibrary, type LibraryWatchPortLike } from '../../composition/library';
+import type { LibraryWatchServerEvent } from '../../../messaging/registry';
 import type { Binding } from '../../core/storage/bindings';
 import type { SharedCoreRpcClient } from '../../core/ports';
 import { createSharedCoreRpcClient } from '../../core/native-messaging/core-rpc-client';
@@ -543,5 +544,263 @@ describe('extension library composition (P1-01 & P1-02)', () => {
     expect(reply.items?.map(i => i.postId)).toEqual(['50000']);
     expect(reply.items?.[0]?.bookmarkStatus).toBe('unread');
     expect(reply.items?.[0]?.read).toBe(false);
+  });
+
+  it('never activates Native Messaging watch for unpaired or EXT_IDB partitions, isolates invalidation by partitionId, and releases on unwatch/disconnect', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const partUnpaired = 'part_alice_unpaired_01';
+    const partSharedA = 'part_alice_shared_aa';
+    const partSharedB = 'part_alice_shared_bb';
+
+    await extIdb.ensurePartition({ partitionId: partUnpaired, displayHandle: 'alice' });
+    for (const pid of [partSharedA, partSharedB]) {
+      await extIdb.ensurePartition({ partitionId: pid, displayHandle: 'alice' });
+      await extIdb.freezeForForwardMigration({ partitionId: pid, migrationId: `m_${pid}`, nowMs: 10 });
+      await extIdb.confirmForwardMigrationCommitted({
+        partitionId: pid,
+        migrationId: `m_${pid}`,
+        newAuthorityEpoch: 2,
+        nowMs: 11,
+      });
+    }
+
+    const bindings = new Map<string, Binding>([
+      [
+        partSharedA,
+        { token: { pairingId: 'p_a', partitionId: partSharedA, sessionEpoch: 1, authRev: 1 } },
+      ],
+      [
+        partSharedB,
+        { token: { pairingId: 'p_b', partitionId: partSharedB, sessionEpoch: 1, authRev: 1 } },
+      ],
+    ]);
+
+    const acquired: string[] = [];
+    const released: string[] = [];
+    let activeTabCalls = 0;
+    let authorityReads = 0;
+    const origRead = backend.read.bind(backend);
+    const trackedBackend = {
+      ...backend,
+      async read<T>(fn: Parameters<typeof backend.read>[0]): Promise<T> {
+        authorityReads += 1;
+        return origRead(fn) as Promise<T>;
+      },
+    };
+    const rpcListeners = new Set<(ev: { partitionId: string; revision: number }) => void>();
+
+    const runtime = assembleExtensionRuntime({
+      backend: trackedBackend,
+      bindingStore: async id => bindings.get(id),
+      activeTabFn: async viewer => {
+        activeTabCalls += 1;
+        if (viewer !== 'alice') throw new Error('STALE_CONTEXT');
+        return 3;
+      },
+      sharedRpc: createStubSharedRpc({
+        onPartitionInvalidated(listener) {
+          rpcListeners.add(listener);
+          return () => rpcListeners.delete(listener);
+        },
+        async acquirePartitionWatch(auth) {
+          acquired.push(auth.partitionId);
+          return { ok: true, revision: 7 };
+        },
+        async releasePartitionWatch(partitionId) {
+          released.push(partitionId);
+        },
+      }),
+    });
+
+    function createMockWatchPort() {
+      const msgHandlers: ((msg: unknown) => void)[] = [];
+      const discHandlers: (() => void)[] = [];
+      const events: LibraryWatchServerEvent[] = [];
+      const port: LibraryWatchPortLike = {
+        postMessage(msg) {
+          events.push(msg);
+        },
+        disconnect() {},
+        onMessage: { addListener: fn => msgHandlers.push(fn) },
+        onDisconnect: { addListener: fn => discHandlers.push(fn) },
+      };
+      runtime.attachWatchPort(port);
+      return {
+        events,
+        send: (msg: unknown) => msgHandlers.forEach(fn => fn(msg)),
+        close: () => discHandlers.forEach(fn => fn()),
+      };
+    }
+
+    // 1a. Unpaired / EXT_IDB partition evaluated independently (not skipped by mySeq) -> reaches ledger check, 0 RPC watches
+    const portExt = createMockWatchPort();
+    portExt.send({ type: 'watch', viewer: 'alice', partitionId: partUnpaired, sourceTabId: 3 });
+    await new Promise(r => setTimeout(r, 20));
+    expect(activeTabCalls).toBe(1);
+    expect(authorityReads).toBe(1);
+    expect(acquired).toEqual([]);
+    expect(portExt.events).toEqual([]);
+
+    // 1b. Wrong viewer evaluated independently -> rejected at activeTabFn before ledger read, 0 RPC watches
+    portExt.send({ type: 'watch', viewer: 'bob', partitionId: partSharedA, sourceTabId: 3 });
+    await new Promise(r => setTimeout(r, 20));
+    expect(activeTabCalls).toBe(2);
+    expect(authorityReads).toBe(1);
+    expect(acquired).toEqual([]);
+    expect(portExt.events).toEqual([]);
+    portExt.close();
+
+    // 2. Shared partition A activates watch and only receives events for partSharedA (never partSharedB)
+    const portA = createMockWatchPort();
+    portA.send({ type: 'watch', viewer: 'alice', partitionId: partSharedA, sourceTabId: 3 });
+    await new Promise(r => setTimeout(r, 20));
+    expect(acquired).toEqual([partSharedA]);
+    expect(portA.events).toEqual([{ type: 'library.watchReady', partitionId: partSharedA, revision: 7 }]);
+
+    for (const fn of rpcListeners) {
+      fn({ partitionId: partSharedB, revision: 8 });
+      fn({ partitionId: partSharedA, revision: 9 });
+    }
+    expect(portA.events).toEqual([
+      { type: 'library.watchReady', partitionId: partSharedA, revision: 7 },
+      { type: 'library.partitionInvalidated', partitionId: partSharedA, revision: 9 },
+    ]);
+
+    // 3. Explicit unwatch followed by disconnect releases watch strictly ONCE
+    portA.send({ type: 'unwatch' });
+    await new Promise(r => setTimeout(r, 20));
+    portA.close();
+    portA.close();
+    await new Promise(r => setTimeout(r, 20));
+    expect(released).toEqual([partSharedA]);
+  });
+
+  it('recovers opChain after transient getAuthorityState or bindingStore throws without unhandled rejection, auto-retry, or double release', async () => {
+    const baseBackend = createMemoryExtensionDbBackend();
+    const seedIdb = createExtensionIdbProvider(baseBackend);
+    const partShared = 'part_alice_fault_recovery';
+    await seedIdb.ensurePartition({ partitionId: partShared, displayHandle: 'alice' });
+    await seedIdb.freezeForForwardMigration({ partitionId: partShared, migrationId: 'm_fault', nowMs: 10 });
+    await seedIdb.confirmForwardMigrationCommitted({
+      partitionId: partShared,
+      migrationId: 'm_fault',
+      newAuthorityEpoch: 2,
+      nowMs: 11,
+    });
+
+    let failNextLedgerRead = false;
+    let failNextBindingRead = false;
+    let ledgerReadCount = 0;
+    let bindingReadCount = 0;
+    const acquired: string[] = [];
+    const released: string[] = [];
+    const rpcListeners = new Set<(ev: { partitionId: string; revision: number }) => void>();
+
+    const faultyBackend = {
+      ...baseBackend,
+      async read<T>(fn: Parameters<typeof baseBackend.read>[0]): Promise<T> {
+        ledgerReadCount += 1;
+        if (failNextLedgerRead) {
+          failNextLedgerRead = false;
+          throw new Error('IDB_TRANSIENT_READ_ERR');
+        }
+        return baseBackend.read(fn) as Promise<T>;
+      },
+    };
+
+    const runtime = assembleExtensionRuntime({
+      backend: faultyBackend,
+      bindingStore: async id => {
+        bindingReadCount += 1;
+        if (failNextBindingRead) {
+          failNextBindingRead = false;
+          throw new Error('BINDING_TRANSIENT_ERR');
+        }
+        return {
+          token: { pairingId: 'pair_rec', partitionId: id, sessionEpoch: 1, authRev: 1 },
+        };
+      },
+      activeTabFn: async () => 5,
+      sharedRpc: createStubSharedRpc({
+        onPartitionInvalidated(listener) {
+          rpcListeners.add(listener);
+          return () => rpcListeners.delete(listener);
+        },
+        async acquirePartitionWatch(auth) {
+          acquired.push(auth.partitionId);
+          return { ok: true, revision: 12 };
+        },
+        async releasePartitionWatch(partitionId) {
+          released.push(partitionId);
+        },
+      }),
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const msgHandlers: ((msg: unknown) => void)[] = [];
+      const discHandlers: (() => void)[] = [];
+      const events: LibraryWatchServerEvent[] = [];
+      runtime.attachWatchPort({
+        postMessage(msg) {
+          events.push(msg);
+        },
+        disconnect() {},
+        onMessage: { addListener: fn => msgHandlers.push(fn) },
+        onDisconnect: { addListener: fn => discHandlers.push(fn) },
+      });
+
+      // 1. Transient getAuthorityState throw: contained, zero unhandled rejection, zero auto-retry
+      failNextLedgerRead = true;
+      msgHandlers.forEach(fn =>
+        fn({ type: 'watch', viewer: 'alice', partitionId: partShared, sourceTabId: 5 }),
+      );
+      await new Promise(r => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+      expect(ledgerReadCount).toBe(1);
+      expect(bindingReadCount).toBe(0);
+      expect(acquired).toEqual([]);
+
+      // 2. Transient bindingStore throw on the SAME port: contained, zero unhandled rejection, zero auto-retry
+      failNextBindingRead = true;
+      msgHandlers.forEach(fn =>
+        fn({ type: 'watch', viewer: 'alice', partitionId: partShared, sourceTabId: 5 }),
+      );
+      await new Promise(r => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+      expect(ledgerReadCount).toBe(2);
+      expect(bindingReadCount).toBe(1);
+      expect(acquired).toEqual([]);
+
+      // 3. Subsequent watch on the SAME port succeeds once transient errors clear
+      msgHandlers.forEach(fn =>
+        fn({ type: 'watch', viewer: 'alice', partitionId: partShared, sourceTabId: 5 }),
+      );
+      await new Promise(r => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+      expect(acquired).toEqual([partShared]);
+      expect(events).toEqual([{ type: 'library.watchReady', partitionId: partShared, revision: 12 }]);
+
+      for (const fn of rpcListeners) {
+        fn({ partitionId: partShared, revision: 13 });
+      }
+      expect(events).toEqual([
+        { type: 'library.watchReady', partitionId: partShared, revision: 12 },
+        { type: 'library.partitionInvalidated', partitionId: partShared, revision: 13 },
+      ]);
+
+      // 4. Disconnect releases watch strictly once even if a prior operation threw or disconnect fires after unwatch
+      discHandlers.forEach(fn => fn());
+      discHandlers.forEach(fn => fn());
+      await new Promise(r => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+      expect(released).toEqual([partShared]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

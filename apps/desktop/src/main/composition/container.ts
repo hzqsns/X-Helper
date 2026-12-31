@@ -1,6 +1,6 @@
 import { pairingMenu } from './pairing-menu';
 import { saveReferenceToOriginPartition, updateStatus } from '../business/bookmarks';
-import { prepareReference } from '../business/reference-card';
+import { createReferenceCardSessionManager, prepareReference } from '../business/reference-card';
 import { registerWindowHandlers } from '../../ipc/handlers/windows';
 import { createDesktopWindows } from '../core/windows/factory';
 import { createShortcuts } from '../core/shortcuts/binding';
@@ -26,7 +26,7 @@ import { LocalCoreService } from '@xh/data-service';
 import type { DesktopBootstrapState, ShortcutUpdateResult } from '../../ipc/registry';
 import { DEFAULT_DESKTOP_PREFERENCES, loadDesktopPreferences, preferenceWriter } from '../core/preferences/index';
 import type { StoredDesktopPreferences } from '../core/preferences/index';
-import { DEFAULT_IDLE_DESTROY_DELAY_MS } from '../core/windows/coordinator';
+import { DEFAULT_IDLE_DESTROY_DELAY_MS, waitUntilReferenceWindowLoaded } from '../core/windows/coordinator';
 
 export function startDesktop() {
   const startupHr = process.hrtime.bigint();
@@ -101,6 +101,28 @@ export function startDesktop() {
   });
   const { coordinator } = windows;
   const shortcuts = createShortcuts(() => coordinator.summonPalette('global_shortcut', nowMs()));
+
+  const refSession = createReferenceCardSessionManager({
+    guiReady: () => app.isReady() && !isQuittingApp,
+    pinCard: card => coordinator.pinReferenceCard(card),
+    getActiveCard: () => coordinator.getActiveReferenceCard(),
+    releaseFailedCard: cardId => {
+      coordinator.closeReferenceCard(cardId);
+    },
+    waitUntilWindowReady: expectedCardId =>
+      waitUntilReferenceWindowLoaded({
+        expectedCardId,
+        getReferenceWindow: () => windows.referenceWindow,
+        getActiveCard: () => coordinator.getActiveReferenceCard(),
+        isQuitting: () => isQuittingApp,
+        pushBootstrapState: () => {
+          const refWin = windows.referenceWindow;
+          if (refWin && !refWin.isDestroyed()) {
+            refWin.webContents.send('xh:state', buildScopedBootstrapState(refWin.webContents, false));
+          }
+        },
+      }),
+  });
 
   async function refreshCoreLibrarySnapshot(): Promise<void> {
     if (!localCore || !localCore.isReady()) return;
@@ -454,50 +476,53 @@ export function startDesktop() {
         cardId?: string;
         confirmCrossPartition?: boolean;
       };
-      const activeCard = coordinator.getActiveReferenceCard();
-      if (!activeCard || activeCard.cardId !== cardId) {
+      const core = localCore;
+      const outcome = await refSession.saveActiveCard({
+        cardId,
+        confirmCrossPartition,
+        getCurrentSelectedPartitionId: () => getEffectiveSelectedPartitionId(),
+        createMutationId: () => `desk_ref_${randomUUID()}`,
+        nowMs: testClockNowMs ?? Date.now(),
+        isCoreReady: () => Boolean(core?.isReady() && !coreUnavailable),
+        listPairings: () => (core ? core.listPairings() : Promise.resolve([])),
+        persistToOriginPartition: req =>
+          saveReferenceToOriginPartition(
+            {
+              sourcePartitionId: req.sourcePartitionId,
+              row: req.row,
+              mutationId: req.mutationId,
+              nowMs: req.nowMs,
+              verifyBeforeWrite: req.verifyBeforeWrite,
+            },
+            core!,
+          ),
+        allowDemoSyntheticSave:
+          getEffectiveDesktopDataset().storageStatus === 'unmigrated_sample'
+            ? card => {
+                syntheticBookmarkStatusOverrides.set(
+                  `${card.sourcePartitionId}:${card.row.postId}`,
+                  'unread',
+                );
+                return true;
+              }
+            : undefined,
+      });
+      if (!outcome.ok) {
         return {
           ok: false,
-          error: '参考卡已关闭或已更新',
+          ...(outcome.requiresConfirm ? { requiresConfirm: true } : {}),
+          ...(outcome.savedHandle ? { savedHandle: outcome.savedHandle } : {}),
+          error: outcome.error,
           state: buildScopedBootstrapState(event.sender),
         };
       }
-      if (getEffectiveSelectedPartitionId() !== activeCard.sourcePartitionId && !confirmCrossPartition) {
-        return {
-          ok: false,
-          requiresConfirm: true,
-          savedHandle: activeCard.sourceDisplayHandle,
-          error: `该卡片来自 @${activeCard.sourceDisplayHandle}，请确认保存至 @${activeCard.sourceDisplayHandle} 的收藏`,
-          state: buildScopedBootstrapState(event.sender),
-        };
-      }
-      if (localCore?.isReady() && coreLibrarySnapshot.hasSharedPartitions) {
-        const res = await saveReferenceToOriginPartition(
-          {
-            sourcePartitionId: activeCard.sourcePartitionId,
-            row: activeCard.row,
-            mutationId: `desk_ref_${randomUUID()}`,
-            nowMs: Date.now(),
-          },
-          localCore,
-        );
-        if (!res.ok) {
-          return { ok: false, error: res.error, state: buildScopedBootstrapState(event.sender) };
-        }
+      if (localCore?.isReady()) {
         await refreshCoreLibrarySnapshot();
-      } else if (getEffectiveDesktopDataset().storageStatus === 'unmigrated_sample') {
-        syntheticBookmarkStatusOverrides.set(`${activeCard.sourcePartitionId}:${activeCard.row.postId}`, 'unread');
-      } else {
-        return {
-          ok: false,
-          error: '本地数据服务不可用，未能保存',
-          state: buildScopedBootstrapState(event.sender),
-        };
       }
       broadcastState();
       return {
         ok: true,
-        savedHandle: activeCard.sourceDisplayHandle,
+        savedHandle: outcome.savedHandle,
         state: buildScopedBootstrapState(event.sender),
       };
     });
@@ -521,6 +546,7 @@ export function startDesktop() {
   }, async () => {
     if (refreshTimer) clearTimeout(refreshTimer);
     isQuittingApp = true;
+    refSession.clearAll();
     coordinator.wipeAllEphemeralOnQuit();
     shortcuts.release();
     const core = localCore;
@@ -540,6 +566,13 @@ export function startDesktop() {
       const core = new LocalCoreService({
         userDataDir: app.getPath('userData'),
         guiReady: () => app.isReady() && !isQuittingApp,
+        openRefCard: async ctx => {
+          const res = await refSession.openFromExtension(ctx);
+          if (res.ok) {
+            refreshTrayMenu();
+          }
+          return res;
+        },
         approvePairing: async proposal => {
           if (isTestMode && process.env.XHELPER_USER_DATA_DIR && process.env.XHELPER_TEST_APPROVE_PAIRING === '1') return true;
           const { response } = await dialog.showMessageBox({

@@ -1,4 +1,5 @@
 import {
+  isValidOpenRefCardPayload,
   isValidSearchBookmarkFilter,
   isValidSearchScope,
   type BookmarkDeleteInput,
@@ -11,6 +12,8 @@ import {
   type SearchPartitionInput,
   type TimelineImportBatchInput,
 } from '@xh/contracts';
+import { handleOf } from '@xh/domain';
+import type { Socket } from 'node:net';
 import type { MediaStoreInput } from '../engine/models';
 import type { SocketRpcRequest, SocketRpcResponse, LocalCoreService } from './service';
 
@@ -27,6 +30,8 @@ const OP_CAPABILITY_MAP: Record<string, PairingCapability> = {
   'core.reverseMigrateCommit': 'import_delete',
   'core.reverseMigrateAbort': 'import_delete',
   'store.searchPartition': 'read_search',
+  'store.watchPartition': 'read_search',
+  'store.unwatchPartition': 'read_search',
   'store.getBookmark': 'read_search',
   'store.reconcileMutation': 'read_search',
   'store.bookmarkUpsert': 'write_bookmarks',
@@ -37,8 +42,13 @@ const OP_CAPABILITY_MAP: Record<string, PairingCapability> = {
   'store.footprintControl': 'manage_settings',
   'store.timelineImportBatch': 'import_delete',
   'desk.pingRefReady': 'send_ref_card',
+  'desk.openRefCard': 'send_ref_card',
 };
-export async function dispatchSocketRpc(core: LocalCoreService, req: SocketRpcRequest): Promise<SocketRpcResponse> {
+export async function dispatchSocketRpc(
+  core: LocalCoreService,
+  req: SocketRpcRequest,
+  peerSocket?: Socket,
+): Promise<SocketRpcResponse> {
     const reqId = typeof req?.reqId === 'string' ? req.reqId : 'unknown';
     if (!core.isReady()) {
       return {
@@ -174,6 +184,22 @@ export async function dispatchSocketRpc(core: LocalCoreService, req: SocketRpcRe
         if (res.ok && (res.added || res.updated)) core.notifyChange();
         return res.ok ? { reqId, ok: true, data: res } : { reqId, ok: false, code: res.code, error: res.error };
       }
+      if (req.op === 'store.watchPartition') {
+        const state = await core.getAuthorityState(req.auth.partitionId);
+        if (!state || state.mode !== 'SHARED_SQLITE') {
+          return { reqId, ok: false, code: 'EPOCH_MISMATCH', error: '该分区尚未启用桌面本地共享存储' };
+        }
+        const revision = core.registerPeerPartitionWatch(
+          peerSocket,
+          req.auth.partitionId,
+          req.auth.pairingId,
+        );
+        return { reqId, ok: true, data: { watching: true, partitionId: req.auth.partitionId, revision } };
+      }
+      if (req.op === 'store.unwatchPartition') {
+        core.unregisterPeerPartitionWatch(peerSocket, req.auth.partitionId);
+        return { reqId, ok: true, data: { watching: false, partitionId: req.auth.partitionId } };
+      }
       if (req.op === 'store.searchPartition') {
         if (!isValidSearchScope(payload.scope) || !isValidSearchBookmarkFilter(payload.bookmarkFilter)) {
           return { reqId, ok: false, code: 'INVALID_INPUT' };
@@ -181,11 +207,44 @@ export async function dispatchSocketRpc(core: LocalCoreService, req: SocketRpcRe
         const res = await core.searchPartition(sanitized as SearchPartitionInput);
         if (res.ok) {
           // The extension popup consumes the first page. Include envelopes in the frame budget.
-          const page = { ...res, items: res.items.slice(0, 50) };
+          const page = {
+            ...res,
+            partitionRevision: core.getPartitionRevision(req.auth.partitionId),
+            items: res.items.slice(0, 50),
+          };
           while (page.items.length && Buffer.byteLength(JSON.stringify(page)) > 990000) page.items.pop();
           if (res.items.length && !page.items.length) return { reqId, ok: false, code: 'FRAME_TOO_LARGE' };
           return { reqId, ok: true, data: page };
         }
+        return res.ok ? { reqId, ok: true, data: res } : { reqId, ok: false, code: res.code, error: res.error };
+      }
+      if (req.op === 'desk.openRefCard') {
+        if (!isValidOpenRefCardPayload(req.payload)) {
+          return { reqId, ok: false, code: 'INVALID_INPUT', error: '参考卡请求格式或大小无效' };
+        }
+        const cleanViewer = handleOf(req.payload.sourceViewer);
+        const ledger = await core.getAuthorityState(req.auth.partitionId);
+        if (!ledger) {
+          return { reqId, ok: false, code: 'INVALID_PARTITION', error: '目标分区不存在' };
+        }
+        if (
+          !cleanViewer ||
+          cleanViewer !== handleOf(authCheck.grant.displayHandle) ||
+          cleanViewer !== handleOf(ledger.displayHandle)
+        ) {
+          return { reqId, ok: false, code: 'FORBIDDEN', error: '来源账号与已授权分区不匹配' };
+        }
+        if (!core.guiReady()) {
+          return { reqId, ok: false, code: 'DESKTOP_GUI_OFFLINE', error: '桌面参考窗未运行，未发送' };
+        }
+        const res = await core.openRefCard({
+          pairingId: authCheck.grant.pairingId,
+          partitionId: req.auth.partitionId,
+          sourceDisplayHandle: ledger.displayHandle,
+          reqId: req.payload.reqId,
+          grantCapabilities: authCheck.grant.capabilities,
+          displayedPost: req.payload.displayedPost,
+        });
         return res.ok ? { reqId, ok: true, data: res } : { reqId, ok: false, code: res.code, error: res.error };
       }
       return { reqId, ok: true, data: { guiReady: core.guiReady() } };

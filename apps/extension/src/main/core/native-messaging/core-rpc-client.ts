@@ -6,7 +6,23 @@
 // - NEVER falls back to writing frozen `ExtensionIdbProvider` (zero split-brain!).
 // Zero Node / Electron / DOM / React imports.
 
-import type { AuthRequestToken, AuthorityLedgerRecord, BookmarkDeleteInput, BookmarkUpdateStateInput, BookmarkUpsertInput, FootprintControlInput, FootprintRecordInput, SearchPartitionInput, SearchPartitionResult, StorageErrorCode, StorageResult, StoredBookmarkRecord, TimelineImportBatchInput } from '@xh/contracts';
+import type {
+  AuthRequestToken,
+  AuthorityLedgerRecord,
+  BookmarkDeleteInput,
+  BookmarkUpdateStateInput,
+  BookmarkUpsertInput,
+  FootprintControlInput,
+  FootprintRecordInput,
+  OpenRefCardPayload,
+  OpenRefCardReceipt,
+  SearchPartitionInput,
+  SearchPartitionResult,
+  StorageErrorCode,
+  StorageResult,
+  StoredBookmarkRecord,
+  TimelineImportBatchInput,
+} from '@xh/contracts';
 
 export const DEFAULT_NATIVE_PORT_IDLE_MS = 60_000;
 export const DEFAULT_RPC_TIMEOUT_MS = 2_000;
@@ -28,6 +44,10 @@ export interface SharedCorePortManagerOptions {
     mode: 'EXT_IDB' | 'SHARED_SQLITE';
     authorityEpoch: number;
   }) => void;
+  onPartitionInvalidatedBroadcast?: (ev: {
+    partitionId: string;
+    revision: number;
+  }) => void;
 }
 
 interface PendingRpc {
@@ -43,6 +63,9 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let reqCounter = 0;
   const inFlight = new Map<string, PendingRpc>();
+  const watchedPartitions = new Map<string, { auth: AuthRequestToken; count: number }>();
+  const invalidationListeners = new Set<(ev: { partitionId: string; revision: number }) => void>();
+  let needsRewatchOnReconnect = false;
 
   function clearIdleTimer() {
     if (idleTimer) {
@@ -53,10 +76,10 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
 
   function scheduleIdleDisconnectIfDrained() {
     clearIdleTimer();
-    if (!activePort || inFlight.size > 0 || idleDisconnectMs <= 0) return;
+    if (!activePort || inFlight.size > 0 || watchedPartitions.size > 0 || idleDisconnectMs <= 0) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (activePort && inFlight.size === 0) {
+      if (activePort && inFlight.size === 0 && watchedPartitions.size === 0) {
         const p = activePort;
         activePort = null;
         p.disconnect();
@@ -68,6 +91,9 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
   function handlePortDisconnected(notStarted: boolean) {
     clearIdleTimer();
     activePort = null;
+    if (watchedPartitions.size > 0) {
+      needsRewatchOnReconnect = true;
+    }
     options.onPortActivityChange?.(false);
     // Only explicit launch failures prove that the Host never accepted a write.
     const pending = [...inFlight.entries()];
@@ -103,6 +129,22 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
         });
         return;
       }
+      if (
+        msg.event === true &&
+        msg.type === 'core.partitionInvalidated' &&
+        typeof msg.partitionId === 'string' &&
+        msg.partitionId.length > 0
+      ) {
+        const ev = {
+          partitionId: msg.partitionId,
+          revision: typeof msg.revision === 'number' && Number.isSafeInteger(msg.revision) ? msg.revision : 0,
+        };
+        options.onPartitionInvalidatedBroadcast?.(ev);
+        for (const listener of invalidationListeners) {
+          listener(ev);
+        }
+        return;
+      }
       const reqId = typeof msg.reqId === 'string' ? msg.reqId : null;
       if (!reqId) return;
       const entry = inFlight.get(reqId);
@@ -119,6 +161,16 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
           /native messaging host not found|failed to start native messaging host|access to the specified native messaging host is forbidden/i.test(reason ?? ''));
       }
     });
+
+    if (needsRewatchOnReconnect && watchedPartitions.size > 0) {
+      needsRewatchOnReconnect = false;
+      queueMicrotask(() => {
+        if (activePort !== port) return;
+        for (const { auth } of watchedPartitions.values()) {
+          void invokeRaw('store.watchPartition', { partitionId: auth.partitionId }, auth);
+        }
+      });
+    }
 
     return port;
   }
@@ -225,12 +277,67 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
 
     disconnectNow() {
       clearIdleTimer();
+      needsRewatchOnReconnect = false;
+      watchedPartitions.clear();
       if (activePort) {
         const p = activePort;
         activePort = null;
         p.disconnect();
         options.onPortActivityChange?.(false);
       }
+    },
+
+    onPartitionInvalidated(listener: (ev: { partitionId: string; revision: number }) => void): () => void {
+      invalidationListeners.add(listener);
+      return () => {
+        invalidationListeners.delete(listener);
+      };
+    },
+
+    async acquirePartitionWatch(
+      auth: AuthRequestToken,
+    ): Promise<{ ok: true; revision: number } | { ok: false; code: string; error: string }> {
+      clearIdleTimer();
+      const existing = watchedPartitions.get(auth.partitionId);
+      if (existing) {
+        existing.count += 1;
+        existing.auth = auth;
+      } else {
+        watchedPartitions.set(auth.partitionId, { auth, count: 1 });
+      }
+
+      const res = await invokeRaw('store.watchPartition', { partitionId: auth.partitionId }, auth);
+      if (!res.ok) {
+        const cur = watchedPartitions.get(auth.partitionId);
+        if (cur) {
+          cur.count -= 1;
+          if (cur.count <= 0) {
+            watchedPartitions.delete(auth.partitionId);
+          }
+        }
+        scheduleIdleDisconnectIfDrained();
+        return {
+          ok: false,
+          code: String(res.code ?? 'CORE_UNAVAILABLE'),
+          error: String(res.error ?? '无法订阅共享分区变更通知'),
+        };
+      }
+      const rawData = res.data && typeof res.data === 'object' ? (res.data as Record<string, unknown>) : {};
+      const revision =
+        typeof rawData.revision === 'number' && Number.isSafeInteger(rawData.revision) ? rawData.revision : 0;
+      return { ok: true, revision };
+    },
+
+    async releasePartitionWatch(partitionId: string): Promise<void> {
+      const cur = watchedPartitions.get(partitionId);
+      if (!cur) return;
+      cur.count -= 1;
+      if (cur.count > 0) return;
+      watchedPartitions.delete(partitionId);
+      if (activePort !== null) {
+        await invokeRaw('store.unwatchPartition', { partitionId }, cur.auth).catch(() => {});
+      }
+      scheduleIdleDisconnectIfDrained();
     },
 
     invokeRaw,
@@ -323,6 +430,89 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
       const res = await invokeRaw('store.searchPartition', input, auth);
       if (!res.ok) return mapFailure<SearchPartitionResult>(res);
       return res.data as StorageResult<SearchPartitionResult>;
+    },
+
+    async openRefCard(
+      auth: AuthRequestToken,
+      input: OpenRefCardPayload,
+    ): Promise<
+      | ({ ok: true } & OpenRefCardReceipt)
+      | {
+          ok: false;
+          code:
+            | 'DESKTOP_GUI_OFFLINE'
+            | 'SUPERSEDED'
+            | 'CORE_UNAVAILABLE'
+            | 'TIMEOUT_UNCONFIRMED'
+            | 'UNPAIRED'
+            | 'FORBIDDEN'
+            | 'INVALID_PARTITION'
+            | 'INVALID_INPUT'
+            | 'INVALID_RECEIPT'
+            | 'FRAME_TOO_LARGE';
+          error: string;
+        }
+    > {
+      const res = await invokeRaw('desk.openRefCard', input, auth);
+      if (!res.ok) {
+        const raw = String(res.code ?? 'CORE_UNAVAILABLE');
+        const allowedCodes = [
+          'DESKTOP_GUI_OFFLINE',
+          'SUPERSEDED',
+          'CORE_UNAVAILABLE',
+          'TIMEOUT_UNCONFIRMED',
+          'UNPAIRED',
+          'FORBIDDEN',
+          'INVALID_PARTITION',
+          'INVALID_INPUT',
+          'INVALID_RECEIPT',
+          'FRAME_TOO_LARGE',
+        ] as const;
+        const code = (allowedCodes as readonly string[]).includes(raw)
+          ? (raw as (typeof allowedCodes)[number])
+          : 'CORE_UNAVAILABLE';
+        return {
+          ok: false,
+          code,
+          error: String(res.error ?? '未能发送到桌面参考窗'),
+        };
+      }
+      if (!res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+        return {
+          ok: false,
+          code: 'INVALID_RECEIPT',
+          error: '桌面参考窗回执缺失，未确认送达',
+        };
+      }
+      const rawData = res.data as Record<string, unknown>;
+      if ('guiReady' in rawData && rawData.guiReady === false && rawData.uiReady !== true) {
+        return {
+          ok: false,
+          code: 'DESKTOP_GUI_OFFLINE',
+          error: '桌面参考窗未运行，未发送',
+        };
+      }
+      const cardId = typeof rawData.cardId === 'string' ? rawData.cardId.trim() : '';
+      if (
+        rawData.uiReady !== true ||
+        rawData.reqId !== input.reqId ||
+        cardId.length === 0 ||
+        cardId.length > 256 ||
+        typeof rawData.deduplicated !== 'boolean'
+      ) {
+        return {
+          ok: false,
+          code: 'INVALID_RECEIPT',
+          error: '桌面参考窗回执无效，未确认送达',
+        };
+      }
+      return {
+        ok: true,
+        reqId: input.reqId,
+        cardId,
+        uiReady: true,
+        deduplicated: rawData.deduplicated,
+      };
     },
   };
 }

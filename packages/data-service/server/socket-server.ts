@@ -2,7 +2,12 @@ import type { Socket } from 'node:net';
 import { MAX_CORE_FRAME_BYTES, writeNativeFrame } from '../protocol';
 import type { SocketRpcRequest, SocketRpcResponse } from './service';
 
-export function handlePeerConnection(socket: Socket, peers: Set<Socket>, dispatch: (req: SocketRpcRequest) => Promise<SocketRpcResponse>) {
+export function handlePeerConnection(
+  socket: Socket,
+  peers: Set<Socket>,
+  dispatch: (req: SocketRpcRequest, peerSocket: Socket) => Promise<SocketRpcResponse>,
+  onDisconnect?: (peerSocket: Socket) => void,
+) {
   peers.add(socket);
   let buffer = Buffer.alloc(0);
   const sendFrame = (obj: SocketRpcResponse) => {
@@ -35,12 +40,13 @@ export function handlePeerConnection(socket: Socket, peers: Set<Socket>, dispatc
           sendFrame({ reqId: 'unknown', ok: false, code: 'INVALID_JSON', error: '消息 JSON 解析失败' });
           continue;
         }
-        void dispatch(parsed).then(sendFrame);
+        void dispatch(parsed, socket).then(sendFrame);
       }
     });
 
     const cleanup = () => {
       peers.delete(socket);
+      onDisconnect?.(socket);
     };
     socket.once('close', cleanup);
     socket.once('error', cleanup);

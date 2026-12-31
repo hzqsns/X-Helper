@@ -67,8 +67,9 @@ export function ReferenceCardView({
 
   const { row } = card;
   const safeLinks = row.externalLinks.filter(l => !l.isShortLink && isSafeHttpsUrl(l.url));
+  const safeShortLinks = row.externalLinks.filter(l => Boolean(l.isShortLink) && isSafeHttpsUrl(l.url));
   const partitionMismatch =
-    currentDesktopPartitionId !== card.sourcePartitionId;
+    currentDesktopPartitionId !== null && currentDesktopPartitionId !== card.sourcePartitionId;
 
   function showScopedNotice(targetCardId: string, text: string, autoDismissMs?: number) {
     if (!mountedRef.current || activeCardIdRef.current !== targetCardId) return;
@@ -123,7 +124,7 @@ export function ReferenceCardView({
   }
 
   return (
-    <div className="xh-root xh-refcard" data-xh-theme={theme}>
+    <div className="xh-root xh-refcard" data-xh-theme={theme} data-xh-card-id={card.cardId}>
       <header className="xh-refcard-head">
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
           <PinIcon size={14} style={{ color: 'var(--xh-accent)', flex: 'none' }} />
@@ -208,7 +209,9 @@ export function ReferenceCardView({
               {row.isExcerpt && <span className="xh-tag xh-tag-warn">[节选]</span>}
             </div>
 
-            <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.56, whiteSpace: 'pre-wrap' }}>{row.text}</p>
+            {row.text.trim().length > 0 && (
+              <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.56, whiteSpace: 'pre-wrap' }}>{row.text}</p>
+            )}
 
             {row.codeSnippet && (
               <div>
@@ -237,6 +240,28 @@ export function ReferenceCardView({
                   className="xh-btn"
                   style={{ height: 22, padding: '0 8px', fontSize: 11.5 }}
                   onClick={() => void copyWithToast(l.url, `已复制链接：${l.label}`)}
+                >
+                  复制
+                </button>
+              </div>
+            ))}
+
+            {safeShortLinks.map(l => (
+              <div key={l.url} className="xh-wb-link-row" style={{ padding: '7px 10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <LinkIcon size={13} style={{ color: 'var(--xh-text-muted)', flex: 'none' }} />
+                  <span className="xh-tag xh-tag-warn" style={{ flex: 'none' }}>
+                    [短链]
+                  </span>
+                  <span className="xh-wb-link-url" style={{ fontSize: 12 }}>
+                    {l.label || l.url}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="xh-btn"
+                  style={{ height: 22, padding: '0 8px', fontSize: 11.5 }}
+                  onClick={() => void copyWithToast(l.url, `已复制短链：${l.url}`)}
                 >
                   复制
                 </button>
