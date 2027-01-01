@@ -1,9 +1,19 @@
 import { removeArchivedFile, verifiedHashes, withArchiveLock } from './archive';
+import { hasCorruptRecallField, isStrictValidRecallHostState } from './idb-backend';
 import { cancelReminder, mutationConflict, planDelete, planStatus } from '@xh/domain/bookmarks';
 import { writeGate } from '@xh/domain/partition';
-import { migrationSettings, validMigrationSettings } from '@xh/contracts';
+import {
+  cloneRecallState,
+  isValidRecallState,
+  migrationSettings,
+  validMigrationSettings,
+} from '@xh/contracts';
 import { checkSampling, planFootprintChange } from '@xh/domain/footprints';
-import { mergeTimelineContent } from '@xh/domain/timeline';
+import {
+  resolveMigratedRecallState,
+  verifyMigrationRecallIntegrity,
+} from '@xh/domain/migration';
+import { invalidateRecallHost, mergeTimelineContent } from '@xh/domain/timeline';
 import { sameSave, planSave } from '@xh/domain/bookmarks';
 // Pure Chrome Extension storage adapter (`EXT_IDB` mode) implementing `StorageProvider`,
 // symmetric migration freeze/export/import hooks, immediate footprint purge on forward commit,
@@ -21,6 +31,7 @@ import type {
   FootprintControlInput,
   FootprintRecordInput,
   PartitionMigrationBundle,
+  RecallHostState,
   SearchPartitionInput,
   SearchPartitionResult,
   StorageProvider,
@@ -56,12 +67,15 @@ export interface ExtensionStoreSnapshot {
       receipts?: PartitionMigrationBundle['receipts'];
     }
   >;
+  /** Host-local reminder singleton (`key = 'host'`), never exported in partition snapshots or bundles. */
+  recallHost?: Map<string, RecallHostState>;
 }
 
 export interface Scope {
   postIds?: readonly string[];
   destination?: string;
   partitionId?: string | null;
+  allLedgers?: boolean;
   tables: (keyof ExtensionStoreSnapshot)[];
   postId?: string;
   mutationId?: string;
@@ -70,7 +84,10 @@ export interface Scope {
 export interface ExtensionDbBackend {
   transact<T>(fn: (state: ExtensionStoreSnapshot) => T, scope?: Scope): Promise<T>;
   read<T>(fn: (state: Readonly<ExtensionStoreSnapshot>) => T, scope?: Scope): Promise<T>;
+  readonly openNativeDatabase?: () => Promise<IDBDatabase>;
 }
+
+export type IndexedDbBackend = ExtensionDbBackend;
 
 export interface ForwardMigrationSummary {
   partitionId: string;
@@ -166,6 +183,58 @@ export function createExtensionIdbProvider(
     return writeGate(ledger, epoch, 'EXT_IDB');
   }
 
+  function hasRecallMutationConflict(ledger: AuthorityLedgerRecord | undefined, mutationId: string): boolean {
+    if (!ledger || !isValidRecallState(ledger.recall)) return false;
+    return ledger.recall.receipts.some(r => r.mutationId === mutationId);
+  }
+
+  function hasOtherActiveExtPartitionForOwner(
+    ledgers: Iterable<AuthorityLedgerRecord>,
+    currentPartitionId: string,
+    ownerAccountId: string | null,
+  ): boolean {
+    if (!ownerAccountId) return false;
+    for (const other of ledgers) {
+      if (other.partitionId === currentPartitionId || other.mode !== 'EXT_IDB') continue;
+      if (other.stableAccountId === ownerAccountId) return true;
+      if (isValidRecallState(other.recall) && other.recall.ownerAccountId === ownerAccountId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasValidBundlePartitionRows(bundle: PartitionMigrationBundle): boolean {
+    const groups: readonly (readonly { partitionId?: unknown }[])[] = [
+      bundle.bookmarks,
+      bundle.footprints,
+      bundle.timelines,
+      bundle.reminders,
+      bundle.tombstones,
+      bundle.receipts ?? [],
+    ];
+    return groups.every(
+      rows => Array.isArray(rows) && rows.every(row => Boolean(row) && row.partitionId === bundle.partitionId),
+    );
+  }
+
+  function applyRecallHostInvalidation(
+    s: ExtensionStoreSnapshot,
+    partitionId: string,
+    disable: boolean,
+  ): void {
+    const hostStore = (s.recallHost ??= new Map<string, RecallHostState>());
+    const currentHost: unknown = hostStore.get('host');
+    // Never overwrite a corrupted `recallHost` entry with a reset/fresh host state!
+    if (currentHost !== undefined && !isStrictValidRecallHostState(currentHost)) {
+      return;
+    }
+    const nextHost = invalidateRecallHost(currentHost, partitionId, disable);
+    if (nextHost !== undefined && nextHost !== currentHost) {
+      hostStore.set('host', nextHost);
+    }
+  }
+
   return {
     getAuthorityState(partitionId: string) {
       return backend.read(s => s.ledgers.get(partitionId) ?? null, { partitionId, tables: ['ledgers'] });
@@ -243,6 +312,7 @@ export function createExtensionIdbProvider(
         return backend.transact(s => {
           const gate = checkWritableInExtMode(s.ledgers.get(input.partitionId), input.authorityEpoch);
           if (!gate.ok) return gate;
+          if (hasRecallMutationConflict(gate.ledger, input.mutationId)) return mutationConflict;
 
           const mutKey = `${input.partitionId}:${input.mutationId}`;
           const prevMut = s.appliedMutations.get(mutKey);
@@ -292,6 +362,7 @@ export function createExtensionIdbProvider(
       return backend.transact(s => {
         const gate = checkWritableInExtMode(s.ledgers.get(input.partitionId), input.authorityEpoch);
         if (!gate.ok) return gate;
+        if (hasRecallMutationConflict(gate.ledger, input.mutationId)) return mutationConflict;
 
         const itemKey = `${input.partitionId}:${input.postId}`;
         const mutationKey = input.partitionId + ':' + input.mutationId;
@@ -327,6 +398,7 @@ export function createExtensionIdbProvider(
         const result = await backend.transact<Awaited<ReturnType<StorageProvider['bookmarkDelete']>>>(s => {
           const gate = checkWritableInExtMode(s.ledgers.get(input.partitionId), input.authorityEpoch);
           if (!gate.ok) return gate;
+          if (hasRecallMutationConflict(gate.ledger, input.mutationId)) return mutationConflict;
 
           const itemKey = `${input.partitionId}:${input.postId}`;
           const mutationKey = input.partitionId + ':' + input.mutationId;
@@ -507,6 +579,8 @@ export function createExtensionIdbProvider(
               authorName: p.authorName.trim() || `@${author}`,
               publishedDate: p.publishedDate,
               publishedMonth,
+              publishedAtMs: null,
+              authorAccountId: null,
               text: p.text,
               isExcerpt: Boolean(p.isExcerpt),
               codeSnippet: p.codeSnippet,
@@ -516,6 +590,11 @@ export function createExtensionIdbProvider(
             });
             added += 1;
           } else {
+            // Never allow legacy @handle-only `timelineImportBatch` to overwrite or pollute a record with `authorAccountId`!
+            if (existing.authorAccountId !== null && existing.authorAccountId !== undefined) {
+              skipped += 1;
+              continue;
+            }
             // Short excerpt NEVER overwrites full text (`ADR-002` / `T-P4-01`)!
             const merged = mergeTimelineContent(existing, p);
             if (!merged) { skipped += 1; continue; }
@@ -571,6 +650,21 @@ export function createExtensionIdbProvider(
       return backend.read(s => {
         const ledger = s.ledgers.get(partitionId);
         if (!ledger) return { ok: false, code: 'INVALID_PARTITION', error: '分区不存在' };
+        if (hasCorruptRecallField(ledger)) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'CORRUPT_RECALL_STATE' };
+        }
+        const partitionTimelines = [...s.timelines.values()].filter(
+          tm => tm.partitionId === partitionId,
+        );
+        const integrity = verifyMigrationRecallIntegrity({
+          partitionId,
+          targetStableAccountId: ledger.stableAccountId,
+          targetRecall: ledger.recall,
+          existingTimelines: partitionTimelines,
+        });
+        if (!integrity.ok) {
+          return { ok: false, code: integrity.code, error: integrity.error };
+        }
         let bookmarkCount = 0;
         let archivedMediaCount = 0;
         for (const bm of s.bookmarks.values()) {
@@ -579,10 +673,7 @@ export function createExtensionIdbProvider(
             archivedMediaCount += bm.mediaSha256s.length;
           }
         }
-        let timelineCount = 0;
-        for (const tm of s.timelines.values()) {
-          if (tm.partitionId === partitionId) timelineCount += 1;
-        }
+        const timelineCount = partitionTimelines.length;
         let validFootprintCount = 0;
         for (const fp of s.footprints.values()) {
           if (fp.partitionId === partitionId && fp.clearEpoch === ledger.clearEpoch && fp.expiresAtMs > nowMs) {
@@ -619,6 +710,22 @@ export function createExtensionIdbProvider(
         if (ledger.migrationPhase === 'FWD_COMMITTING') {
           return { ok: false, code: 'TIMEOUT_UNCONFIRMED', error: '请先对账' };
         }
+        if (hasCorruptRecallField(ledger)) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'CORRUPT_RECALL_STATE' };
+        }
+        const partitionTimelines = [...s.timelines.values()].filter(
+          t => t.partitionId === partitionId,
+        );
+        const integrity = verifyMigrationRecallIntegrity({
+          partitionId,
+          targetStableAccountId: ledger.stableAccountId,
+          targetRecall: ledger.recall,
+          existingTimelines: partitionTimelines,
+        });
+        if (!integrity.ok) {
+          return { ok: false, code: integrity.code, error: integrity.error };
+        }
+
         const frozenAt = ledger.activeMigrationId === migrationId ? ledger.updatedAtMs : nowMs;
         const nextLedger: AuthorityLedgerRecord = {
           ...ledger,
@@ -627,6 +734,8 @@ export function createExtensionIdbProvider(
           updatedAtMs: frozenAt,
         };
         s.ledgers.set(partitionId, nextLedger);
+        // Invalidate active delivery/click tokens while frozen; plan stays recoverable if copy is aborted.
+        applyRecallHostInvalidation(s, partitionId, false);
 
         // Strip expired footprints at migration export boundary (5th-point expiry rule!)
         const validFootprints = [...s.footprints.values()].filter(
@@ -641,13 +750,13 @@ export function createExtensionIdbProvider(
             .map(([key, value]) => ({ ...value, mutationId: key.slice(partitionId.length + 1) })),
           bookmarks: [...s.bookmarks.values()].filter(b => b.partitionId === partitionId),
           footprints: validFootprints,
-          timelines: [...s.timelines.values()].filter(t => t.partitionId === partitionId),
+          timelines: partitionTimelines,
           reminders: [...s.reminders.values()].filter(r => r.partitionId === partitionId),
           tombstones: [...s.tombstones.values()].filter(t => t.partitionId === partitionId),
         };
 
         return { ok: true, ledger: nextLedger, bundle };
-      }, { partitionId, tables: ['appliedMutations', 'bookmarks', 'footprints', 'ledgers', 'reminders', 'timelines', 'tombstones'] });
+      }, { partitionId, tables: ['appliedMutations', 'bookmarks', 'footprints', 'ledgers', 'recallHost', 'reminders', 'timelines', 'tombstones'] });
     },
 
     abortForwardMigration({ partitionId, migrationId, nowMs = Date.now() }) {
@@ -720,19 +829,54 @@ export function createExtensionIdbProvider(
           updatedAtMs: nowMs,
         };
         s.ledgers.set(partitionId, committed);
+        // Disable extension host schedule on authority handoff while retaining host occupiedDay limit.
+        applyRecallHostInvalidation(s, partitionId, true);
         return { ok: true, ledger: committed, purgedFootprintCount };
-      }, { partitionId, tables: ['footprints', 'ledgers'] });
+      }, { partitionId, tables: ['footprints', 'ledgers', 'recallHost'] });
     },
 
     stageReverseMigrationBundle({ bundle, nowMs = Date.now() }) {
       return backend.transact(s => {
         const ledger = s.ledgers.get(bundle.partitionId);
         if (!ledger) return { ok: false, code: 'INVALID_PARTITION', error: '分区不存在' };
-        if (!validMigrationSettings(bundle.settings) || ledger.mode !== 'SHARED_SQLITE' ||
-            ledger.activeMigrationId && ledger.activeMigrationId !== bundle.migrationId) {
+        if (hasCorruptRecallField(ledger) || hasCorruptRecallField(bundle.settings)) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'CORRUPT_RECALL_STATE' };
+        }
+        if (
+          !validMigrationSettings(bundle.settings) ||
+          !hasValidBundlePartitionRows(bundle) ||
+          ledger.mode !== 'SHARED_SQLITE' ||
+          (ledger.activeMigrationId && ledger.activeMigrationId !== bundle.migrationId)
+        ) {
           return { ok: false, code: 'INVALID_INPUT', error: '回迁设置或会话无效' };
         }
-        const validFps = bundle.footprints.filter(f => f.expiresAtMs > nowMs && f.clearEpoch === bundle.settings.clearEpoch);
+        const existingTimelines = [...s.timelines.values()].filter(
+          t => t.partitionId === bundle.partitionId,
+        );
+        const integrity = verifyMigrationRecallIntegrity({
+          partitionId: bundle.partitionId,
+          targetStableAccountId: ledger.stableAccountId,
+          targetRecall: ledger.recall,
+          existingTimelines,
+          sourceRecall: bundle.settings.recall,
+          incomingTimelines: bundle.timelines,
+        });
+        if (!integrity.ok) {
+          return { ok: false, code: integrity.code, error: integrity.error };
+        }
+        if (
+          hasOtherActiveExtPartitionForOwner(
+            s.ledgers.values(),
+            bundle.partitionId,
+            integrity.resolvedOwnerAccountId,
+          )
+        ) {
+          return { ok: false, code: 'FORBIDDEN', error: 'ACCOUNT_MISMATCH' };
+        }
+
+        const validFps = bundle.footprints.filter(
+          f => f.expiresAtMs > nowMs && f.clearEpoch === bundle.settings.clearEpoch,
+        );
         s.reverseStaging.set(bundle.partitionId, {
           migrationId: bundle.migrationId,
           bookmarks: [...bundle.bookmarks],
@@ -754,7 +898,7 @@ export function createExtensionIdbProvider(
           stagedBookmarks: bundle.bookmarks.length,
           stagedFootprints: validFps.length,
         };
-      }, { partitionId: bundle.partitionId, tables: ['ledgers', 'reverseStaging'] });
+      }, { partitionId: bundle.partitionId, allLedgers: true, tables: ['ledgers', 'reverseStaging', 'timelines'] });
     },
 
     abortReverseMigration({ partitionId, migrationId, nowMs = Date.now() }) {
@@ -781,6 +925,9 @@ export function createExtensionIdbProvider(
       return backend.transact(s => {
         const ledger = s.ledgers.get(partitionId);
         if (!ledger) return { ok: false, code: 'INVALID_PARTITION', error: '分区不存在' };
+        if (hasCorruptRecallField(ledger)) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'CORRUPT_RECALL_STATE' };
+        }
         if (ledger.mode === 'EXT_IDB' && ledger.authorityEpoch === newAuthorityEpoch) {
           return { ok: true, ledger };
         }
@@ -788,11 +935,49 @@ export function createExtensionIdbProvider(
         if (!staged || staged.migrationId !== migrationId) {
           return { ok: false, code: 'INVALID_INPUT', error: '未找到匹配的回迁暂存批次' };
         }
-
-        if (!validMigrationSettings(staged.settings) || ledger.activeMigrationId !== migrationId ||
-            ledger.migrationPhase !== 'REV_COMMITTING') {
+        if (hasCorruptRecallField(staged.settings)) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'CORRUPT_RECALL_STATE' };
+        }
+        if (
+          !validMigrationSettings(staged.settings) ||
+          ledger.activeMigrationId !== migrationId ||
+          ledger.migrationPhase !== 'REV_COMMITTING'
+        ) {
           return { ok: false, code: 'INVALID_INPUT', error: '回迁设置或会话不匹配，请保持冻结' };
         }
+        const existingTimelines = [...s.timelines.values()].filter(
+          t => t.partitionId === partitionId,
+        );
+        const integrity = verifyMigrationRecallIntegrity({
+          partitionId,
+          targetStableAccountId: ledger.stableAccountId,
+          targetRecall: ledger.recall,
+          existingTimelines,
+          sourceRecall: staged.settings.recall,
+          incomingTimelines: staged.timelines,
+        });
+        if (!integrity.ok) {
+          return { ok: false, code: integrity.code, error: integrity.error };
+        }
+        if (
+          hasOtherActiveExtPartitionForOwner(
+            s.ledgers.values(),
+            partitionId,
+            integrity.resolvedOwnerAccountId,
+          )
+        ) {
+          return { ok: false, code: 'FORBIDDEN', error: 'ACCOUNT_MISMATCH' };
+        }
+
+        const resolvedRecall = resolveMigratedRecallState({
+          replacingSealedTarget: true,
+          target: ledger.recall,
+          source: staged.settings.recall,
+          localDate: '2026-01-01',
+          targetStableAccountId: ledger.stableAccountId,
+          sourceStableAccountId: staged.settings.recall?.ownerAccountId ?? null,
+        });
+
         for (const [key, entry] of s.appliedMutations) if (entry.partitionId === partitionId) s.appliedMutations.delete(key);
         // Replace partition tables atomically from verified reverse staging
         for (const [k, v] of s.bookmarks.entries()) if (v.partitionId === partitionId) s.bookmarks.delete(k);
@@ -810,14 +995,29 @@ export function createExtensionIdbProvider(
         for (const f of staged.footprints) {
           if (f.expiresAtMs > nowMs) s.footprints.set(`${partitionId}:${f.postId}`, f);
         }
-        for (const tm of staged.timelines) s.timelines.set(`${partitionId}:${tm.postId}`, tm);
+        for (const tm of staged.timelines) {
+          s.timelines.set(`${partitionId}:${tm.postId}`, {
+            ...tm,
+            partitionId,
+            publishedAtMs: tm.publishedAtMs ?? null,
+            authorAccountId: tm.authorAccountId ?? null,
+          });
+        }
         for (const r of staged.reminders) s.reminders.set(partitionId + ':' + r.reminderId, r);
 
         s.reverseStaging.delete(partitionId);
+        // Old host plan bound to previous epoch cannot auto-resume on reverse switch without re-confirmation.
+        applyRecallHostInvalidation(s, partitionId, true);
 
+        const { recall: _staleSealedRecall, ...ledgerWithoutStaleRecall } = ledger;
+        void _staleSealedRecall;
+        const cleanSettings = migrationSettings(staged.settings);
+        delete cleanSettings.recall;
         const nextLedger: AuthorityLedgerRecord = {
-          ...ledger,
-          ...migrationSettings(staged.settings),
+          ...ledgerWithoutStaleRecall,
+          ...cleanSettings,
+          stableAccountId: ledger.stableAccountId ?? integrity.resolvedOwnerAccountId,
+          ...(resolvedRecall !== undefined ? { recall: resolvedRecall } : {}),
           mode: 'EXT_IDB',
           authorityEpoch: newAuthorityEpoch,
           activeMigrationId: null,
@@ -826,7 +1026,7 @@ export function createExtensionIdbProvider(
         };
         s.ledgers.set(partitionId, nextLedger);
         return { ok: true, ledger: nextLedger };
-      }, { partitionId, tables: ['appliedMutations', 'bookmarks', 'footprints', 'ledgers', 'reminders', 'reverseStaging', 'timelines', 'tombstones'] });
+      }, { partitionId, allLedgers: true, tables: ['appliedMutations', 'bookmarks', 'footprints', 'ledgers', 'recallHost', 'reminders', 'reverseStaging', 'timelines', 'tombstones'] });
     },
 
     recoverFromSealedBackupToNewPartition({
@@ -854,9 +1054,36 @@ export function createExtensionIdbProvider(
         const oldLedger = s.ledgers.get(sealedPartitionId);
         if (oldLedger && oldLedger.mode !== 'SHARED_SQLITE') return { ok: false, code: 'INVALID_INPUT', error: '仅可恢复封存备份' };
         if (!oldLedger) return { ok: false, code: 'INVALID_PARTITION', error: '旧封存分区不存在' };
+        if (hasCorruptRecallField(oldLedger)) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'CORRUPT_RECALL_STATE' };
+        }
+        const sealedTimelines = [...s.timelines.values()].filter(
+          tm => tm.partitionId === sealedPartitionId,
+        );
+        const integrity = verifyMigrationRecallIntegrity({
+          partitionId: sealedPartitionId,
+          targetStableAccountId: oldLedger.stableAccountId,
+          targetRecall: oldLedger.recall,
+          existingTimelines: sealedTimelines,
+        });
+        if (!integrity.ok) {
+          return { ok: false, code: integrity.code, error: integrity.error };
+        }
+        if (
+          hasOtherActiveExtPartitionForOwner(
+            s.ledgers.values(),
+            newPartitionId,
+            integrity.resolvedOwnerAccountId,
+          )
+        ) {
+          return { ok: false, code: 'FORBIDDEN', error: 'ACCOUNT_MISMATCH' };
+        }
 
+        const { recall: oldRecall, ...oldLedgerRest } = oldLedger;
         const newLedger: AuthorityLedgerRecord = {
-          ...oldLedger,
+          ...oldLedgerRest,
+          stableAccountId: oldLedger.stableAccountId ?? integrity.resolvedOwnerAccountId,
+          ...(oldRecall ? { recall: { ...cloneRecallState(oldRecall), receipts: [] } } : {}),
           partitionId: newPartitionId,
           mode: 'EXT_IDB',
           authorityEpoch: 1,
@@ -878,13 +1105,13 @@ export function createExtensionIdbProvider(
             recoveredBookmarks += 1;
           }
         }
-        for (const tm of s.timelines.values()) {
-          if (tm.partitionId === sealedPartitionId) {
-            s.timelines.set(`${newPartitionId}:${tm.postId}`, {
-              ...tm,
-              partitionId: newPartitionId,
-            });
-          }
+        for (const tm of sealedTimelines) {
+          s.timelines.set(`${newPartitionId}:${tm.postId}`, {
+            ...tm,
+            partitionId: newPartitionId,
+            publishedAtMs: tm.publishedAtMs ?? null,
+            authorAccountId: tm.authorAccountId ?? null,
+          });
         }
         for (const tb of s.tombstones.values()) {
           if (tb.partitionId === sealedPartitionId) {
@@ -901,7 +1128,7 @@ export function createExtensionIdbProvider(
           recoveredBookmarks,
           recoveredFootprints: 0,
         };
-      }, { partitionId: sealedPartitionId, destination: newPartitionId, tables: ['ledgers', 'bookmarks', 'timelines', 'tombstones'] });
+      }, { partitionId: sealedPartitionId, destination: newPartitionId, allLedgers: true, tables: ['ledgers', 'bookmarks', 'timelines', 'tombstones'] });
     },
   };
 }
