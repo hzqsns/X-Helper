@@ -51,7 +51,19 @@ async function schedule() {
   });
   if (!scheduled.ok) throw Error('schedule ' + scheduled.error);
   const alarm = await chrome.alarms.get(RECALL_ALARM_NAME);
-  return { enabled: scheduled.plan?.enabled, exactTime: alarm?.scheduledTime === when };
+  // Merely inspecting an inactive account must not clear the browser's
+  // single host-wide alarm for the account selected above.
+  const other = 'part_02alice';
+  await idb.ensurePartition({ partitionId: other, displayHandle: 'alice', stableAccountId: '88002', nowMs });
+  const viewed = await port.run({ ...base, partitionId: other, querySeq: 4, op: 'plan' });
+  if (!viewed.ok || viewed.plan?.enabled !== false || !viewed.plan.otherPartition) {
+    throw Error('Expected an inactive account with a plan elsewhere');
+  }
+  const retained = await chrome.alarms.get(RECALL_ALARM_NAME);
+  return {
+    enabled: scheduled.plan?.enabled, exactTime: alarm?.scheduledTime === when,
+    retainedAfterAccountSwitch: retained?.scheduledTime === when,
+  };
 }
 
 async function snapshot() {
@@ -59,7 +71,7 @@ async function snapshot() {
     'calls', 'redacted', 'accepted', 'alarmFired', 'clicked', 'withdrawn',
   ]);
   const host = await getIdbRecallHost(db);
-  const summary = await runIdbRecall(db, { ...base, op: 'summary', querySeq: 4 }, context());
+  const summary = await runIdbRecall(db, { ...base, op: 'summary', querySeq: 5 }, context());
   return {
     ...flags, delivery: host?.delivery?.state, clickable: !!host?.clickToken, enabled: host?.enabled,
     alarm: !!(await chrome.alarms.get(RECALL_ALARM_NAME)), seen: summary.ok ? summary.seen : null,

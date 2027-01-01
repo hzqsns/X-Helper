@@ -11,6 +11,7 @@ import {
   type RecallRequest,
 } from '@xh/contracts';
 
+const DESKTOP_HOST_AUTH_REV = 0;
 const MAX_TIMER_CHUNK_MS = 6 * 60 * 60 * 1000;
 const MIN_MIDNIGHT_CHECK_MS = 1_000;
 const MAX_MIDNIGHT_CHECK_MS = 24 * 60 * 60 * 1000 + 2_000;
@@ -261,7 +262,7 @@ export function createDesktopRecallController<TTimer = unknown>(deps: DesktopRec
       canNotify: true,
       permissionGranted: params.permissionGranted,
       actorId: params.actorId,
-      authRev: 0,
+      authRev: DESKTOP_HOST_AUTH_REV,
       ...(params.token !== undefined ? { token: params.token } : {}),
     };
   }
@@ -883,12 +884,8 @@ export function createDesktopRecallController<TTimer = unknown>(deps: DesktopRec
         observeClockAndDetectShift();
 
         let hostState: RecallHostState | undefined;
-        let partitions: RecallPartition[];
         try {
-          [hostState, partitions] = await Promise.all([
-            deps.core.getRecallHost(),
-            deps.core.listRecallPartitions(),
-          ]);
+          hostState = await deps.core.getRecallHost();
         } catch {
           return await finish({
             status: 'expired',
@@ -909,9 +906,6 @@ export function createDesktopRecallController<TTimer = unknown>(deps: DesktopRec
         await reconcileOutOfBandWithdrawals(hostState);
 
         const permissionGranted = await deps.notifications.isPermissionGranted();
-        const sharedCount = partitions.filter(p => p.mode === 'SHARED_SQLITE').length;
-        const multiPartition = partitions.length > 1 || sharedCount !== 1;
-
         if (!permissionGranted) {
           await withdrawTokenSafely(rawToken);
           await retireHostPlanWhenDisabled(hostState);
@@ -922,19 +916,36 @@ export function createDesktopRecallController<TTimer = unknown>(deps: DesktopRec
           });
         }
 
-        const targetPartitionId =
-          hostState?.clickToken?.partitionId ?? hostState?.planPartitionId ?? null;
-
-        if (!targetPartitionId || !isValidPartitionId(targetPartitionId)) {
+        // A stale OS banner must never resolve against the *current* plan.
+        // Reject before listing accounts or reading a partition. The Worker
+        // independently verifies the mapping and live visibility at click time.
+        const mapping = hostState?.clickToken;
+        const today = resolveDesktopCivilClock(deps.nowMs(), deps.getTimeZone()).localDate;
+        if (!mapping || mapping.token !== rawToken || mapping.localDate !== today ||
+            !hostState?.enabled || hostState.planPartitionId !== mapping.partitionId ||
+            hostState.planEpoch !== mapping.authorityEpoch || hostState.planVersion !== mapping.planVersion ||
+            mapping.authRev !== DESKTOP_HOST_AUTH_REV || !isValidPartitionId(mapping.partitionId)) {
+          await withdrawTokenSafely(rawToken);
           return await finish({
             status: 'expired',
             message: '这条提醒已过期',
-            clearCachedSelection: multiPartition,
+            clearCachedSelection: true,
           });
         }
-
+        const targetPartitionId = mapping.partitionId;
+        const partitions = await deps.core.listRecallPartitions().catch(() => null);
+        if (!partitions) {
+          await withdrawTokenSafely(rawToken);
+          return await finish({
+            status: 'expired',
+            message: '这条提醒已过期',
+            clearCachedSelection: true,
+          });
+        }
+        const multiPartition = partitions.length !== 1 ||
+          partitions[0]?.mode !== 'SHARED_SQLITE' || partitions[0].partitionId !== targetPartitionId;
         const ledger = await deps.core.getAuthorityState(targetPartitionId).catch(() => null);
-        if (!ledger || ledger.mode !== 'SHARED_SQLITE') {
+        if (!ledger || ledger.mode !== 'SHARED_SQLITE' || ledger.authorityEpoch !== mapping.authorityEpoch) {
           await withdrawTokenSafely(rawToken);
           return await finish({
             status: 'unauthorized',

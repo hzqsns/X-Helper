@@ -311,6 +311,9 @@ export function createExtensionRecallDeliveryController(
     deps.createToken ??
     (() => RECALL_NOTIFICATION_ID_PREFIX + crypto.randomUUID().replaceAll('-', ''));
   const pausedPartitions = new Set<string>();
+  // Revocations and migration pauses must be visible to the current queue
+  // item before their own persistent cleanup can run behind it.
+  let pendingRevocations = 0;
   let serialQueue: Promise<void> = Promise.resolve();
 
   function enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -384,29 +387,24 @@ export function createExtensionRecallDeliveryController(
       await platform.alarms.clear();
       return;
     }
-    if (reply.ok && reply.plan) {
-      if (
-        reply.plan.enabled &&
-        typeof reply.plan.nextAtMs === 'number' &&
-        Number.isFinite(reply.plan.nextAtMs) &&
-        (!host?.planPartitionId || !pausedPartitions.has(host.planPartitionId))
-      ) {
-        const targetWhen = Math.max(deps.now() + 500, reply.plan.nextAtMs);
-        await platform.alarms.scheduleAt(targetWhen);
-      } else {
-        await platform.alarms.clear();
-      }
+    // A workbench reply describes the partition being viewed. Its disabled
+    // plan can coexist with a different account's active host alarm, and a
+    // delayed reply may refer to a version that has already been revoked.
+    if (!host?.enabled || !host.planPartitionId || pendingRevocations > 0 ||
+        pausedPartitions.has(host.planPartitionId) ||
+        typeof host.nextAtMs !== 'number' || !Number.isFinite(host.nextAtMs)) {
+      await platform.alarms.clear();
       return;
     }
-    if (
-      !host ||
-      host.enabled !== true ||
-      !host.planPartitionId ||
-      pausedPartitions.has(host.planPartitionId) ||
-      typeof host.nextAtMs !== 'number' ||
-      !Number.isFinite(host.nextAtMs)
-    ) {
-      await platform.alarms.clear();
+    if (reply.ok && reply.plan) {
+      const ledger = await deps.getLedger(host.planPartitionId);
+      if (ledger?.mode !== 'EXT_IDB' || ledger.migrationPhase !== 'IDLE' ||
+          ledger.authorityEpoch !== host.planEpoch || pausedPartitions.has(host.planPartitionId) ||
+          pendingRevocations > 0) {
+        await platform.alarms.clear();
+        return;
+      }
+      await platform.alarms.scheduleAt(Math.max(deps.now() + 500, host.nextAtMs));
     }
   }
 
@@ -570,15 +568,21 @@ export function createExtensionRecallDeliveryController(
         token: activeToken,
       },
     );
-    await applyReplyEffectsInternal(verifyReply);
-
     if (!verifyReply.ok || verifyReply.notifyToken !== activeToken) {
+      await applyReplyEffectsInternal(verifyReply);
       if (verifyReply.ok && (verifyReply.withdrawToken || !verifyReply.plan?.enabled)) {
         deps.onInvalidate?.();
       }
       return;
     }
 
+    // The tick already installed tomorrow's alarm. Do not insert another
+    // asynchronous alarm/storage round trip between successful verification
+    // and submission. An observed revocation wins even if re-granted quickly.
+    if (pendingRevocations > 0 || pausedPartitions.has(liveLedger.partitionId) ||
+        deps.timeZone() !== liveTz || resolveRecallLocalDate(deps.now(), liveTz) !== verifyReply.localDate) {
+      return;
+    }
     const showRes = await platform.notifications.show(activeToken, {
       title: RECALL_NOTIFICATION_TITLE,
       message: RECALL_NOTIFICATION_MESSAGE,
@@ -612,7 +616,15 @@ export function createExtensionRecallDeliveryController(
   }
 
   function checkDueAndSync(trigger: RecallWakeTrigger): Promise<void> {
-    return enqueue(() => runCheckDueAndSyncInternal(trigger));
+    if (trigger !== 'permission_revoked') return enqueue(() => runCheckDueAndSyncInternal(trigger));
+    pendingRevocations++;
+    return enqueue(async () => {
+      try {
+        await runCheckDueAndSyncInternal(trigger);
+      } finally {
+        pendingRevocations--;
+      }
+    });
   }
 
   function syncForPlanQuery(partitionId: string): Promise<void> {

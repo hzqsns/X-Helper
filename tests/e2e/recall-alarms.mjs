@@ -86,6 +86,8 @@ async function test(context) {
   assert.equal((await permission()).granted, true);
   const alarm = await page.evaluate(() => window.probe.schedule());
   assert(alarm.enabled && alarm.exactTime);
+  assert.equal(alarm.retainedAfterAccountSwitch, true);
+  console.log('PASS inspecting another account retained the selected reminder alarm');
   console.log('Scheduled at the next UTC minute. System notification adapter:', native ? 'native' : 'simulated');
   const result = await until('alarm settlement', async () => {
     const state = await read();
@@ -99,7 +101,11 @@ async function test(context) {
   await until('notification click', async () => (await read()).clicked, native ? 90000 : 12000);
   const url = workbench + '?section=recall';
   const target = await until('selection gate', () => context.pages().find(p => p.url() === url));
-  await target.locator('[data-testid="recall-partition"]').waitFor({ timeout: 8000 });
+  for (const part of ['part_01mori', 'part_02alice']) {
+    await target.locator(`[data-testid="recall-partition"][data-partition-id="${part}"]`).waitFor({ timeout: 8000 });
+  }
+  assert.equal(await target.getByTestId('recall-partition').count(), 2);
+  assert.equal(await target.getByText('PRIVATE_TEST_SENTINEL').count(), 0);
   assert.equal(target.url(), url);
   assert.equal(await target.locator('[data-post-id]').count(), 0);
   const landed = await read();

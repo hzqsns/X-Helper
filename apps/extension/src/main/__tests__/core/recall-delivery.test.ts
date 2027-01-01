@@ -104,6 +104,95 @@ function createMockPlatform(options: {
 }
 
 describe('ExtensionRecallDeliveryController (F05 Phase 5 mocked local reminder delivery & privacy click routing)', () => {
+  async function planned(onVerify?: () => void) {
+    const backend = createMemoryExtensionDbBackend();
+    const db = createExtensionIdbProvider(backend);
+    const mock = createMockPlatform();
+    const partA = 'part_01mori', partB = 'part_02alice';
+    const when = Date.UTC(2026, 11, 31, 1);
+    const ctx = { nowMs: when - 30 * 60_000, timeZone: 'Asia/Shanghai', canManage: true, canImport: true,
+      canNotify: true, permissionGranted: true, actorId: 'test', authRev: 1 };
+    const req = { partitionId: partA, authorityEpoch: 1, querySeq: 1 };
+    await db.ensurePartition({ partitionId: partA, displayHandle: 'mori', stableAccountId: '88001' });
+    await db.ensurePartition({ partitionId: partB, displayHandle: 'alice', stableAccountId: '88002' });
+    const controller = createExtensionRecallDeliveryController({
+      getLedger: id => db.getAuthorityState(id),
+      runLocalRecall: async (request, context) => {
+        const reply = await runIdbRecall(backend, request, context);
+        if (request.op === 'verify' && reply.ok && reply.notifyToken) onVerify?.();
+        return reply;
+      },
+      getLocalRecallHost: () => getIdbRecallHost(backend),
+      now: () => ctx.nowMs, timeZone: () => ctx.timeZone,
+      platform: mock.platform, deliveryReleaseEnabled: true,
+    });
+    const imported = await runIdbRecall(backend, {
+      ...req, op: 'import', ownerAccountId: '88001', confirmOwner: true, posts: [makePastPost(partA)],
+    }, ctx);
+    expect(imported.ok).toBe(true);
+    const schedule = await runIdbRecall(backend, {
+      ...req, op: 'schedule', enabled: true, time: '09:00', planVersion: 0,
+    }, ctx);
+    await controller.applyLocalReplySideEffects(schedule);
+    expect(mock.getScheduledWhenMs()).toBe(when);
+    return { backend, mock, partA, partB, when, req, ctx, controller, schedule };
+  }
+
+  it('keeps the active host alarm when another account opens its disabled plan', async () => {
+    const { backend, mock, partB, when, req, ctx, controller } = await planned();
+    await controller.syncForPlanQuery(partB);
+    const snapshot = await runIdbRecall(backend, { ...req, partitionId: partB, op: 'plan' }, ctx);
+    expect(snapshot).toMatchObject({ ok: true, plan: { enabled: false, otherPartition: true } });
+    await controller.applyLocalReplySideEffects(snapshot);
+    expect(mock.getScheduledWhenMs()).toBe(when);
+    ctx.nowMs = when;
+    await controller.checkDueAndSync('alarm');
+    expect(mock.shown).toHaveLength(1);
+  });
+
+  it('never rearms a revoked schedule when an old enabled plan reply arrives late', async () => {
+    const { mock, controller, schedule } = await planned();
+    await controller.checkDueAndSync('permission_revoked');
+    await controller.applyLocalReplySideEffects(schedule);
+    expect(mock.getScheduledWhenMs()).toBeNull();
+  });
+
+  it('blocks submission when permission is revoked while the last verification is in flight', async () => {
+    let revocation: Promise<void> | undefined;
+    const state = await planned(() => {
+      state.mock.setPermission(false);
+      revocation = state.controller.checkDueAndSync('permission_revoked');
+      state.mock.setPermission(true);
+    });
+    state.ctx.nowMs = state.when;
+    await state.controller.checkDueAndSync('alarm');
+    expect(revocation).toBeDefined();
+    await revocation;
+    expect(state.mock.shown).toHaveLength(0);
+    expect(state.mock.getScheduledWhenMs()).toBeNull();
+  });
+
+  it('blocks submission if a migration pauses the plan during final verification', async () => {
+    let pause: Promise<void> | undefined;
+    const state = await planned(() => { pause = state.controller.pauseForMigration(state.partA); });
+    state.ctx.nowMs = state.when;
+    await state.controller.checkDueAndSync('alarm');
+    expect(pause).toBeDefined();
+    await pause;
+    expect(state.mock.shown).toHaveLength(0);
+    expect(state.mock.getScheduledWhenMs()).toBeNull();
+  });
+
+  it('does not submit yesterday’s notification when final verification spans a day change', async () => {
+    const state = await planned(() => { state.ctx.nowMs += 86_400_000; });
+    state.ctx.nowMs = state.when;
+    await state.controller.checkDueAndSync('alarm');
+    expect(state.ctx.nowMs).toBeGreaterThan(state.when);
+    expect(state.mock.shown).toHaveLength(0);
+    await state.controller.checkDueAndSync('wakeup');
+    expect((await getIdbRecallHost(state.backend))?.clickToken).toBeNull();
+  });
+
   it('delivers at most once per day with fixed sanitized copy, withdraws on seen/revoke, and routes clicks to blank partition picker', async () => {
     const backend = createMemoryExtensionDbBackend();
     const extIdb = createExtensionIdbProvider(backend);

@@ -453,6 +453,39 @@ describe('createDesktopRecallController (F05 desktop recall host orchestration)'
     }
   });
 
+  it('rejects missing, mismatched and previous-day clicks before looking up any account', async () => {
+    const token = 'tok_routing_probe_998877';
+    const nowMs = Date.parse('2026-12-31T10:00:00Z');
+    const host = { planPartitionId: 'part_01mori', planEpoch: 2, enabled: true, planVersion: 3 };
+    const click = {
+      token, partitionId: 'part_01mori', authorityEpoch: 2, localDate: '2026-12-31', planVersion: 3, authRev: 0,
+    };
+    let state: RecallHostState = host;
+    const listRecallPartitions = vi.fn(async () => []);
+    const getAuthorityState = vi.fn(async () => null);
+    const recall = vi.fn(async (request: RecallRequest) => makeSuccessReply(request, '2026-12-31'));
+    const notifications = createMockRecallNotificationAdapter({ initialPermission: 'granted', initiallyAuthorized: true });
+    const controller = createDesktopRecallController({
+      isCoreAvailable: () => true, nowMs: () => nowMs, getTimeZone: () => 'UTC', createToken: () => token,
+      setTimer: (cb, ms) => setTimeout(cb, ms), clearTimer: h => clearTimeout(h),
+      core: { getRecallHost: async () => state, listRecallPartitions, getAuthorityState, recall },
+      notifications, onStateInvalidated: () => {}, onNavigateFromNotificationClick: () => {},
+    });
+    for (const clickToken of [null, { ...click, token: 'tok_other_87654321' },
+      { ...click, localDate: '2026-12-30' }, { ...click, partitionId: 'part_02alice' },
+      { ...click, planVersion: 2 }, { ...click, authorityEpoch: 1 }, { ...click, authRev: 1 }]) {
+      state = { ...host, clickToken };
+      expect(await controller.handleNotificationClick(token)).toEqual({
+        status: 'expired', message: '这条提醒已过期', clearCachedSelection: true,
+      });
+    }
+    expect(listRecallPartitions).not.toHaveBeenCalled();
+    expect(getAuthorityState).not.toHaveBeenCalled();
+    expect(recall).not.toHaveBeenCalled();
+    expect(notifications.withdrawnTokens).toContain(token);
+    controller.dispose();
+  });
+
   it('verifies notification click tokens fail-closed, clears multi-partition cached selection, and never leaks target accounts', async () => {
     const outcomes: DesktopNotificationClickOutcome[] = [];
     const notifications = createMockRecallNotificationAdapter({
@@ -466,6 +499,7 @@ describe('createDesktopRecallController (F05 desktop recall host orchestration)'
       planPartitionId: 'part_01mori',
       planEpoch: 2,
       enabled: true,
+      planVersion: 1,
       clickToken: {
         token: 'tok_valid_click_998877',
         partitionId: 'part_01mori',
