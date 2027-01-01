@@ -22,6 +22,8 @@ export function pairingDetail(proposal: PairingProposal) {
     '浏览器配置　' + proposal.profileLabel,
     'X 账号　@' + proposal.incomingHandle,
     proposal.existing ? '已有分区　@' + proposal.existing.displayHandle + ' · ' + proposal.existing.mode : '新分区',
+    ...(proposal.existing && proposal.existing.displayHandle !== proposal.incomingHandle
+      ? ['已核实为同一账号。确认后，现有分区将显示新账号名 @' + proposal.incomingHandle + '。'] : []),
     '分区　' + proposal.requestedPartitionId,
     '授权　' + proposal.capabilities.map(key => labels[key]).join('、'),
     '请与扩展显示的分区尾号核对。配对后仍需单独确认迁移。',

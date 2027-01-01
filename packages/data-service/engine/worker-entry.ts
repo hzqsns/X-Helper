@@ -29,7 +29,7 @@ if (parentPort && workerData && typeof workerData === 'object' && 'dbPath' in wo
     revokeRecallManagement: engine.revokeRecallManagement,
     verifyAuth: engine.verifyAuth,
     getBookmark: engine.getBookmark,
-    getAppliedMutation: engine.getAppliedMutation,
+    getAppliedMutation: engine.reconcileBookmarkMutation,
     getAppliedRecallMutation: engine.getAppliedRecallMutation,
     bookmarkUpsert: engine.bookmarkUpsert,
     bookmarkUpdateState: engine.bookmarkUpdateState,

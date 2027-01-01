@@ -94,6 +94,25 @@ export function getAppliedMutation(this: SqliteCoreEngine, partitionId: string, 
   };
 }
 
+// Reconciliation also covers deletion receipts. Keep the write-side idempotency
+// lookup above separate so an old deletion is never interpreted as a saved post.
+export function reconcileBookmarkMutation(this: SqliteCoreEngine, partitionId: string, mutationId: string) {
+  const applied = this.getAppliedMutation(partitionId, mutationId);
+  if (applied) {
+    const state = usedBy(this, 'state_mutations', { partitionId, mutationId });
+    return { ...applied, operation: state ? 'state' as const : 'upsert' as const,
+      superseded: applied.superseded || (state && this.getBookmark(partitionId, applied.postId)?.status !== applied.status) };
+  }
+  const deleted = this.db.prepare(
+    'SELECT d.post_id, d.save_id, t.deleted_save_id FROM deleted_mutations d ' +
+    'LEFT JOIN bm_tombstones t ON t.partition_id=d.partition_id AND t.post_id=d.post_id ' +
+    'WHERE d.partition_id=? AND d.mutation_id=?',
+  ).get(partitionId, mutationId);
+  return deleted ? { operation: 'delete' as const, partitionId, mutationId,
+    postId: String(deleted.post_id), saveId: String(deleted.save_id),
+    superseded: deleted.deleted_save_id !== deleted.save_id } : null;
+}
+
 function usedBy(engine: SqliteCoreEngine, table: 'state_mutations' | 'deleted_mutations',
   input: { partitionId: string; mutationId: string }) {
   return !!engine.db.prepare('SELECT 1 FROM ' + table + ' WHERE partition_id=? AND mutation_id=?')

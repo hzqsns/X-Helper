@@ -162,6 +162,7 @@ export function pairProfile(this: SqliteCoreEngine, input: {
   explicitConfirmPartitionId?: string | null;
   requestedPartitionId?: string;
   confirmedMode?: AuthorityLedgerRecord['mode'] | null;
+  confirmedPreviousHandle?: string;
   capabilities?: readonly PairingCapability[];
   recallManagementGranted?: boolean;
   nowMs?: number;
@@ -212,10 +213,18 @@ export function pairProfile(this: SqliteCoreEngine, input: {
       if (
         binding.partitionId !== input.requestedPartitionId ||
         (current?.mode ?? null) !== input.confirmedMode ||
-        (current && handleOf(current.displayHandle) !== cleanHandle) ||
+        (input.confirmedPreviousHandle !== undefined ?
+          (!current || current.displayHandle !== input.confirmedPreviousHandle || current.migrationPhase !== 'IDLE' ||
+            !currentOwnerId || currentOwnerId !== input.incomingStableAccountId) :
+          (current && handleOf(current.displayHandle) !== cleanHandle)) ||
         (input.incomingStableAccountId && currentOwnerId && currentOwnerId !== input.incomingStableAccountId)
       ) {
         return { ok: false, code: 'INVALID_INPUT', error: '分区身份或存储模式已变更，请重新核对' };
+      }
+      if (current && input.confirmedPreviousHandle !== undefined) {
+        this.db.prepare('UPDATE authority_ledger SET display_handle=?,display_name=?,updated_at_ms=? WHERE partition_id=?')
+          .run(cleanHandle, current.displayName === '@' + current.displayHandle ? '@' + cleanHandle : current.displayName,
+            nowMs, current.partitionId);
       }
       if (current && !current.stableAccountId && input.incomingStableAccountId) {
         this.db.prepare('UPDATE authority_ledger SET stable_account_id=? WHERE partition_id=?')

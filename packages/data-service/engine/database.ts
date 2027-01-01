@@ -27,6 +27,7 @@ import {
   writeBookmarkRow,
   getBookmark,
   getAppliedMutation,
+  reconcileBookmarkMutation,
   bookmarkUpsert,
   bookmarkUpdateState,
   bookmarkDelete,
@@ -187,6 +188,7 @@ export class SqliteCoreEngine {
   readonly writeBookmarkRow = writeBookmarkRow;
   readonly getBookmark = getBookmark;
   readonly getAppliedMutation = getAppliedMutation;
+  readonly reconcileBookmarkMutation = reconcileBookmarkMutation;
   readonly bookmarkUpsert = bookmarkUpsert;
   readonly bookmarkUpdateState = bookmarkUpdateState;
   readonly bookmarkDelete = bookmarkDelete;

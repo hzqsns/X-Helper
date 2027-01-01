@@ -230,6 +230,59 @@ describe('T-B2-01a/b/c: Local Core, Thin Native Host, 60s Idle Port & Symmetric 
     rpc.disconnectNow();
   });
 
+  test('renames only after explicit desktop approval and a stable identity match, preserving the authority', async () => {
+    const approvePairing = vi.fn(async () => true);
+    const { dir, svc } = await bootTempCore({ approvePairing });
+    const partitionId = 'part_renamed';
+    const rpc = createSharedCoreRpcClient({ connectNative: () => createInProcessNativeHostPort({ userDataDir: dir }) });
+    await svc.ensurePartition({ partitionId, displayHandle: 'alice', stableAccountId: '10001',
+      mode: 'SHARED_SQLITE', authorityEpoch: 4 });
+    const request = { requestedPartitionId: partitionId, incomingHandle: 'alice_new',
+      profileLabel: 'Test', confirmVerifiedRename: true };
+    for (const incomingStableAccountId of [null, '20002']) {
+      expect(await rpc.invokeRaw('core.pairProfile', { ...request, incomingStableAccountId }))
+        .toMatchObject({ code: 'FORBIDDEN' });
+    }
+    expect(approvePairing).not.toHaveBeenCalled();
+    const rename = { ...request, incomingStableAccountId: '10001' };
+    approvePairing.mockResolvedValueOnce(false);
+    expect(await rpc.invokeRaw('core.pairProfile', rename)).toMatchObject({ code: 'FORBIDDEN' });
+    expect((await svc.getAuthorityState(partitionId))?.displayHandle).toBe('alice');
+    expect(await rpc.invokeRaw('core.pairProfile', rename)).toMatchObject({ ok: true });
+    expect(await svc.getAuthorityState(partitionId)).toMatchObject({ partitionId, authorityEpoch: 4,
+      displayHandle: 'alice_new', stableAccountId: '10001', mode: 'SHARED_SQLITE' });
+    rpc.disconnectNow();
+  });
+
+  test('reconciles shared deletion receipts through the Worker before and after explicit restoration', async () => {
+    const partitionId = 'part_receipts';
+    const { rpc, router, token } = await connected(partitionId);
+    await router.migratePartitionToSharedCore({ partitionId, migrationId: 'receipt_fwd' });
+    const base = { partitionId, authorityEpoch: 2 };
+    const initial = { ...base, trigger: 'manual', post, mutationId: 'receipt_save', requestCreatedAtMs: Date.now() } as const;
+    const saved = await rpc.bookmarkUpsert(token, initial);
+    if (!saved.ok) throw Error(saved.error);
+    const target = { ...base, postId: post.postId, saveId: saved.saveId };
+    const del = { ...target, mutationId: 'receipt_delete', expectedStatus: 'unread' } as const;
+    expect(await rpc.invokeRaw('store.bookmarkDelete', { ...del, expectedStatus: 'invalid' }, token))
+      .toMatchObject({ ok: false, code: 'INVALID_INPUT' });
+    const removed = await rpc.bookmarkDelete(token, del);
+    if (!removed.ok) throw Error(removed.error);
+    const receipt = { operation: 'delete', saveId: saved.saveId, postId: post.postId };
+    expect(await rpc.reconcileMutation(token, del.mutationId)).toMatchObject({ ok: true, applied: {
+      ...receipt, superseded: false } });
+    const suppressed = await rpc.bookmarkUpsert(token, { ...initial, mutationId: 'blocked' });
+    expect(suppressed).toMatchObject({ ok: false, code: 'TOMBSTONE_SUPPRESSED', deletedSaveId: saved.saveId });
+    await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(removed.deletedAtMs));
+    const restored = await rpc.bookmarkUpsert(token, { ...initial, mutationId: 'receipt_restore',
+      requestCreatedAtMs: Date.now(), clearTombstone: true, deletedSaveId: saved.saveId });
+    expect(restored.ok).toBe(true);
+    expect(await rpc.reconcileMutation(token, del.mutationId)).toMatchObject({ ok: true, applied: {
+      ...receipt, superseded: true } });
+    expect(await rpc.bookmarkDelete(token, del)).toMatchObject({ ok: true, superseded: true });
+    rpc.disconnectNow();
+  });
+
   test('socket uses the authoritative clock and rejects invalid state, stale reminder and spoofed self', async () => {
     const now = 2 * FOOTPRINT_TTL_MS;
     const { dir, svc } = await bootTempCore({ clock: () => now });

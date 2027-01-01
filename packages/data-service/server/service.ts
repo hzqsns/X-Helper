@@ -54,6 +54,7 @@ import { ALL_PAIRING_CAPABILITIES, isValidPartitionId, isValidRecallState } from
 import { handleOf } from '@xh/domain';
 
 export interface PairingProposal {
+  confirmVerifiedRename?: boolean;
   incomingStableAccountId?: string | null;
   existing?: Pick<AuthorityLedgerRecord, 'displayHandle' | 'mode'>;
   profileLabel: string;
@@ -464,6 +465,7 @@ export class LocalCoreService {
     explicitConfirmPartitionId?: string | null;
     requestedPartitionId?: string;
     confirmedMode?: AuthorityLedgerRecord['mode'] | null;
+    confirmedPreviousHandle?: string;
     capabilities?: readonly PairingCapability[];
     recallManagementGranted?: boolean;
     nowMs?: number;
@@ -652,8 +654,11 @@ export class LocalCoreService {
       partitionId: string;
       mutationId: string;
       postId: string;
-      status: StoredBookmarkRecord['status'];
-      updatedRev: number;
+      saveId: string;
+      superseded: boolean;
+      operation: 'delete' | 'state' | 'upsert';
+      status?: StoredBookmarkRecord['status'];
+      updatedRev?: number;
     } | null>('getAppliedMutation', [partitionId, mutationId]);
   }
 
@@ -1072,8 +1077,10 @@ export class LocalCoreService {
       }
       const targetOwnerId =
         targetPreflight?.effectiveStableAccountId ?? target?.stableAccountId ?? null;
+      const renaming = target && handleOf(target.displayHandle) !== handle;
       if (
-        (target && handleOf(target.displayHandle) !== handle) ||
+        (renaming && (p.confirmVerifiedRename !== true || !account || account !== targetOwnerId ||
+          target.migrationPhase !== 'IDLE')) ||
         (account && targetOwnerId && account !== targetOwnerId) ||
         (account &&
           preflights.some(
@@ -1102,6 +1109,7 @@ export class LocalCoreService {
         recallManagementGranted: false,
         explicitConfirmPartitionId: proposal.requestedPartitionId,
         confirmedMode: target?.mode ?? null,
+        ...(renaming ? { confirmedPreviousHandle: target.displayHandle } : {}),
         nowMs: this.now(),
       });
       if (!out.ok) return { reqId, ok: false, code: out.code, error: out.error };

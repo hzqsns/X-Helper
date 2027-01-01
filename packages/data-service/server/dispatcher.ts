@@ -321,7 +321,10 @@ export async function dispatchSocketRpc(
         if (typeof time !== 'number' || !Number.isSafeInteger(time) || time < 0) return { reqId, ok: false, code: 'INVALID_INPUT' };
         payload.requestCreatedAtMs = Math.min(time, nowMs);
       }
-      if (req.op === 'store.bookmarkUpdateState' && (typeof payload.status !== 'string' || !['read', 'archived', 'unread'].includes(payload.status))) {
+      const validStatus = (value: unknown) => typeof value === 'string' && ['read', 'archived', 'unread'].includes(value);
+      if ((req.op === 'store.bookmarkUpdateState' && !validStatus(payload.status)) ||
+          (['store.bookmarkUpdateState', 'store.bookmarkDelete'].includes(req.op) &&
+           'expectedStatus' in payload && !validStatus(payload.expectedStatus))) {
         return { reqId, ok: false, code: 'INVALID_INPUT' };
       }
       if (req.op === 'core.getAuthorityState') {

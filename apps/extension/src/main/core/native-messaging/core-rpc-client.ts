@@ -77,6 +77,16 @@ export interface SharedCorePortManagerOptions {
   }) => void;
 }
 
+type BookmarkReceipt = {
+  saveId: string;
+  superseded?: boolean;
+  postId: string;
+} & ({ operation: 'delete' } | {
+  operation?: 'upsert' | 'state';
+  status: StoredBookmarkRecord['status'];
+  updatedRev: number;
+});
+
 interface PendingRpc {
   resolve: (msg: Record<string, unknown>) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -430,6 +440,7 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
 
     const dataObj = (res.data && typeof res.data === 'object' ? res.data : {}) as {
       actualAuthorityEpoch?: number;
+      deletedSaveId?: unknown;
     };
 
     return {
@@ -438,6 +449,9 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
       error: String(res.error ?? '跨端调用失败'),
       userMessage,
       actualAuthorityEpoch: dataObj.actualAuthorityEpoch,
+      ...(code === 'TOMBSTONE_SUPPRESSED' && typeof dataObj.deletedSaveId === 'string' &&
+        dataObj.deletedSaveId.length > 0 && dataObj.deletedSaveId.length <= 128
+        ? { deletedSaveId: dataObj.deletedSaveId } : {}),
     };
   }
 
@@ -531,25 +545,10 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
     async reconcileMutation(auth: AuthRequestToken, mutationId: string) {
       const res = await invokeRaw('store.reconcileMutation', { partitionId: auth.partitionId, mutationId }, auth);
       if (!res.ok) {
-        return mapFailure<{
-          applied: {
-            saveId: string;
-            superseded?: boolean;
-            postId: string;
-            status: StoredBookmarkRecord['status'];
-            updatedRev: number;
-          } | null;
-          recall?: RecallReconcileReceipt | null;
-        }>(res);
+        return mapFailure<{ applied: BookmarkReceipt | null; recall?: RecallReconcileReceipt | null }>(res);
       }
       const data = (res.data && typeof res.data === 'object' ? res.data : {}) as {
-        applied?: {
-          saveId: string;
-          superseded?: boolean;
-          postId: string;
-          status: StoredBookmarkRecord['status'];
-          updatedRev: number;
-        } | null;
+        applied?: BookmarkReceipt | null;
         recall?: unknown;
       };
       let recall: RecallReconcileReceipt | null = null;

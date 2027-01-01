@@ -18,17 +18,26 @@ export async function generationContract(db: Pick<StorageProvider, 'ensurePartit
     if (!result.ok || result.items.length !== 1 || result.items[0]?.isSyntheticSample) throw Error('search mismatch');
   }
   const target = { ...base, postId, saveId: saved.saveId };
+  const staleStatus = await db.bookmarkUpdateState({ ...target, mutationId: 'wrong-status', requestCreatedAtMs: 2,
+    expectedStatus: 'read', status: 'archived' });
+  if (staleStatus.ok || staleStatus.code !== 'STALE_CONTEXT' ||
+      (await db.getBookmark(partitionId, postId))?.status !== 'unread') throw Error('stale status won');
   const collision = await db.bookmarkDelete({ ...target, mutationId: 'first', nowMs: 2 });
   if (collision.ok || collision.code !== 'INVALID_INPUT') throw Error('save id reused for delete');
   if ((await db.bookmarkUpdateState({ ...target, mutationId: 'meta', requestCreatedAtMs: 2, status: 'read' })).ok) {
     throw Error('save id reused for state');
   }
+  const staleDelete = await db.bookmarkDelete({ ...target, mutationId: 'bad-delete', expectedStatus: 'read', nowMs: 2 });
+  if (staleDelete.ok || staleDelete.code !== 'STALE_CONTEXT') throw Error('stale delete won');
   const deleted = await db.bookmarkDelete({ ...target, mutationId: 'delete', nowMs: 3 });
   if (!deleted.ok || deleted.deletedSaveId !== saved.saveId) throw Error('tombstone mismatch');
   const conflict = await db.bookmarkUpsert({ ...initial, mutationId: 'delete' });
   if (conflict.ok || conflict.code !== 'INVALID_INPUT') throw Error('delete id reused for save');
   const auto = await db.bookmarkUpsert({ ...initial, trigger: 'x_native_sync', mutationId: 'auto', requestCreatedAtMs: 4 });
   if (auto.ok || auto.code !== 'TOMBSTONE_SUPPRESSED') throw Error('automatic resurrection');
+  if (auto.deletedSaveId) throw Error('auto-save received a restoration target');
+  const manual = await db.bookmarkUpsert({ ...initial, mutationId: 'manual', requestCreatedAtMs: 4 });
+  if (manual.ok || manual.deletedSaveId !== saved.saveId) throw Error('missing explicit restore target');
   const restore = { ...initial, clearTombstone: true, requestCreatedAtMs: 5, nowMs: 5, mutationId: 'restore' };
   if ((await db.bookmarkUpsert({ ...restore, deletedSaveId: 'stale' })).ok) throw Error('stale restore');
   const next = await db.bookmarkUpsert({ ...restore, deletedSaveId: saved.saveId });
@@ -60,7 +69,9 @@ export async function verifiedMediaContract(db: Pick<StorageProvider, 'ensurePar
     if (!result.ok || !result.items[0]?.memoryBadges.hasImageSnapshot) throw Error('verified media badge missing');
   }
   for (const [i, target] of targets.entries()) {
-    const deleted = await db.bookmarkDelete({ ...target, mutationId: 'remove' });
+    const staleDelete = await db.bookmarkDelete({ ...target, mutationId: 'bad-delete', expectedStatus: 'read', nowMs: 2 });
+  if (staleDelete.ok || staleDelete.code !== 'STALE_CONTEXT') throw Error('stale delete won');
+  const deleted = await db.bookmarkDelete({ ...target, mutationId: 'remove' });
     if (!deleted.ok || fileExists && await fileExists() !== (i === 0)) throw Error('shared file GC failed');
   }
 }

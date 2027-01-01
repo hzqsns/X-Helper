@@ -65,7 +65,8 @@ export function planSave(input: BookmarkUpsertInput, existing: StoredBookmarkRec
   author: string, nowMs: number, newId: string) {
   if (tomb && !(input.trigger === 'manual' && input.clearTombstone === true &&
     input.deletedSaveId === tomb.deletedSaveId && input.requestCreatedAtMs > tomb.deletedAtMs)) {
-    return { ok: false as const, code: 'TOMBSTONE_SUPPRESSED' as const, error: '本地收藏已删除' };
+    return { ok: false as const, code: 'TOMBSTONE_SUPPRESSED' as const, error: '本地收藏已删除',
+      ...(input.trigger === 'manual' && !input.clearTombstone ? { deletedSaveId: tomb.deletedSaveId } : {}) };
   }
   if (!tomb && input.clearTombstone) {
     return { ok: false as const, code: 'STALE_CONTEXT' as const, error: '收藏代次已变化' };
@@ -118,6 +119,9 @@ export function planStatus(input: BookmarkUpdateStateInput, current: StoredBookm
   if (!current || !sameSave(current, input.saveId)) {
     return { ok: false as const, code: 'INVALID_INPUT' as const, error: '目标收藏不存在' };
   }
+  if (input.expectedStatus !== undefined && input.expectedStatus !== current.status) {
+    return { ok: false as const, code: 'STALE_CONTEXT' as const, error: '收藏状态已变化，请重新搜索核对' };
+  }
   return { ok: true as const, cancelReminders: input.status !== 'unread',
     updated: { ...current, status: input.status, statusUpdatedAtMs: nowMs,
       updatedRev: current.updatedRev + 1, lastMutationId: input.mutationId } };
@@ -126,6 +130,9 @@ export function planStatus(input: BookmarkUpdateStateInput, current: StoredBookm
 export function planDelete(input: BookmarkDeleteInput, current: StoredBookmarkRecord | undefined | null, nowMs: number) {
   if (!sameSave(current, input.saveId)) {
     return { ok: false as const, code: 'STALE_CONTEXT' as const, error: '收藏代次已变化' };
+  }
+  if (input.expectedStatus !== undefined && current?.status !== input.expectedStatus) {
+    return { ok: false as const, code: 'STALE_CONTEXT' as const, error: '收藏状态已变化，请重新搜索核对' };
   }
   return { ok: true as const, tombstone: { partitionId: input.partitionId, postId: input.postId,
     deletedSaveId: input.saveId, deletedAtMs: nowMs, mutationId: input.mutationId } };

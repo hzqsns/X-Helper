@@ -104,6 +104,7 @@ export function createPairing(
     profileLabel: string;
     incomingHandle: string;
     incomingStableAccountId?: string | null;
+    confirmVerifiedRename?: boolean;
     explicitConfirmPartitionId?: string | null;
     requestedPartitionId?: string;
     capabilities?: readonly PairingCapability[];

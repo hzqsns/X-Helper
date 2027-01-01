@@ -235,6 +235,8 @@ export type StorageResult<T> =
       error: string;
       userMessage?: string;
       actualAuthorityEpoch?: number;
+      /** Only the rejected manual save may request explicit restoration of this generation. */
+      deletedSaveId?: string;
     };
 
 export interface BookmarkUpsertInput {
@@ -260,6 +262,8 @@ export interface BookmarkUpsertInput {
 }
 
 export interface BookmarkUpdateStateInput {
+  /** Reject a stale action when the user saw a different state for this generation. */
+  expectedStatus?: StoredBookmarkRecord['status'];
   saveId: string;
   partitionId: string;
   authorityEpoch: number;
@@ -271,6 +275,7 @@ export interface BookmarkUpdateStateInput {
 }
 
 export interface BookmarkDeleteInput {
+  expectedStatus?: StoredBookmarkRecord['status'];
   saveId: string;
   partitionId: string;
   authorityEpoch: number;
