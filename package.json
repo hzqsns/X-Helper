@@ -16,6 +16,7 @@
     "host:install": "node scripts/native-host.mjs",
     "test:linked": "node tests/e2e/linked.mjs",
     "test:recall": "node tests/e2e/recall-storage.mjs && node tests/e2e/recall.mjs",
+    "test:recall-alarms": "node tests/e2e/recall-alarms.mjs",
     "test:idb": "node tests/e2e/indexeddb.mjs",
     "test:insights-history": "node tests/e2e/insights-history.mjs",
     "test:extension": "node tests/e2e/extension.mjs",
