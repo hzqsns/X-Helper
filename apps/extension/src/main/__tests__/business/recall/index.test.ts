@@ -602,4 +602,128 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
     });
     expect(list.ok && list.items).toHaveLength(1);
   });
+
+  it('populates pairing grant UI hints for legacy vs 5-capability pairings without waking Native Host on unpaired EXT_IDB partitions', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+
+    const partUnpairedExt = 'part_unpaired_ext';
+    const partLegacyExt = 'part_legacy_ext';
+    const partFiveCapExt = 'part_fivecap_ext';
+    const partLegacyShared = 'part_legacy_shared';
+    const partFiveCapShared = 'part_fivecap_shared';
+
+    await extIdb.ensurePartition({ partitionId: partUnpairedExt, displayHandle: 'mori', nowMs: 10 });
+    await extIdb.ensurePartition({ partitionId: partLegacyExt, displayHandle: 'alice', nowMs: 20 });
+    await extIdb.ensurePartition({ partitionId: partFiveCapExt, displayHandle: 'bob', nowMs: 30 });
+    await extIdb.ensurePartition({ partitionId: partLegacyShared, displayHandle: 'example', nowMs: 40 });
+    await extIdb.freezeForForwardMigration({ partitionId: partLegacyShared, migrationId: 'm_leg', nowMs: 45 });
+    await extIdb.confirmForwardMigrationCommitted({
+      partitionId: partLegacyShared,
+      migrationId: 'm_leg',
+      newAuthorityEpoch: 2,
+      nowMs: 50,
+    });
+    await extIdb.ensurePartition({ partitionId: partFiveCapShared, displayHandle: 'mori', nowMs: 60 });
+    await extIdb.freezeForForwardMigration({ partitionId: partFiveCapShared, migrationId: 'm_five', nowMs: 65 });
+    await extIdb.confirmForwardMigrationCommitted({
+      partitionId: partFiveCapShared,
+      migrationId: 'm_five',
+      newAuthorityEpoch: 2,
+      nowMs: 70,
+    });
+
+    const inspectedIds: string[] = [];
+    const pairedSet = new Set([partLegacyExt, partFiveCapExt, partLegacyShared, partFiveCapShared]);
+
+    const svc = createExtensionRecallService({
+      listLocalPartitions: () => extIdb.listPartitions(),
+      getLocalLedger: id => extIdb.getAuthorityState(id),
+      hasLocalPairing: async id => pairedSet.has(id),
+      runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
+      runSharedRecall: async () => ({ ok: false, error: 'UNUSED' }),
+      inspectPairingAccess: async id => {
+        inspectedIds.push(id);
+        const isLegacy = id === partLegacyExt || id === partLegacyShared;
+        return {
+          paired: true,
+          reachable: true,
+          recallSupported: true,
+          canRead: true,
+          canImport: true,
+          hasManageSettings: !isLegacy,
+          recallManagementGranted: false,
+          authRev: 1,
+          remoteAuthorityEpoch: id.includes('shared') ? 2 : 1,
+        };
+      },
+      requestPairingRecallGrant: async () => ({ ok: false, code: 'FORBIDDEN', error: 'denied' }),
+      reconcileSharedRecallMutation: async () => ({ ok: true, recall: null }),
+      hasNotificationPermission: async () => false,
+      isDeliveryReleaseEnabled: () => false,
+      queryTabViewer: async () => null,
+      now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
+      timeZone: () => 'Asia/Shanghai',
+    });
+
+    const parts = await svc.listPartitions();
+    const byId = new Map(parts.map(p => [p.partitionId, p]));
+
+    // 1. Unpaired EXT_IDB NEVER calls inspectPairingAccess (zero Native Host wake-up)
+    expect(inspectedIds).not.toContain(partUnpairedExt);
+    expect(byId.get(partUnpairedExt)).toEqual({
+      partitionId: partUnpairedExt,
+      authorityEpoch: 1,
+      displayHandle: 'mori',
+      stableAccountId: null,
+      mode: 'EXT_IDB',
+      canManage: true,
+      canImport: true,
+      canNotify: false,
+    });
+
+    // 2. Legacy 4-cap pairing on EXT_IDB marks hasManageSettings=false & canRequestRecallGrant=false
+    expect(byId.get(partLegacyExt)).toMatchObject({
+      mode: 'EXT_IDB',
+      canManage: true,
+      canNotify: false,
+      paired: true,
+      hasManageSettings: false,
+      recallManagementGranted: false,
+      canRequestRecallGrant: false,
+    });
+
+    // 3. New 5-cap pairing on EXT_IDB marks hasManageSettings=true & canRequestRecallGrant=true
+    expect(byId.get(partFiveCapExt)).toMatchObject({
+      mode: 'EXT_IDB',
+      canManage: true,
+      canNotify: false,
+      paired: true,
+      hasManageSettings: true,
+      recallManagementGranted: false,
+      canRequestRecallGrant: true,
+    });
+
+    // 4. Legacy 4-cap pairing on SHARED_SQLITE stays read-only with hasManageSettings=false & canRequestRecallGrant=false
+    expect(byId.get(partLegacyShared)).toMatchObject({
+      mode: 'SHARED_SQLITE',
+      canManage: false,
+      canNotify: false,
+      paired: true,
+      hasManageSettings: false,
+      recallManagementGranted: false,
+      canRequestRecallGrant: false,
+    });
+
+    // 5. New 5-cap pairing on SHARED_SQLITE stays read-only until sub-scope granted, with canRequestRecallGrant=true
+    expect(byId.get(partFiveCapShared)).toMatchObject({
+      mode: 'SHARED_SQLITE',
+      canManage: false,
+      canNotify: false,
+      paired: true,
+      hasManageSettings: true,
+      recallManagementGranted: false,
+      canRequestRecallGrant: true,
+    });
+  });
 });

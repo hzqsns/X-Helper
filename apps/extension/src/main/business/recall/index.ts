@@ -40,9 +40,18 @@ export interface SharedRecallReconcileResult {
   } | null;
 }
 
+export interface ExtensionRecallPartitionItem extends RecallPartition {
+  readonly paired?: boolean;
+  readonly recallManagementGranted?: boolean;
+  readonly needsRecallGrant?: boolean;
+  readonly hasManageSettings?: boolean;
+  readonly canRequestRecallGrant?: boolean;
+}
+
 export interface ExtensionRecallServiceDeps {
   readonly listLocalPartitions: () => Promise<readonly AuthorityLedgerRecord[]>;
   readonly getLocalLedger: (partitionId: string) => Promise<AuthorityLedgerRecord | null>;
+  readonly hasLocalPairing?: (partitionId: string) => Promise<boolean>;
   readonly runLocalRecall: (request: RecallRequest, context: RecallContext) => Promise<RecallReply>;
   readonly runSharedRecall: (request: RecallRequest) => Promise<RecallReply>;
   readonly inspectPairingAccess: (partitionId: string) => Promise<RecallSharedAccessSummary>;
@@ -69,7 +78,7 @@ export interface PassiveTimelineIngestReply {
 }
 
 export interface ExtensionRecallService {
-  readonly listPartitions: () => Promise<RecallPartition[]>;
+  readonly listPartitions: () => Promise<ExtensionRecallPartitionItem[]>;
   readonly runWorkbenchCommand: (rawRequest: unknown) => Promise<RecallReply>;
   readonly grantRecallManagement: (partitionId: string) => Promise<boolean>;
   readonly ingestPassiveTimeline: (
@@ -157,14 +166,14 @@ export function createExtensionRecallService(
     return { ok: true };
   }
 
-  async function listPartitions(): Promise<RecallPartition[]> {
+  async function listPartitions(): Promise<ExtensionRecallPartitionItem[]> {
     const ledgers = await deps.listLocalPartitions();
     const deliveryEnabled = deps.isDeliveryReleaseEnabled ? deps.isDeliveryReleaseEnabled() : true;
     return Promise.all(
       ledgers.map(async ledger => {
         if (ledger.mode === 'EXT_IDB') {
           const idle = ledger.migrationPhase === 'IDLE';
-          return {
+          const baseExt: ExtensionRecallPartitionItem = {
             partitionId: ledger.partitionId,
             authorityEpoch: ledger.authorityEpoch,
             displayHandle: ledger.displayHandle,
@@ -174,10 +183,41 @@ export function createExtensionRecallService(
             canImport: true,
             canNotify: idle && deliveryEnabled,
           };
+          const locallyPaired = deps.hasLocalPairing
+            ? await deps.hasLocalPairing(ledger.partitionId)
+            : false;
+          if (!locallyPaired) {
+            return baseExt;
+          }
+          const access = await deps.inspectPairingAccess(ledger.partitionId);
+          if (access.reachable) {
+            const hasBase = access.canRead && access.hasManageSettings;
+            return {
+              ...baseExt,
+              paired: true,
+              hasManageSettings: hasBase,
+              recallManagementGranted: access.recallManagementGranted,
+              canRequestRecallGrant: hasBase && !access.recallManagementGranted,
+            };
+          }
+          if (access.code === 'FORBIDDEN' || access.code === 'UNPAIRED') {
+            return {
+              ...baseExt,
+              paired: true,
+              hasManageSettings: false,
+              recallManagementGranted: false,
+              canRequestRecallGrant: false,
+            };
+          }
+          return {
+            ...baseExt,
+            paired: true,
+            needsRecallGrant: false,
+          };
         }
 
         const access = await deps.inspectPairingAccess(ledger.partitionId);
-        return {
+        const baseShared: ExtensionRecallPartitionItem = {
           partitionId: ledger.partitionId,
           authorityEpoch: access.remoteAuthorityEpoch ?? ledger.authorityEpoch,
           displayHandle: ledger.displayHandle,
@@ -187,6 +227,38 @@ export function createExtensionRecallService(
           canImport: access.paired && access.canImport,
           // In `SHARED_SQLITE`, Desktop is the sole reminder delivery host (`DATA-AND-CONTRACTS.md §4.2.2`).
           canNotify: false,
+        };
+        if (!access.paired) {
+          return {
+            ...baseShared,
+            paired: false,
+            hasManageSettings: false,
+            recallManagementGranted: false,
+            canRequestRecallGrant: false,
+          };
+        }
+        if (access.reachable) {
+          const hasBase = access.canRead && access.hasManageSettings;
+          return {
+            ...baseShared,
+            paired: true,
+            hasManageSettings: hasBase,
+            recallManagementGranted: access.recallManagementGranted,
+            canRequestRecallGrant: hasBase && !access.recallManagementGranted,
+          };
+        }
+        if (access.code === 'FORBIDDEN' || access.code === 'UNPAIRED') {
+          return {
+            ...baseShared,
+            paired: true,
+            hasManageSettings: false,
+            recallManagementGranted: false,
+            canRequestRecallGrant: false,
+          };
+        }
+        return {
+          ...baseShared,
+          paired: true,
         };
       }),
     );

@@ -16,6 +16,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
   const [query, setQuery] = useState('');
   const [result, setResult] = useState<LibraryReply>();
   const [migrationPreview, setMigrationPreview] = useState<ForwardMigrationPreview | null>(null);
+  const [missingBasePartitionId, setMissingBasePartitionId] = useState<string | null>(null);
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const pause = useRef(false);
   const [moving, setMoving] = useState(false);
@@ -170,6 +171,11 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
       if (liveViewerRef.current !== opViewer) {
         return;
       }
+      if (targetId && reply.missingRecallBaseCapability) {
+        setMissingBasePartitionId(targetId);
+      } else if (reply.ok && (action === 'pair' || action === 'grantRecall')) {
+        setMissingBasePartitionId(prev => (prev === targetId ? null : prev));
+      }
       if (action === 'search') {
         if (mySearchSeq !== searchSeqRef.current || liveIdRef.current !== targetId) {
           return;
@@ -292,6 +298,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
   useEffect(() => {
     clearActiveSearchWatch();
     setMigrationPreview(null);
+    setMissingBasePartitionId(null);
     setPartitions([]);
     select('');
     setResult(undefined);
@@ -425,7 +432,10 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 </div>
               </div>
 
-              {(currentPart?.paired || currentPart?.mode === 'SHARED_SQLITE' || result?.requiresRecallGrant) && (
+              {(currentPart?.paired ||
+                currentPart?.mode === 'SHARED_SQLITE' ||
+                result?.requiresRecallGrant ||
+                missingBasePartitionId === id) && (
                 <div className="xh-ext-setting-row">
                   <div>
                     <div style={{ fontWeight: 500 }}>那年今日 · 回顾管理授权</div>
@@ -433,16 +443,30 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                       迁移含「那年今日」设置或隐藏记录的资料库前，或在共享模式下修改回顾设置前，需在桌面端单独确认回顾管理子范围（旧配对若缺少设置管理基础权限，请在桌面配对管理中检查权限）。
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      type="button"
-                      data-testid="xh-pairing-grant-recall"
-                      className={`xh-ext-btn ${result?.requiresRecallGrant ? 'xh-ext-btn-primary' : ''}`}
-                      disabled={busy}
-                      onClick={() => void run('grantRecall')}
-                    >
-                      申请管理回顾
-                    </button>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    {missingBasePartitionId === id ? (
+                      <span
+                        role="status"
+                        data-testid="xh-pairing-missing-base-permission"
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 500,
+                          color: 'var(--xh-danger, #b42318)',
+                        }}
+                      >
+                        请在桌面配对管理中检查权限
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="xh-pairing-grant-recall"
+                        className={`xh-ext-btn ${result?.requiresRecallGrant ? 'xh-ext-btn-primary' : ''}`}
+                        disabled={busy}
+                        onClick={() => void run('grantRecall')}
+                      >
+                        申请管理回顾
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

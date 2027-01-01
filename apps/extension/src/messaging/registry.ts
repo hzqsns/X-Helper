@@ -162,6 +162,7 @@ export interface LibraryReply {
   reconciledPostId?: string;
   requiresMigrationConfirm?: boolean;
   requiresRecallGrant?: boolean;
+  missingRecallBaseCapability?: boolean;
   migrationPreview?: ForwardMigrationPreview;
   partitionRevision?: number;
   pendingMedia?: number; failedMedia?: string[]; canCancel?: boolean;
@@ -463,10 +464,18 @@ export interface RecallPartitionsMessage {
   readonly type: 'recall.partitions';
 }
 
+export interface RecallPartitionWireItem extends RecallPartition {
+  readonly paired?: boolean;
+  readonly recallManagementGranted?: boolean;
+  readonly needsRecallGrant?: boolean;
+  readonly hasManageSettings?: boolean;
+  readonly canRequestRecallGrant?: boolean;
+}
+
 export type RecallPartitionsReply =
   | {
       readonly ok: true;
-      readonly partitions: RecallPartition[];
+      readonly partitions: RecallPartitionWireItem[];
     }
   | {
       readonly ok: false;

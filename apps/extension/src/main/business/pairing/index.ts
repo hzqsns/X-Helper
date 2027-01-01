@@ -33,7 +33,7 @@ export interface PairingRecallAccessInspection {
 /**
  * Base capabilities requested by new extension pairings:
  * the original 4 capabilities (`send_ref_card`, `read_search`, `write_bookmarks`, `import_delete`)
- * plus `manage_settings` (does NOT request `write_footprints`, and `recallManagementGranted` remains false).
+ * plus `manage_settings` (`recallManagementGranted` remains false and requires separate confirmation).
  */
 export const DEFAULT_NEW_PAIRING_CAPABILITIES: readonly PairingCapability[] = [
   'send_ref_card',
@@ -94,8 +94,9 @@ export function createPairing(
 
   /**
    * Pairs this Chrome Profile against Local Core (`core.pairProfile`).
-   * Explicitly requests the disclosed base capabilities (`ALL_PAIRING_CAPABILITIES`, including `manage_settings`)
-   * for new pairings so desktop displays and confirms them, while `recallManagementGranted` remains separate (false).
+   * Explicitly requests the 5 disclosed base capabilities (`DEFAULT_NEW_PAIRING_CAPABILITIES`,
+   * original 4 + `manage_settings`) for new pairings so desktop displays
+   * and confirms them, while `recallManagementGranted` remains separate (false).
    * Existing pairings are NEVER auto-repaired or silently escalated.
    */
   async function pairWithSharedCore(input: {
@@ -172,6 +173,13 @@ export function createPairing(
       await sharedRpc.invokeRaw('pairing.grantRecall', { partitionId: auth.partitionId }, auth),
     );
     if (!out.ok) {
+      if (out.code === 'FORBIDDEN' && out.error.includes('请在桌面配对管理中检查权限')) {
+        return {
+          ok: false,
+          code: 'FORBIDDEN',
+          error: '请在桌面配对管理中检查权限',
+        };
+      }
       return out;
     }
     setPairingAuth(out.token);

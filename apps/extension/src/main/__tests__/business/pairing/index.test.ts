@@ -83,7 +83,12 @@ describe('Extension pairing capabilities & persistent recall sub-scope grant (F0
                   !currentServerGrant.capabilities.includes('manage_settings')
                 ) {
                   for (const fn of listeners) {
-                    fn({ reqId: frame.reqId, ok: false, code: 'FORBIDDEN', error: '缺少设置管理权限' });
+                    fn({
+                      reqId: frame.reqId,
+                      ok: false,
+                      code: 'FORBIDDEN',
+                      error: '缺少 read_search 或 manage_settings 基础权限，请在桌面配对管理中检查权限',
+                    });
                   }
                   return;
                 }
@@ -227,8 +232,31 @@ describe('Extension pairing capabilities & persistent recall sub-scope grant (F0
     expect(legacyAccess.recallManagementGranted).toBe(false);
 
     const legacyGrantAttempt = await restartedPairing.requestRecallGrant(legacyPart);
-    expect(legacyGrantAttempt.ok).toBe(false);
+    expect(legacyGrantAttempt).toEqual({
+      ok: false,
+      code: 'FORBIDDEN',
+      error: '请在桌面配对管理中检查权限',
+    });
     expect(persistedTokens.get(legacyPart)?.authRev).toBe(5);
+
+    // Cold-cache legacy pairing (without prior inspectPairingRecallAccess) also normalizes to exact permission prompt
+    const coldLegacyPairing = createPairing(
+      {
+        extIdb,
+        sharedRpc,
+        loadPairingAuth: async id => persistedTokens.get(id) ?? null,
+        savePairingAuth: async (id, token) => {
+          persistedTokens.set(id, token);
+        },
+      },
+      new Map(),
+    );
+    const coldLegacyAttempt = await coldLegacyPairing.requestRecallGrant(legacyPart);
+    expect(coldLegacyAttempt).toEqual({
+      ok: false,
+      code: 'FORBIDDEN',
+      error: '请在桌面配对管理中检查权限',
+    });
 
     sharedRpc.disconnectNow();
   });

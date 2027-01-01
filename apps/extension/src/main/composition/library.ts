@@ -259,6 +259,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   const recall = createExtensionRecallService({
     listLocalPartitions: () => extIdb.listPartitions(),
     getLocalLedger: partitionId => extIdb.getAuthorityState(partitionId),
+    hasLocalPairing: async partitionId => Boolean(await bindingStore(partitionId)),
     runLocalRecall: (request, context) => runLocalRecallWithBackend(backend, request, context),
     runSharedRecall: request => router.sharedRecall(request),
     inspectPairingAccess: partitionId => router.inspectPairingRecallAccess(partitionId),
@@ -357,13 +358,11 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       }
       const granted = await router.requestRecallGrant(partitionId);
       if (!granted.ok) {
-        return failure(
-          granted.code === 'FORBIDDEN'
-            ? granted.error.includes('检查权限')
-              ? granted.error
-              : '桌面端未授予管理回顾权限，或当前配对缺少设置管理基础权限（请在桌面配对管理中检查权限）'
-            : granted.error,
-        );
+        const missingBase = granted.code === 'FORBIDDEN' && granted.error.includes('检查权限');
+        return {
+          ...failure(missingBase ? '请在桌面配对管理中检查权限' : granted.error),
+          ...(missingBase ? { missingRecallBaseCapability: true } : {}),
+        };
       }
       notifyRecallChanged();
       return {
@@ -397,11 +396,13 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       if (ledger.migrationPhase === 'IDLE') {
         const precheck = await router.preflightMigrationAccess(partitionId, linked.token, ledger);
         if (!precheck.ok) {
+          const missingBase = precheck.code === 'FORBIDDEN' && precheck.error.includes('检查权限');
           return {
             ...failure(precheck.error),
             ...(precheck.code === 'FORBIDDEN' && precheck.error.includes('申请管理回顾')
               ? { requiresRecallGrant: true }
               : {}),
+            ...(missingBase ? { missingRecallBaseCapability: true } : {}),
           };
         }
       }
@@ -449,11 +450,13 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         if (ledger.migrationPhase === 'IDLE') {
           const precheck = await router.preflightMigrationAccess(partitionId, linked.token, ledger);
           if (!precheck.ok) {
+            const missingBase = precheck.code === 'FORBIDDEN' && precheck.error.includes('检查权限');
             return {
               ...failure(precheck.error),
               ...(precheck.code === 'FORBIDDEN' && precheck.error.includes('申请管理回顾')
                 ? { requiresRecallGrant: true }
                 : {}),
+              ...(missingBase ? { missingRecallBaseCapability: true } : {}),
             };
           }
         }
@@ -468,12 +471,14 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
             delete linked.migration;
             await bindingStore(partitionId, linked);
           }
+          const missingBase = out.code === 'FORBIDDEN' && out.error.includes('检查权限');
           return {
             ...failure(out.error),
             canCancel: latestAfterFail?.migrationPhase === 'FWD_COPY_VERIFY',
             ...(out.code === 'FORBIDDEN' && out.error.includes('申请管理回顾')
               ? { requiresRecallGrant: true }
               : {}),
+            ...(missingBase ? { missingRecallBaseCapability: true } : {}),
           };
         }
       }
