@@ -1175,30 +1175,139 @@ describe('F05 Recall domain command service (summary/list/hidden/detail/month/up
     expect(expectOk(impReplayExact.reply).recallRev).toBe(1);
     expect(impReplayExact.state).toBeUndefined();
 
-    // Tampered middle body or tampered middle postId with same mutationId MUST fail INVALID_INPUT
-    const tamperedBodyPosts = batchPosts.map((p, idx) =>
-      idx === 1 ? { ...p, text: `${p.text} modified` } : p,
-    );
+    // Receipt MUST NEVER persist raw post text or post IDs on disk
+    const serializedReceipts = JSON.stringify(currentState.receipts);
+    expect(serializedReceipts).not.toContain('首条');
+    expect(serializedReceipts).not.toContain('中间第二条');
+    expect(serializedReceipts).not.toContain('imp_2');
+
+    // Replaying same mutationId while dropping expectedRev (有 -> 无), changing expectedRev (0 -> 1),
+    // changing actorId, changing ownerAccountId, or mutating ANY business field on a middle post MUST fail
+    const { expectedRev: _droppedRev, ...importWithoutExpectedRev } = originalImportReq;
+    void _droppedRev;
     expect(
       runRecallCommand({
-        request: { ...originalImportReq, posts: tamperedBodyPosts },
+        request: importWithoutExpectedRev,
         ledger: makeLedger({ stableAccountId: null, recall: currentState }),
         posts: currentPosts,
         context: makeContext(),
       }).reply,
     ).toMatchObject({ ok: false, error: 'INVALID_INPUT' });
 
-    const tamperedMiddleIdPosts = batchPosts.map((p, idx) =>
-      idx === 1 ? { ...p, postId: 'foreign_mid' } : p,
-    );
     expect(
       runRecallCommand({
-        request: { ...originalImportReq, posts: tamperedMiddleIdPosts },
+        request: { ...originalImportReq, expectedRev: 1 },
         ledger: makeLedger({ stableAccountId: null, recall: currentState }),
         posts: currentPosts,
         context: makeContext(),
       }).reply,
     ).toMatchObject({ ok: false, error: 'INVALID_INPUT' });
+
+    expect(
+      runRecallCommand({
+        request: { ...originalImportReq, ownerAccountId: OWNER_OTHER },
+        ledger: makeLedger({ stableAccountId: null, recall: currentState }),
+        posts: currentPosts,
+        context: makeContext(),
+      }).reply,
+    ).toMatchObject({ ok: false, error: 'INVALID_INPUT' });
+
+    expect(
+      runRecallCommand({
+        request: originalImportReq,
+        ledger: makeLedger({ stableAccountId: null, recall: currentState }),
+        posts: currentPosts,
+        context: makeContext({ actorId: 'another_actor' }),
+      }).reply,
+    ).toMatchObject({ ok: false, error: 'INVALID_INPUT' });
+
+    for (const mutatedMiddleField of [
+      { text: '中间第二条 modified' },
+      { postId: 'foreign_mid' },
+      { authorAccountId: OWNER_OTHER },
+      { publishedDate: '2024-12-30', publishedMonth: '2024-12' },
+      { publishedAtMs: 12345 },
+      { isExcerpt: true },
+      { codeSnippet: 'const x = 1;' },
+      { externalLinks: [{ url: 'https://github.com/example/tampered', label: 'tampered' }] },
+      { source: 'web_passive' as const },
+    ]) {
+      const mutatedPosts = batchPosts.map((p, idx) =>
+        idx === 1 ? { ...p, ...mutatedMiddleField } : p,
+      );
+      expect(
+        runRecallCommand({
+          request: { ...originalImportReq, posts: mutatedPosts },
+          ledger: makeLedger({ stableAccountId: null, recall: currentState }),
+          posts: currentPosts,
+          context: makeContext(),
+        }).reply,
+      ).toMatchObject({ ok: false, error: 'INVALID_INPUT' });
+    }
+
+    // Import WITHOUT expectedRev (e.g. passive capture with mutationId):
+    // succeeds when valid, replays idempotently without expectedRev, and rejects replay if expectedRev is later added (无 -> 有)
+    const passiveNoExpectedRevReq: RecallRequest = {
+      partitionId: PART_A,
+      authorityEpoch: 2,
+      querySeq: 10,
+      op: 'import',
+      mutationId: 'mut_imp_no_expected_rev',
+      posts: [
+        makeStoredPost({
+          postId: 'imp_passive_1',
+          publishedDate: '2025-12-31',
+          text: '无 expectedRev 被动增量记录',
+          source: 'web_passive',
+        }),
+      ],
+    };
+    const impNoRev = runRecallCommand({
+      request: passiveNoExpectedRevReq,
+      ledger: makeLedger({ stableAccountId: null, recall: currentState }),
+      posts: currentPosts,
+      context: makeContext(),
+    });
+    expect(expectOk(impNoRev.reply).recallRev).toBe(2);
+    currentState = impNoRev.state!;
+    currentPosts = [...currentPosts, ...(impNoRev.upserts ?? [])];
+
+    expect(
+      expectOk(
+        runRecallCommand({
+          request: passiveNoExpectedRevReq,
+          ledger: makeLedger({ stableAccountId: null, recall: currentState }),
+          posts: currentPosts,
+          context: makeContext(),
+        }).reply,
+      ).recallRev,
+    ).toBe(2);
+
+    expect(
+      runRecallCommand({
+        request: { ...passiveNoExpectedRevReq, expectedRev: 1 },
+        ledger: makeLedger({ stableAccountId: null, recall: currentState }),
+        posts: currentPosts,
+        context: makeContext(),
+      }).reply,
+    ).toMatchObject({ ok: false, error: 'INVALID_INPUT' });
+
+    // Stale or future expectedRev on new imports (with or without mutationId) MUST fail REV_CONFLICT
+    expect(
+      runRecallCommand({
+        request: {
+          partitionId: PART_A,
+          authorityEpoch: 2,
+          querySeq: 10,
+          op: 'import',
+          expectedRev: 0,
+          posts: [makeStoredPost({ postId: 'imp_stale_no_mut', publishedDate: '2022-12-31' })],
+        },
+        ledger: makeLedger({ stableAccountId: null, recall: currentState }),
+        posts: currentPosts,
+        context: makeContext(),
+      }).reply,
+    ).toMatchObject({ ok: false, error: 'REV_CONFLICT' });
 
     // A NEW import carrying stale expectedRev=0 when state.recallRev===1 MUST fail REV_CONFLICT (never bump 1 -> 2)
     const staleExpectedRevImport = runRecallCommand({

@@ -214,10 +214,15 @@ function computeUpdateRequestDigest(request: RecallCommandInput['request']): str
   return recallSha256Hex(
     JSON.stringify({
       op: 'update',
+      partitionId: request.partitionId,
       action: request.action ?? null,
+      hasExpectedRev: request.expectedRev !== undefined,
       expectedRev: request.expectedRev ?? null,
+      hasLocalDate: request.localDate !== undefined,
       localDate: request.localDate ?? null,
+      hasPostId: request.postId !== undefined,
       postId: request.postId ?? null,
+      hasMonthDay: request.monthDay !== undefined,
       monthDay: request.monthDay ?? null,
     }),
   );
@@ -225,39 +230,62 @@ function computeUpdateRequestDigest(request: RecallCommandInput['request']): str
 
 function computeImportRequestDigest(request: RecallCommandInput['request']): string {
   const posts = Array.isArray(request.posts)
-    ? request.posts.map(p =>
-        p && typeof p === 'object'
-          ? {
-              partitionId: p.partitionId,
-              postId: p.postId,
-              authorAccountId: p.authorAccountId ?? null,
-              authorHandle: p.authorHandle,
-              authorName: p.authorName,
-              publishedDate: p.publishedDate,
-              publishedMonth: p.publishedMonth,
-              publishedAtMs: p.publishedAtMs ?? null,
-              text: p.text,
-              isExcerpt: p.isExcerpt,
-              codeSnippet: p.codeSnippet ?? null,
-              externalLinks: p.externalLinks,
-              source: p.source,
-              postKind: p.postKind ?? null,
-              isRepost: Boolean(p.isRepost),
-              isQuote: Boolean(p.isQuote),
-              isReply: Boolean(p.isReply),
-              inReplyToPostId: p.inReplyToPostId ?? null,
-              inReplyToAccountId: p.inReplyToAccountId ?? null,
-              isConfirmedSelfThread: Boolean(p.isConfirmedSelfThread),
-            }
-          : null,
-      )
+    ? request.posts.map(p => {
+        if (!p || typeof p !== 'object') return null;
+        const pWithFlag = p as StoredTimelineRecord & { readonly isSelfAuthor?: unknown };
+        const links = Array.isArray(p.externalLinks)
+          ? p.externalLinks.map(link =>
+              link && typeof link === 'object'
+                ? {
+                    url: link.url,
+                    label: link.label,
+                    hasShortFlag: link.isShortLink !== undefined,
+                    isShortLink: Boolean(link.isShortLink),
+                  }
+                : null,
+            )
+          : null;
+        return {
+          partitionId: p.partitionId,
+          postId: p.postId,
+          hasAuthorAccountId: p.authorAccountId !== undefined,
+          authorAccountId: p.authorAccountId ?? null,
+          hasIsSelfAuthor: pWithFlag.isSelfAuthor !== undefined,
+          isSelfAuthor: pWithFlag.isSelfAuthor ?? null,
+          authorHandle: p.authorHandle,
+          authorName: p.authorName,
+          publishedDate: p.publishedDate,
+          publishedMonth: p.publishedMonth,
+          hasPublishedAtMs: p.publishedAtMs !== undefined,
+          publishedAtMs: p.publishedAtMs ?? null,
+          text: p.text,
+          isExcerpt: p.isExcerpt,
+          hasCodeSnippet: p.codeSnippet !== undefined,
+          codeSnippet: p.codeSnippet ?? null,
+          externalLinks: links,
+          source: p.source,
+          hasPostKind: p.postKind !== undefined,
+          postKind: p.postKind ?? null,
+          isRepost: Boolean(p.isRepost),
+          isQuote: Boolean(p.isQuote),
+          isReply: Boolean(p.isReply),
+          inReplyToPostId: p.inReplyToPostId ?? null,
+          inReplyToAccountId: p.inReplyToAccountId ?? null,
+          isConfirmedSelfThread: Boolean(p.isConfirmedSelfThread),
+        };
+      })
     : null;
   return recallSha256Hex(
     JSON.stringify({
       op: 'import',
+      partitionId: request.partitionId,
+      hasExpectedRev: request.expectedRev !== undefined,
       expectedRev: request.expectedRev ?? null,
+      hasLocalDate: request.localDate !== undefined,
       localDate: request.localDate ?? null,
+      hasOwnerAccountId: request.ownerAccountId !== undefined,
       ownerAccountId: request.ownerAccountId ?? null,
+      hasConfirmOwner: request.confirmOwner !== undefined,
       confirmOwner: request.confirmOwner ?? null,
       posts,
     }),
