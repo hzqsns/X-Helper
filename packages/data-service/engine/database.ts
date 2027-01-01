@@ -39,6 +39,7 @@ import { footprintRecord, footprintControl, timelineImportBatch } from './reposi
 import {
   getAppliedRecallMutation,
   getRecallHost,
+  inspectPartitionRecallPreflight,
   listRecallPartitions,
   recall,
 } from './repositories/recall';
@@ -197,6 +198,7 @@ export class SqliteCoreEngine {
   readonly timelineImportBatch = timelineImportBatch;
   readonly recall = recall;
   readonly getRecallHost = getRecallHost;
+  readonly inspectPartitionRecallPreflight = inspectPartitionRecallPreflight;
   readonly listRecallPartitions = listRecallPartitions;
   readonly getAppliedRecallMutation = getAppliedRecallMutation;
   readonly queryBookmarkLiveInsights = queryBookmarkLiveInsights;

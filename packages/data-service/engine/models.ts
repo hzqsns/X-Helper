@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { canonicalizeMigrationBundle } from '@xh/domain';
 import type { InsightsFixed30DayBookmarkSummary, InsightsTrendErrorCode } from '@xh/domain';
-import type { PartitionMigrationBundle, RecallUpdateAction } from '@xh/contracts';
+import type {
+  AuthorityLedgerRecord,
+  PartitionMigrationBundle,
+  RecallUpdateAction,
+} from '@xh/contracts';
 
 export interface WorkerInitConfig {
   dbPath: string;
@@ -79,6 +83,14 @@ export interface ReconciledRecallMutation {
   readonly currentRecallRev: number;
   readonly imported?: number;
   readonly superseded: boolean;
+}
+
+export interface PartitionRecallPreflightSummary {
+  readonly ledger: AuthorityLedgerRecord | null;
+  readonly hasRecallState: boolean;
+  readonly recallCorrupted: boolean;
+  readonly effectiveStableAccountId: string | null;
+  readonly identityConflict?: boolean;
 }
 
 export interface WorkerRequestEnvelope {

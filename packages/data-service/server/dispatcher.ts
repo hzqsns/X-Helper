@@ -1,9 +1,7 @@
 import {
-  hasRecallState,
   isRecallDeliveryOp,
   isRecallRequest,
   isValidOpenRefCardPayload,
-  isValidRecallState,
   isValidSearchBookmarkFilter,
   isValidSearchScope,
   type AuthRequestToken,
@@ -327,8 +325,8 @@ export async function dispatchSocketRpc(
         return { reqId, ok: false, code: 'INVALID_INPUT' };
       }
       if (req.op === 'core.getAuthorityState') {
-        const fullLedger = await core.getAuthorityState(req.auth.partitionId);
-        if (fullLedger?.recall !== undefined && !isValidRecallState(fullLedger.recall)) {
+        const preflight = await core.inspectPartitionRecallPreflight(req.auth.partitionId);
+        if (preflight.recallCorrupted) {
           return {
             reqId,
             ok: false,
@@ -336,19 +334,16 @@ export async function dispatchSocketRpc(
             error: '分区回顾状态已损坏或格式不兼容',
           };
         }
-        const hasRecall =
-          fullLedger?.mode === 'SHARED_SQLITE' ? hasRecallState(fullLedger.recall) : false;
-        const visibleLedger = redactLedgerRecall(fullLedger);
         return {
           reqId,
           ok: true,
           data: {
-            ledger: visibleLedger,
+            ledger: preflight.ledger,
             recallSupported: true,
-            hasRecallState: hasRecall,
+            hasRecallState: preflight.hasRecallState,
             grant: {
               capabilities: authCheck.grant.capabilities,
-              recallManagementGranted: Boolean(authCheck.grant.recallManagementGranted),
+              recallManagementGranted: hasRecallManagementScope(authCheck.grant),
               authRev: authCheck.grant.authRev,
             },
           },
@@ -367,15 +362,30 @@ export async function dispatchSocketRpc(
           return state ? { reqId, ok: true, data: state } : { reqId, ok: false, code: 'FORBIDDEN' };
         }
         const callerStableAccountId = authCheck.grant.stableAccountId;
+        const reverse = req.op.startsWith('core.reverse');
+        const isCreateSessionOp =
+          req.op === 'core.migrateBatch' || req.op === 'core.reverseMigrateFreezeAndExport';
+        if (
+          !isCreateSessionOp &&
+          !(await core.claimMigration(
+            req.auth,
+            migrationId,
+            reverse ? 'reverse' : 'forward',
+            false,
+          ))
+        ) {
+          return { reqId, ok: false, code: 'FORBIDDEN' };
+        }
         if (
           req.op === 'core.migrateBatch' ||
           req.op === 'core.migrateStageForward' ||
           req.op === 'core.migrateCommitForward' ||
           req.op === 'core.reverseMigrateFreezeAndExport' ||
+          req.op === 'core.reverseMigrateBatch' ||
           req.op === 'core.reverseMigrateCommit'
         ) {
-          const existingLedger = await core.getAuthorityState(req.auth.partitionId);
-          if (existingLedger?.recall !== undefined && !isValidRecallState(existingLedger.recall)) {
+          const preflight = await core.inspectPartitionRecallPreflight(req.auth.partitionId);
+          if (preflight.recallCorrupted) {
             return {
               reqId,
               ok: false,
@@ -383,11 +393,12 @@ export async function dispatchSocketRpc(
               error: '分区回顾状态已损坏或格式不兼容，拒绝迁移并保留原数据',
             };
           }
-          const knownIds = new Set<string>();
-          if (callerStableAccountId) knownIds.add(callerStableAccountId);
-          if (existingLedger?.stableAccountId) knownIds.add(existingLedger.stableAccountId);
-          if (existingLedger?.recall?.ownerAccountId) knownIds.add(existingLedger.recall.ownerAccountId);
-          if (knownIds.size > 1) {
+          if (
+            preflight.identityConflict ||
+            (callerStableAccountId &&
+              preflight.effectiveStableAccountId &&
+              callerStableAccountId !== preflight.effectiveStableAccountId)
+          ) {
             return {
               reqId,
               ok: false,
@@ -395,8 +406,7 @@ export async function dispatchSocketRpc(
               error: '检测到不可变账号 ID 冲突，拒绝整包迁移',
             };
           }
-          const activeSharedTarget = existingLedger?.mode === 'SHARED_SQLITE';
-          if (!canManageRecall && activeSharedTarget && hasRecallState(existingLedger.recall)) {
+          if (!canManageRecall && preflight.hasRecallState) {
             return {
               reqId,
               ok: false,
@@ -405,13 +415,24 @@ export async function dispatchSocketRpc(
             };
           }
         }
-        const reverse = req.op.startsWith('core.reverse');
-        if (!await core.claimMigration(req.auth, migrationId, reverse ? 'reverse' : 'forward',
-          req.op === 'core.migrateBatch' || req.op === 'core.reverseMigrateFreezeAndExport')) {
+        if (
+          isCreateSessionOp &&
+          !(await core.claimMigration(
+            req.auth,
+            migrationId,
+            reverse ? 'reverse' : 'forward',
+            true,
+          ))
+        ) {
           return { reqId, ok: false, code: 'FORBIDDEN' };
         }
         if (['core.migrateBatch', 'core.migrateStageForward', 'core.reverseMigrateFreezeAndExport', 'core.reverseMigrateBatch'].includes(req.op)) {
-          const res = await core.transfer(req.op, { ...p, canManageRecall, callerStableAccountId });
+          const res = await core.transfer(req.op, {
+            ...p,
+            pairingId: req.auth.pairingId,
+            canManageRecall,
+            callerStableAccountId,
+          });
           if (!res.ok) {
             return { reqId, ok: false, code: res.code, error: res.error };
           }

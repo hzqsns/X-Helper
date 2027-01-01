@@ -117,6 +117,13 @@ export function stageForwardMigration(this: SqliteCoreEngine, input: {
       )
       .run(input.bundle.migrationId, nowMs, input.bundle.partitionId);
 
+    const hostCheck = inspectRecallHostRow(this);
+    const host = hostCheck.status === 'valid' ? hostCheck.host : undefined;
+    if (host && host.planPartitionId === input.bundle.partitionId) {
+      const nextHost = invalidateRecallHost(host, input.bundle.partitionId, false);
+      if (nextHost) writeRecallHost(this, nextHost, nowMs);
+    }
+
     this.db
       .prepare('INSERT OR REPLACE INTO migration_staging VALUES (?, ?, ?, ?, ?, ?)')
       .run(

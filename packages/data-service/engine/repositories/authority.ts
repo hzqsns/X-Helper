@@ -132,19 +132,26 @@ export function listPairings(this: SqliteCoreEngine): PairingGrant[] {
   const rows = this.db
     .prepare('SELECT * FROM pairings ORDER BY created_at_ms ASC')
     .all() as Record<string, unknown>[];
-  return rows.map(r => ({
-    pairingId: String(r.pairing_id),
-    profileLabel: String(r.profile_label),
-    partitionId: String(r.partition_id),
-    stableAccountId: r.stable_account_id ? String(r.stable_account_id) : null,
-    displayHandle: String(r.display_handle),
-    sessionEpoch: Number(r.session_epoch),
-    authRev: Number(r.auth_rev),
-    capabilities: JSON.parse(String(r.capabilities_json)) as PairingCapability[],
-    recallManagementGranted: Number(r.recall_management_granted ?? 0) === 1,
-    createdAtMs: Number(r.created_at_ms),
-    revokedAtMs: r.revoked_at_ms !== null ? Number(r.revoked_at_ms) : null,
-  }));
+  return rows.map(r => {
+    const capabilities = JSON.parse(String(r.capabilities_json)) as PairingCapability[];
+    const recallManagementGranted =
+      Number(r.recall_management_granted ?? 0) === 1 &&
+      capabilities.includes('read_search') &&
+      capabilities.includes('manage_settings');
+    return {
+      pairingId: String(r.pairing_id),
+      profileLabel: String(r.profile_label),
+      partitionId: String(r.partition_id),
+      stableAccountId: r.stable_account_id ? String(r.stable_account_id) : null,
+      displayHandle: String(r.display_handle),
+      sessionEpoch: Number(r.session_epoch),
+      authRev: Number(r.auth_rev),
+      capabilities,
+      recallManagementGranted,
+      createdAtMs: Number(r.created_at_ms),
+      revokedAtMs: r.revoked_at_ms !== null ? Number(r.revoked_at_ms) : null,
+    };
+  });
 }
 
 export function pairProfile(this: SqliteCoreEngine, input: {
@@ -169,8 +176,15 @@ export function pairProfile(this: SqliteCoreEngine, input: {
 
   return this.inTransaction(() => {
     const existingPartitions = this.listPartitions();
+    const existingForBinding = existingPartitions.map(p => ({
+      partitionId: p.partitionId,
+      displayHandle: p.displayHandle,
+      stableAccountId:
+        p.stableAccountId ??
+        (p.recall && isValidRecallState(p.recall) ? p.recall.ownerAccountId : null),
+    }));
     const binding = resolveProfilePartitionBinding({
-      existingPartitions,
+      existingPartitions: existingForBinding,
       incomingHandle: cleanHandle,
       incomingStableAccountId: input.incomingStableAccountId,
       explicitConfirmPartitionId: input.explicitConfirmPartitionId,
@@ -192,8 +206,15 @@ export function pairProfile(this: SqliteCoreEngine, input: {
 
     if (input.confirmedMode !== undefined) {
       const current = existingPartitions.find(item => item.partitionId === input.requestedPartitionId);
-      if (binding.partitionId !== input.requestedPartitionId || (current?.mode ?? null) !== input.confirmedMode ||
-          current && handleOf(current.displayHandle) !== cleanHandle) {
+      const currentOwnerId =
+        current?.stableAccountId ??
+        (current?.recall && isValidRecallState(current.recall) ? current.recall.ownerAccountId : null);
+      if (
+        binding.partitionId !== input.requestedPartitionId ||
+        (current?.mode ?? null) !== input.confirmedMode ||
+        (current && handleOf(current.displayHandle) !== cleanHandle) ||
+        (input.incomingStableAccountId && currentOwnerId && currentOwnerId !== input.incomingStableAccountId)
+      ) {
         return { ok: false, code: 'INVALID_INPUT', error: '分区身份或存储模式已变更，请重新核对' };
       }
       if (current && !current.stableAccountId && input.incomingStableAccountId) {

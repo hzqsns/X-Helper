@@ -42,6 +42,7 @@ if (parentPort && workerData && typeof workerData === 'object' && 'dbPath' in wo
     timelineImportBatch: engine.timelineImportBatch,
     recall: engine.recall,
     getRecallHost: engine.getRecallHost,
+    inspectPartitionRecallPreflight: engine.inspectPartitionRecallPreflight,
     listRecallPartitions: engine.listRecallPartitions,
     queryBookmarkLiveInsights: engine.queryBookmarkLiveInsights,
     searchPartition: engine.searchPartition,

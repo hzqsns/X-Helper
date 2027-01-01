@@ -1,4 +1,5 @@
 import {
+  hasRecallState,
   isRecallDeliveryOp,
   isRecallHostState,
   isRecallRequest,
@@ -29,6 +30,7 @@ import {
 } from '@xh/domain/timeline';
 
 import type { SqliteCoreEngine } from '../database';
+import type { PartitionRecallPreflightSummary } from '../models';
 
 export interface ReconciledRecallMutation {
   readonly partitionId: string;
@@ -499,6 +501,75 @@ export function hasRecallMutationId(
   }
   const ledger = engine.getAuthorityState(partitionId);
   return Boolean(ledger?.recall?.receipts.some(r => r.mutationId === mutationId));
+}
+
+export function inspectPartitionRecallPreflight(
+  this: SqliteCoreEngine,
+  partitionId: string,
+): PartitionRecallPreflightSummary {
+  const fullLedger = this.getAuthorityState(partitionId);
+  if (!fullLedger) {
+    return {
+      ledger: null,
+      hasRecallState: false,
+      recallCorrupted: false,
+      effectiveStableAccountId: null,
+      identityConflict: false,
+    };
+  }
+  const recallRow = inspectPartitionRecallRow(this, partitionId);
+  let recallCorrupted =
+    recallRow.status === 'corrupt' ||
+    (fullLedger.recall !== undefined && !isValidRecallState(fullLedger.recall));
+
+  const knownIds = new Set<string>();
+  if (fullLedger.stableAccountId !== null) {
+    if (!isValidRecallAccountId(fullLedger.stableAccountId)) {
+      recallCorrupted = true;
+    } else {
+      knownIds.add(fullLedger.stableAccountId);
+    }
+  }
+  if (!recallCorrupted && fullLedger.recall?.ownerAccountId) {
+    knownIds.add(fullLedger.recall.ownerAccountId);
+  }
+  const tmAccountRows = this.db
+    .prepare(
+      'SELECT DISTINCT author_account_id FROM tm_posts WHERE partition_id = ? AND author_account_id IS NOT NULL',
+    )
+    .all(partitionId) as Array<{ author_account_id: unknown }>;
+  for (const row of tmAccountRows) {
+    if (typeof row.author_account_id !== 'string' || !isValidRecallAccountId(row.author_account_id)) {
+      recallCorrupted = true;
+    } else {
+      knownIds.add(row.author_account_id);
+    }
+  }
+
+  let identityConflict = knownIds.size > 1;
+  const effectiveStableAccountId = knownIds.size === 1 ? [...knownIds][0]! : null;
+  if (
+    effectiveStableAccountId !== null &&
+    hasOtherPartitionWithAccountId(this, partitionId, effectiveStableAccountId)
+  ) {
+    identityConflict = true;
+  }
+
+  const activeHasRecall =
+    !recallCorrupted && fullLedger.mode === 'SHARED_SQLITE'
+      ? hasRecallState(fullLedger.recall)
+      : false;
+
+  const redactedLedger: AuthorityLedgerRecord = { ...fullLedger };
+  delete redactedLedger.recall;
+
+  return {
+    ledger: redactedLedger,
+    hasRecallState: activeHasRecall,
+    recallCorrupted,
+    effectiveStableAccountId,
+    identityConflict,
+  };
 }
 
 export function listRecallPartitions(this: SqliteCoreEngine): RecallPartition[] {

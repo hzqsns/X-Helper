@@ -15,6 +15,11 @@ import { validateMigrationStableIdentity } from './recall';
 
 const sha = (input: Buffer) => createHash('sha256').update(input).digest('hex');
 const invalid = { ok: false as const, code: 'INVALID_INPUT' as const, error: '分片或迁移校验失败' };
+const forbiddenSession = {
+  ok: false as const,
+  code: 'FORBIDDEN' as const,
+  error: '迁移会话归属不匹配或配对授权已失效',
+};
 const forbiddenRecall = {
   ok: false as const,
   code: 'FORBIDDEN' as const,
@@ -26,18 +31,56 @@ export function transfer(
   op: string,
   p: Batch & {
     nowMs?: number;
+    pairingId?: string;
     canManageRecall?: boolean;
     callerStableAccountId?: string | null;
   },
 ) {
   const { partitionId: id, migrationId: mid } = p;
   const ledger = this.getAuthorityState(id);
-  if (!ledger || ledger.activeMigrationId && ledger.activeMigrationId !== mid) return invalid;
-  const session = this.db.prepare('SELECT epoch FROM migration_sessions WHERE partition_id=? AND migration_id=?').get(id, mid);
+  if (!ledger || (ledger.activeMigrationId && ledger.activeMigrationId !== mid)) return invalid;
+  const expectedDirection = op.startsWith('core.reverse') ? 'reverse' : 'forward';
+  const session = this.db
+    .prepare(
+      'SELECT pairing_id, direction, epoch FROM migration_sessions WHERE partition_id=? AND migration_id=?',
+    )
+    .get(id, mid) as { pairing_id?: unknown; direction?: unknown; epoch?: unknown } | undefined;
   if (!session || session.epoch != null) return invalid;
+  if (session.direction !== expectedDirection) return forbiddenSession;
+
+  const sessionPairingId = typeof session.pairing_id === 'string' ? session.pairing_id : '';
+  if (!sessionPairingId || (p.pairingId !== undefined && p.pairingId !== sessionPairingId)) {
+    return forbiddenSession;
+  }
+  const ownerPairing = this.listPairings().find(g => g.pairingId === sessionPairingId);
+  if (
+    !ownerPairing ||
+    ownerPairing.revokedAtMs !== null ||
+    ownerPairing.partitionId !== id ||
+    !ownerPairing.capabilities.includes('import_delete')
+  ) {
+    return forbiddenSession;
+  }
+  const ownerCanManageRecall =
+    ownerPairing.capabilities.includes('read_search') &&
+    ownerPairing.capabilities.includes('manage_settings') &&
+    ownerPairing.recallManagementGranted === true;
+  const effectiveCanManageRecall = (p.canManageRecall ?? true) && ownerCanManageRecall;
+  const effectiveCallerAccountId =
+    p.callerStableAccountId !== undefined ? p.callerStableAccountId : ownerPairing.stableAccountId;
+
   const insert = this.db.prepare('INSERT INTO transfer_parts VALUES (?, ?, ?, ?, ?, ?, ?)');
   const part = this.db.prepare('SELECT * FROM transfer_parts WHERE partition_id=? AND migration_id=? AND part=?');
   if (op === 'core.migrateBatch') {
+    const idCheck = validateMigrationStableIdentity(this, {
+      partitionId: id,
+      ledger,
+      callerStableAccountId: effectiveCallerAccountId,
+    });
+    if (!idCheck.ok) return idCheck;
+    if (!effectiveCanManageRecall && ledger.mode === 'SHARED_SQLITE' && hasRecallState(ledger.recall)) {
+      return forbiddenRecall;
+    }
     if (!validBatch(p)) return invalid;
     const bytes = Buffer.from(p.data, 'base64');
     if (bytes.length > CHUNK_BYTES || sha(bytes) !== p.digest) return invalid;
@@ -77,18 +120,20 @@ export function transfer(
     const idCheck = validateMigrationStableIdentity(this, {
       partitionId: id,
       ledger,
-      callerStableAccountId: p.callerStableAccountId,
+      callerStableAccountId: effectiveCallerAccountId,
       bundle,
     });
     if (!idCheck.ok) {
       this.inTransaction(() => {
         this.db.prepare('DELETE FROM transfer_parts WHERE partition_id=? AND migration_id=?').run(id, mid);
-        this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+        if (ledger.activeMigrationId !== mid) {
+          this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+        }
       });
       return idCheck;
     }
     if (
-      p.canManageRecall === false &&
+      !effectiveCanManageRecall &&
       migrationRequiresRecallGrant({
         sourceRecall: bundle.settings.recall,
         targetRecall: ledger.recall,
@@ -97,16 +142,18 @@ export function transfer(
     ) {
       this.inTransaction(() => {
         this.db.prepare('DELETE FROM transfer_parts WHERE partition_id=? AND migration_id=?').run(id, mid);
-        this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+        if (ledger.activeMigrationId !== mid) {
+          this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+        }
       });
       return forbiddenRecall;
     }
     return this.stageForwardMigration({
       displayHandle: ledger.displayHandle,
-      stableAccountId: p.callerStableAccountId ?? ledger.stableAccountId,
+      stableAccountId: effectiveCallerAccountId ?? ledger.stableAccountId,
       bundle,
       expectedSha256: p.sha256,
-      canManageRecall: p.canManageRecall,
+      canManageRecall: effectiveCanManageRecall,
       nowMs: p.nowMs,
     });
   }
@@ -114,24 +161,32 @@ export function transfer(
     const idCheck = validateMigrationStableIdentity(this, {
       partitionId: id,
       ledger,
-      callerStableAccountId: p.callerStableAccountId,
+      callerStableAccountId: effectiveCallerAccountId,
     });
     if (!idCheck.ok) {
-      this.inTransaction(() => {
-        this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
-      });
+      if (ledger.activeMigrationId !== mid) {
+        this.inTransaction(() => {
+          this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+        });
+      }
       return idCheck;
     }
-    if (p.canManageRecall === false && hasRecallState(ledger.recall)) {
-      this.inTransaction(() => {
-        this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
-      });
+    if (!effectiveCanManageRecall && hasRecallState(ledger.recall)) {
+      if (ledger.activeMigrationId !== mid) {
+        this.inTransaction(() => {
+          this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+        });
+      }
       return forbiddenRecall;
     }
     const cached = part.get(id, mid, 0);
     if (cached && ledger.activeMigrationId === mid) return { ok: true as const, total: cached.total, sha256: cached.sha };
     return this.inTransaction(() => {
-      const out = this.freezeAndExportForReverseMigration(p);
+      const out = this.freezeAndExportForReverseMigration({
+        ...p,
+        canManageRecall: effectiveCanManageRecall,
+        callerStableAccountId: effectiveCallerAccountId,
+      });
       if (!out.ok) return out;
       const bytes = Buffer.from(JSON.stringify(out.bundle));
       const total = Math.ceil(bytes.length / CHUNK_BYTES);
@@ -142,9 +197,55 @@ export function transfer(
       return { ok: true as const, total, sha256: out.bundleSha256 };
     });
   }
-  if (op === 'core.reverseMigrateBatch' && ledger.activeMigrationId === mid && Number.isSafeInteger(p.index)) {
+  if (op === 'core.reverseMigrateBatch') {
+    if (
+      ledger.mode !== 'SHARED_SQLITE' ||
+      ledger.migrationPhase !== 'REV_FREEZING' ||
+      ledger.activeMigrationId !== mid ||
+      !Number.isSafeInteger(p.index) ||
+      p.index < 0
+    ) {
+      return invalid;
+    }
+    const idCheck = validateMigrationStableIdentity(this, {
+      partitionId: id,
+      ledger,
+      callerStableAccountId: effectiveCallerAccountId,
+    });
+    if (!idCheck.ok) {
+      return idCheck;
+    }
+    if (!effectiveCanManageRecall && hasRecallState(ledger.recall)) {
+      return forbiddenRecall;
+    }
     const row = part.get(id, mid, p.index);
-    if (row) return { ok: true as const, digest: row.digest, data: Buffer.from(row.content as Uint8Array).toString('base64') };
+    if (row) {
+      if (!effectiveCanManageRecall) {
+        const allRows = this.db
+          .prepare('SELECT content FROM transfer_parts WHERE partition_id=? AND migration_id=? ORDER BY part')
+          .all(id, mid) as Array<{ content: Uint8Array }>;
+        if (allRows.length > 0) {
+          try {
+            const exported = JSON.parse(
+              Buffer.concat(allRows.map(r => Buffer.from(r.content))).toString('utf8'),
+            ) as Partial<PartitionMigrationBundle>;
+            if (!validMigrationSettings(exported.settings)) {
+              return invalid;
+            }
+            if (hasRecallState(exported.settings.recall)) {
+              return forbiddenRecall;
+            }
+          } catch {
+            return invalid;
+          }
+        }
+      }
+      return {
+        ok: true as const,
+        digest: row.digest,
+        data: Buffer.from(row.content as Uint8Array).toString('base64'),
+      };
+    }
   }
   return invalid;
 }
