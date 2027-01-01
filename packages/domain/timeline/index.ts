@@ -37,6 +37,7 @@ export {
   mergeRecallTimelineBatch,
   normalizePublishedAtMs,
   parseGregorianDate,
+  resolvePartitionSelfThreads,
   type ParsedGregorianDate,
   type RecallCandidatePost,
   type RecallEmptyReason,
@@ -59,3 +60,14 @@ export {
   type TimelinePostSource,
 } from './recall';
 export * from './archive';
+export * from './service';
+export * from './delivery';
+export {
+  hasRecallManagementGrant,
+  mergeMigratedTimelineRecords,
+  migrationRequiresRecallGrant,
+  resolveMigratedRecallState,
+  verifyMigrationRecallIntegrity,
+  type MigrationRecallIntegrityInput,
+  type MigrationRecallIntegrityResult,
+} from '../migration';

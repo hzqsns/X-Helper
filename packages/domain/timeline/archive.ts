@@ -101,6 +101,7 @@ export interface NormalizedArchiveTimelinePost
   readonly externalLinks: readonly ExternalLink[];
   readonly source: 'official_archive';
   readonly postKind: SelfOriginalPostKind;
+  readonly updatedAtMs: number;
 }
 
 export type ArchiveParseErrorCode =
@@ -978,6 +979,7 @@ export function parseOfficialXArchive(options: ArchiveParseOptions): ArchivePars
       externalLinks: [...(post.externalLinks ?? [])],
       source: 'official_archive',
       postKind: kind,
+      updatedAtMs: post.publishedAtMs,
       ...(post.isQuote === true ? { isQuote: true } : {}),
       ...(kind === 'self_thread'
         ? {

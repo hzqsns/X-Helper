@@ -1,3 +1,4 @@
+import { cloneRecallState, isValidRecallState, type RecallState } from './recall';
 import type {
   EmptyStateReason,
   ExternalLink,
@@ -46,6 +47,7 @@ export interface PairingGrant {
   sessionEpoch: number;
   authRev: number;
   capabilities: readonly PairingCapability[];
+  recallManagementGranted?: boolean;
   createdAtMs: number;
   revokedAtMs: number | null;
 }
@@ -70,6 +72,7 @@ export interface AuthorityLedgerRecord {
   dailyDigestEnabled: boolean;
   clearEpoch: number;
   footprintMutationRev: number;
+  recall?: RecallState;
   updatedAtMs: number;
 }
 
@@ -141,6 +144,16 @@ export interface StoredTimelineRecord {
   externalLinks: readonly ExternalLink[];
   source: 'official_archive' | 'web_passive';
   updatedAtMs: number;
+  publishedAtMs?: number | null;
+  authorAccountId?: string | null;
+  isPreviewTruncated?: boolean;
+  postKind?: 'self_original' | 'self_thread' | 'self_quote';
+  isRepost?: boolean;
+  isQuote?: boolean;
+  isReply?: boolean;
+  inReplyToPostId?: string | null;
+  inReplyToAccountId?: string | null;
+  isConfirmedSelfThread?: boolean;
 }
 
 export interface MutationReceipt {
@@ -155,17 +168,27 @@ export interface MutationReceipt {
 }
 
 export type MigrationSettings = Pick<AuthorityLedgerRecord,
-  'footprintState' | 'dailyDigestEnabled' | 'clearEpoch' | 'footprintMutationRev'>;
+  'footprintState' | 'dailyDigestEnabled' | 'clearEpoch' | 'footprintMutationRev' | 'recall'>;
 
 export function migrationSettings(source: MigrationSettings): MigrationSettings {
-  const { footprintState, dailyDigestEnabled, clearEpoch, footprintMutationRev } = source;
-  return { footprintState, dailyDigestEnabled, clearEpoch, footprintMutationRev };
+  const { footprintState, dailyDigestEnabled, clearEpoch, footprintMutationRev, recall } = source;
+  return recall === undefined
+    ? { footprintState, dailyDigestEnabled, clearEpoch, footprintMutationRev }
+    : {
+        footprintState,
+        dailyDigestEnabled,
+        clearEpoch,
+        footprintMutationRev,
+        recall: cloneRecallState(recall),
+      };
 }
 
 export function validMigrationSettings(settings: MigrationSettings | undefined): settings is MigrationSettings {
   return !!settings && ['active', 'paused', 'off'].includes(settings.footprintState) &&
     typeof settings.dailyDigestEnabled === 'boolean' && Number.isSafeInteger(settings.clearEpoch) &&
-    settings.clearEpoch >= 1 && Number.isSafeInteger(settings.footprintMutationRev) && settings.footprintMutationRev >= 0;
+    settings.clearEpoch >= 1 && Number.isSafeInteger(settings.footprintMutationRev) &&
+    settings.footprintMutationRev >= 0 &&
+    (settings.recall === undefined || isValidRecallState(settings.recall));
 }
 
 export interface PartitionMigrationBundle {
