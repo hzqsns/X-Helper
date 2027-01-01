@@ -26,7 +26,12 @@ export function LibraryPage({
   nowMs,
   category = 'bookmarks',
   onOpenSettings,
-}: DesktopWorkbenchViewProps & { category?: LibraryCategory; onOpenSettings?: () => void }) {
+  onOpenRecall,
+}: DesktopWorkbenchViewProps & {
+  category?: LibraryCategory;
+  onOpenSettings?: () => void;
+  onOpenRecall?: () => void;
+}) {
   const [segment, setSegment] = useState<'all' | 'unread' | 'links'>('all');
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
@@ -151,9 +156,21 @@ export function LibraryPage({
         <div className="xh-wb-list-head">
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
             <h2 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>{title}</h2>
-            <span className="xh-tabular" style={{ fontSize: 12, color: 'var(--xh-text-muted)' }}>
-              {filteredItems.length} 条
-            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              {category === 'timeline' && onOpenRecall && (
+                <button
+                  type="button"
+                  className="xh-btn-ghost"
+                  style={{ height: 22, padding: '0 6px', fontSize: 12 }}
+                  onClick={onOpenRecall}
+                >
+                  那年今日 ›
+                </button>
+              )}
+              <span className="xh-tabular" style={{ fontSize: 12, color: 'var(--xh-text-muted)' }}>
+                {filteredItems.length} 条
+              </span>
+            </div>
           </div>
 
           {category === 'bookmarks' && (

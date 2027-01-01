@@ -4,14 +4,18 @@ import { createRoot } from 'react-dom/client';
 import { act } from 'react';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-import { PHASE1_SYNTHETIC_PARTITIONS, PHASE1_SYNTHETIC_RECORDS, SYNTHETIC_BASE_NOW_MS } from '../../../../../../../tests/fixtures/demo';
+import {
+  PHASE1_SYNTHETIC_PARTITIONS,
+  PHASE1_SYNTHETIC_RECORDS,
+  SYNTHETIC_BASE_NOW_MS,
+} from '../../../../../../../tests/fixtures/demo';
 import { QuickPaletteView } from '../../../pages/palette/PalettePage';
 
 afterEach(() => {
   document.body.replaceChildren();
 });
 
-describe('single-partition search, repo recall & UI-02 shared components (F04/DT-02)', () => {
+describe('single-partition search, repo recall & UI-02 shared components (F04/F05/DT-02)', () => {
   it('guards Chinese IME isComposing, unified Enter/Cmd+Enter/Cmd+O/Esc keys, and renders XSS literally (AC-F04-02)', async () => {
     const copyText = vi.fn(async () => {});
     const openExternalHttps = vi.fn(async () => ({ ok: true }));
@@ -83,6 +87,85 @@ describe('single-partition search, repo recall & UI-02 shared components (F04/DT
     await act(async () => root.unmount());
   });
 
+  it('shows exact 那年今日 command without searching post text, jumps to recall workbench, and requires partition selection first when multi-account unselected', async () => {
+    const search = vi.fn(async () => ({
+      status: 'ok' as const,
+      selectedPartition: PHASE1_SYNTHETIC_PARTITIONS[0]!,
+      normalizedRepoQuery: null,
+      commands: [],
+      dailyDigest: [],
+      items: [],
+      emptyReason: 'checked_no_match' as const,
+    }));
+    const openWorkbenchSection = vi.fn(async () => {});
+    const onSelectPartition = vi.fn();
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+
+    // 1. Multi-account unselected: requires selecting partition first, zero command/post preview
+    await act(async () => {
+      root.render(
+        <QuickPaletteView
+          theme="light"
+          storageStatus="ready"
+          search={search}
+          partitions={PHASE1_SYNTHETIC_PARTITIONS}
+          records={PHASE1_SYNTHETIC_RECORDS}
+          selectedPartitionId={null}
+          onSelectPartition={onSelectPartition}
+          initialQueryBuffer="那年今日"
+          host={{
+            copyText: vi.fn(),
+            openExternalHttps: vi.fn(),
+            openWorkbenchSection,
+            dismissAndRestoreFocus: vi.fn(),
+          }}
+        />,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="partition-gate"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="palette-cmd-open_recall"]')).toBeNull();
+    expect(search).not.toHaveBeenCalled();
+
+    // 2. Partition selected + exact query "那年今日": 1 local command row, 0 searchPartition calls, 0 post rows
+    await act(async () => {
+      root.render(
+        <QuickPaletteView
+          theme="light"
+          storageStatus="ready"
+          search={search}
+          partitions={PHASE1_SYNTHETIC_PARTITIONS}
+          records={PHASE1_SYNTHETIC_RECORDS}
+          selectedPartitionId="part_01mori"
+          onSelectPartition={onSelectPartition}
+          initialQueryBuffer="那年今日"
+          host={{
+            copyText: vi.fn(),
+            openExternalHttps: vi.fn(),
+            openWorkbenchSection,
+            dismissAndRestoreFocus: vi.fn(),
+          }}
+        />,
+      );
+    });
+
+    expect(search).not.toHaveBeenCalled();
+    const cmdRow = container.querySelector('[data-testid="palette-cmd-open_recall"]');
+    expect(cmdRow).not.toBeNull();
+    expect(cmdRow?.textContent).toContain('那年今日');
+    expect(container.querySelectorAll('[data-testid^="result-row-"]')).toHaveLength(0);
+
+    const input = container.querySelector('input')!;
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(openWorkbenchSection).toHaveBeenCalledWith('recall');
+
+    await act(async () => root.unmount());
+  });
 });
 
 it('does not show a false empty or unavailable state during a slow or stale search', async () => {

@@ -5,28 +5,33 @@ import { registerWindowHandlers } from '../../ipc/handlers/windows';
 import { createDesktopWindows } from '../core/windows/factory';
 import { createShortcuts } from '../core/shortcuts/binding';
 import { registerLifecycle } from './lifecycle';
-import { pairingDetail } from '../business/pairing';
+import { pairingDetail, recallGrantDetail } from '../business/pairing';
 import { queryDesktopBookmarkInsights } from '../business/insights';
+import { createDesktopRecallController } from '../business/recall';
 import { searchLibrary } from '../business/search';
 import { createRegistrar } from '../../ipc/register';
-import { Menu, Tray, app, dialog } from 'electron';
+import { Menu, Tray, app, dialog, powerMonitor } from 'electron';
 import type { WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { desktopDataset, effectiveSelectedPartitionId, reconcileEffectivePartitionSwitch } from './library-state';
 import { testData } from './data-mode';
+import { createElectronRecallNotificationAdapter } from '../core/notifications/recall';
 import { buildTrayIcon } from '../core/tray/icon';
-import type {
-  PartitionSummary,
-  SearchBookmarkFilter,
-  SearchResultRow,
-  SearchScope,
-  SyntheticKnowledgeRecord,
+import {
+  isRecallRequest,
+  type PartitionSummary,
+  type SearchBookmarkFilter,
+  type SearchResultRow,
+  type SearchScope,
+  type SyntheticKnowledgeRecord,
 } from '@xh/contracts';
 import { LocalCoreService } from '@xh/data-service';
+import type { LocalCoreServiceOptions } from '@xh/data-service';
 import type {
   DesktopInsightsQueryInput,
   DesktopBootstrapState,
+  DesktopWorkbenchSection,
   ShortcutUpdateResult,
 } from '../../ipc/registry';
 import { DEFAULT_DESKTOP_PREFERENCES, loadDesktopPreferences, preferenceWriter } from '../core/preferences/index';
@@ -69,10 +74,14 @@ export function startDesktop() {
   );
   const disableLocalCore = isTestMode && process.env.XHELPER_DISABLE_LOCAL_CORE === '1';
 
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('org.xhelper.desktop');
+  }
+
   let storedPrefs: StoredDesktopPreferences = { ...DEFAULT_DESKTOP_PREFERENCES };
   const writePrefs = preferenceWriter(app.getPath('userData'), () => storedPrefs, prefs => { storedPrefs = prefs; });
   let navigationSeq = 0;
-  let activeWorkbenchSection: 'library' | 'settings' = 'library';
+  let activeWorkbenchSection: DesktopWorkbenchSection = 'library';
   let isQuittingApp = false;
 
   let localCore: LocalCoreService | null = null;
@@ -98,14 +107,106 @@ export function startDesktop() {
     return Number(process.hrtime.bigint() - startupHr) / 1_000_000;
   }
 
+  function getWallClockNowMs(): number {
+    return testClockNowMs ?? (localCore ? localCore.now() : Date.now());
+  }
+
+  function getHostTimeZone(): string {
+    return isTestMode && process.env.XHELPER_TEST_TZ
+      ? process.env.XHELPER_TEST_TZ
+      : Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  }
+
   const windows = createDesktopWindows({
     isMac, preloadPath, localHtmlPath, disableBlurDismiss, nowMs, customIdleEvictMs, initialDiagnosticsEnabled,
     theme: () => storedPrefs.theme,
     quitting: () => isQuittingApp,
     onChange: () => { broadcastState(); refreshTrayMenu(); },
+    onWorkbenchFocus: () => {
+      if (!isQuittingApp) {
+        recallController.checkClockOnWindowFocus();
+      }
+    },
   });
   const { coordinator } = windows;
   const shortcuts = createShortcuts(() => coordinator.summonPalette('global_shortcut', nowMs()));
+
+  const recallNotifications = createElectronRecallNotificationAdapter({
+    isPackaged: app.isPackaged,
+    isTestMode,
+    onClick: token => {
+      if (!isQuittingApp) {
+        void recallController.handleNotificationClick(token);
+      }
+    },
+    onPermissionRevoked: () => {
+      if (!isQuittingApp) {
+        void recallController.notifyPermissionRevoked();
+      }
+    },
+  });
+
+  const recallController = createDesktopRecallController<ReturnType<typeof setTimeout>>({
+    isCoreAvailable: () => Boolean(localCore?.isReady() && !coreUnavailable && !isQuittingApp),
+    isWorkbenchOpen: () =>
+      Boolean(windows.workbenchWindow && !windows.workbenchWindow.isDestroyed()),
+    nowMs: () => getWallClockNowMs(),
+    getTimeZone: () => getHostTimeZone(),
+    createToken: () => randomUUID().replace(/-/g, ''),
+    setTimer: (callback, delayMs) => {
+      const handle = setTimeout(callback, delayMs);
+      handle.unref?.();
+      return handle;
+    },
+    clearTimer: handle => {
+      clearTimeout(handle);
+    },
+    core: {
+      recall: async (request, context) => {
+        if (!localCore?.isReady() || coreUnavailable) {
+          return { ok: false, code: 'CORE_UNAVAILABLE', error: '桌面服务不可用，暂时无法读取回顾' };
+        }
+        return await localCore.recall(request, context);
+      },
+      getRecallHost: async () => {
+        if (!localCore?.isReady() || coreUnavailable) {
+          return undefined;
+        }
+        return await localCore.getRecallHost();
+      },
+      listRecallPartitions: async () => {
+        if (!localCore?.isReady() || coreUnavailable) {
+          throw new Error('CORE_UNAVAILABLE');
+        }
+        return await localCore.listRecallPartitions();
+      },
+      getAuthorityState: partitionId => {
+        if (!localCore?.isReady() || coreUnavailable) {
+          return Promise.reject(new Error('CORE_UNAVAILABLE'));
+        }
+        return localCore.getAuthorityState(partitionId);
+      },
+    },
+    notifications: recallNotifications,
+    onStateInvalidated: () => {
+      if (!isQuittingApp) {
+        broadcastState();
+      }
+    },
+    onNavigateFromNotificationClick: async outcome => {
+      if (isQuittingApp) return;
+      if (outcome.clearCachedSelection && storedPrefs.selectedPartitionId !== null) {
+        await writePrefs(() => ({ selectedPartitionId: null }));
+        syncEffectivePartitionSelection();
+        refreshTrayMenu();
+      }
+      if (outcome.status === 'select_partition' || outcome.status === 'unauthorized') {
+        navigationSeq++;
+        activeWorkbenchSection = 'recall';
+      }
+      coordinator.openWorkbench();
+    },
+  });
 
   const refSession = createReferenceCardSessionManager({
     guiReady: () => app.isReady() && !isQuittingApp,
@@ -174,6 +275,7 @@ export function startDesktop() {
     if (switched && !reconcilingPartitionSwitch) {
       reconcilingPartitionSwitch = true;
       try {
+        recallController.notifyPartitionSwitched({ silent: true });
         coordinator.notifyPartitionSwitched(effectivePartitionId, { broadcast: false });
       } finally {
         reconcilingPartitionSwitch = false;
@@ -200,6 +302,11 @@ export function startDesktop() {
       !!windows.paletteWindow &&
       !windows.paletteWindow.isDestroyed() &&
       targetSender === windows.paletteWindow.webContents;
+    const isWorkbenchSender =
+      !!targetSender &&
+      !!windows.workbenchWindow &&
+      !windows.workbenchWindow.isDestroyed() &&
+      targetSender === windows.workbenchWindow.webContents;
 
     let initialQueryBuffer = '';
     if (isPaletteSender && consumeEarlyBuffer) {
@@ -233,6 +340,8 @@ export function startDesktop() {
           }
         : null,
       activeWorkbenchSection,
+      recallInvalidationSeq: recallController.getInvalidationSeq(),
+      recallNotice: isWorkbenchSender ? recallController.getActiveNotice() : null,
       navigationSeq,
       wakeupNonce: coordinator.getWakeupNonce(),
       clockNowMs: testClockNowMs,
@@ -289,7 +398,16 @@ export function startDesktop() {
           }
         },
       },
-      ...pairingMenu(() => localCore),
+      ...pairingMenu(
+        () => localCore,
+        () => {
+          if (!isQuittingApp) {
+            void refreshCoreLibrarySnapshot()
+              .then(() => recallController.notifyAuthorityChanged())
+              .then(broadcastState);
+          }
+        },
+      ),
       {
         label: '快捷键与偏好设置…',
         click: () => {
@@ -346,11 +464,8 @@ export function startDesktop() {
           getPartitionRevision: id =>
             localCore?.isReady() && !coreUnavailable ? localCore.getPartitionRevision(id) : -1,
           getDesktopRevision: () => revision,
-          getNowMs: () => testClockNowMs ?? (localCore ? localCore.now() : Date.now()),
-          getTimeZone: () =>
-            isTestMode && process.env.XHELPER_TEST_TZ
-              ? process.env.XHELPER_TEST_TZ
-              : Intl.DateTimeFormat().resolvedOptions().timeZone,
+          getNowMs: () => getWallClockNowMs(),
+          getTimeZone: () => getHostTimeZone(),
           getAuthorityState: id => {
             if (!localCore?.isReady() || coreUnavailable) {
               return Promise.reject(new Error('CORE_UNAVAILABLE'));
@@ -369,6 +484,33 @@ export function startDesktop() {
           },
         },
       );
+    });
+
+    handle('xh:listRecallPartitions', () => {
+      return recallController.listPartitions();
+    });
+
+    handle('xh:runRecall', (_event, raw) => {
+      if (!isRecallRequest(raw)) {
+        throw new Error('INVALID_ARGUMENT');
+      }
+      return recallController.runFromWorkbench(raw);
+    });
+
+    handle('xh:grantRecallManagement', (_event, partitionId: unknown) => {
+      return typeof partitionId === 'string'
+        ? recallController.grantManagement(partitionId)
+        : Promise.resolve(false);
+    });
+
+    handle('xh:requestRecallNotificationPermission', () => {
+      return recallController.requestNotificationPermission();
+    });
+
+    handle('xh:clearRecallNotice', event => {
+      recallController.clearNotice();
+      broadcastState();
+      return buildScopedBootstrapState(event.sender);
     });
 
     handle('xh:getBootstrapState', event => {
@@ -567,18 +709,26 @@ export function startDesktop() {
       };
     });
 
-    handle('xh:openWorkbenchSection', (event, section: unknown) => {
+    handle('xh:openWorkbenchSection', (_event, section: unknown) => {
       navigationSeq++;
-      activeWorkbenchSection = section === 'settings' ? 'settings' : 'library';
+      activeWorkbenchSection =
+        section === 'settings' ? 'settings' : section === 'recall' ? 'recall' : 'library';
       coordinator.openWorkbench();
     });
 
   }
 
+  const onPowerWakeup = () => {
+    if (!isQuittingApp) {
+      void recallController.notifySystemWakeup();
+    }
+  };
+
   registerLifecycle(async () => {
     try { await ready(); }
     catch {
       isQuittingApp = true;
+      recallController.dispose();
       await localCore?.stop().catch(() => {});
       localCore = null;
       app.quit();
@@ -586,6 +736,9 @@ export function startDesktop() {
   }, async () => {
     if (refreshTimer) clearTimeout(refreshTimer);
     isQuittingApp = true;
+    powerMonitor.removeListener('resume', onPowerWakeup);
+    powerMonitor.removeListener('unlock-screen', onPowerWakeup);
+    recallController.dispose();
     refSession.clearAll();
     coordinator.wipeAllEphemeralOnQuit();
     shortcuts.release();
@@ -598,12 +751,14 @@ export function startDesktop() {
     if (isMac) {
       app.dock?.hide();
     }
+    powerMonitor.on('resume', onPowerWakeup);
+    powerMonitor.on('unlock-screen', onPowerWakeup);
 
     storedPrefs = await loadDesktopPreferences(app.getPath('userData'));
 
     if (demo && !storedPrefs.selectedPartitionId) storedPrefs.selectedPartitionId = demo.PHASE1_SYNTHETIC_PARTITIONS[0]?.partitionId ?? null;
     if (!disableLocalCore) {
-      const core = new LocalCoreService({
+      const coreOptions: LocalCoreServiceOptions = {
         userDataDir: app.getPath('userData'),
         guiReady: () => app.isReady() && !isQuittingApp,
         openRefCard: async ctx => {
@@ -621,21 +776,49 @@ export function startDesktop() {
           });
           return response === 1;
         },
+        approveRecallGrant: async proposal => {
+          if (isTestMode && process.env.XHELPER_USER_DATA_DIR && process.env.XHELPER_TEST_APPROVE_PAIRING === '1') {
+            return true;
+          }
+          const { response } = await dialog.showMessageBox({
+            type: 'question',
+            title: 'X-Helper',
+            message: proposal.isReissue
+              ? '重新核验并重发此浏览器配置的「那年今日」管理凭据？'
+              : '允许此浏览器配置管理「那年今日」回顾设置与屏蔽内容？',
+            detail: recallGrantDetail(proposal),
+            buttons: ['拒绝', proposal.isReissue ? '确认重发' : '确认授权'],
+            cancelId: 0,
+            defaultId: 0,
+          });
+          return response === 1;
+        },
         clock: () => testClockNowMs ?? Date.now(),
-        onUnavailable: () => { coreUnavailable = true; broadcastState(); },
+        timeZone: () => getHostTimeZone(),
+        onUnavailable: () => {
+          coreUnavailable = true;
+          void recallController.notifyAuthorityChanged();
+          broadcastState();
+        },
         workerScriptPath: sqliteWorkerPath,
         onDataChanged: () => {
           if (refreshTimer) return;
           refreshTimer = setTimeout(() => {
             refreshTimer = undefined;
-            if (!isQuittingApp) void refreshCoreLibrarySnapshot().then(broadcastState);
+            if (!isQuittingApp) {
+              void refreshCoreLibrarySnapshot()
+                .then(() => recallController.notifyAuthorityChanged())
+                .then(broadcastState);
+            }
           }, 20);
         },
-      });
+      };
+      const core = new LocalCoreService(coreOptions);
       localCore = core;
       try {
         await core.start();
         await refreshCoreLibrarySnapshot();
+        await recallController.start();
       } catch {
         // Keep the workbench available even when the data directory cannot be opened.
         coreUnavailable = true;

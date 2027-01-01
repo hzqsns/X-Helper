@@ -3,8 +3,14 @@ import type {
   DesktopBookmarkLiveInsightsOutput,
   DesktopInsightsQueryInput,
   DesktopPreferencesState,
+  DesktopWorkbenchSection,
 } from '../../ipc/registry';
-import type { PartitionSummary, SearchResultRow, SyntheticKnowledgeRecord } from '@xh/contracts';
+import type {
+  PartitionSummary,
+  RecallPort,
+  SearchResultRow,
+  SyntheticKnowledgeRecord,
+} from '@xh/contracts';
 
 export type LibraryCategory = 'bookmarks' | 'footprints' | 'timeline';
 
@@ -26,6 +32,10 @@ export interface DesktopWorkbenchViewProps extends LibrarySearchProps {
   selectedPartitionId: string | null;
   storageStatus?: 'ready' | 'unmigrated_sample' | 'core_unavailable';
   queryInsights?: (input: DesktopInsightsQueryInput) => Promise<DesktopBookmarkLiveInsightsOutput>;
+  recallPort?: RecallPort;
+  recallInvalidationSeq?: number;
+  recallNotice?: string | null;
+  onDismissRecallNotice?: () => Promise<void> | void;
   nowMs?: number;
   metrics?: WorkbenchDiagnosticsSnapshot;
   activeReferenceSummary?: { cardId: string; sourceDisplayHandle: string } | null;
@@ -45,5 +55,5 @@ export interface DesktopWorkbenchViewProps extends LibrarySearchProps {
   onCopyText?: (text: string) => Promise<void>;
   onOpenExternal?: (url: string) => Promise<{ ok: boolean; error?: string }>;
   onUpdateBookmarkStatus?: (row: SearchResultRow, status: 'unread' | 'read' | 'archived') => Promise<void>;
-  activeSection?: 'library' | 'settings';
+  activeSection?: DesktopWorkbenchSection;
 }

@@ -1,4 +1,5 @@
 import {
+  isRecallRequest,
   isValidPartitionId,
   isValidPostId,
   isValidSearchBookmarkFilter,
@@ -9,7 +10,21 @@ export function validArgument(name: string, v: unknown): boolean {
   const obj = v as Record<string, unknown> | null;
   switch (name) {
     case 'getBootstrapState': case 'toggleSimulatedPairing': case 'clearDiagnostics':
-    case 'getDiagnosticsMetrics': return v === undefined;
+    case 'getDiagnosticsMetrics': case 'listRecallPartitions':
+    case 'requestRecallNotificationPermission': case 'clearRecallNotice':
+      return v === undefined;
+    case 'grantRecallManagement':
+      return isValidPartitionId(v);
+    case 'runRecall':
+      return (
+        isRecallRequest(v) &&
+        v.op !== 'tick' &&
+        v.op !== 'verify' &&
+        v.op !== 'settle' &&
+        v.op !== 'click' &&
+        v.token === undefined &&
+        v.outcome === undefined
+      );
     case 'setDiagnosticsEnabled': return typeof v === 'boolean';
     case 'searchPartition':
       return isValidPartitionId(obj?.partitionId) &&
@@ -36,7 +51,7 @@ export function validArgument(name: string, v: unknown): boolean {
     case 'saveReferenceCard':
       return typeof obj?.cardId === 'string' && obj.cardId.length > 0 && obj.cardId.length <= 256 &&
         (obj.confirmCrossPartition === undefined || typeof obj.confirmCrossPartition === 'boolean');
-    case 'openWorkbenchSection': return v === 'library' || v === 'settings';
+    case 'openWorkbenchSection': return v === 'library' || v === 'settings' || v === 'recall';
     case 'summonPalette': return v === undefined || v === 'workbench_ui' || v === 'ipc_test';
     case 'dismissPalette': return v === 'copy_complete' || v === 'escape_cancel';
     case 'reportPaletteInputFocused':

@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { RecallWorkbench } from '@xh/ui/recall';
 import {
   BookIcon,
   BrandLogo,
   CalendarIcon,
   ChartIcon,
   ClockIcon,
+  CloseIcon,
   MoonIcon,
   SearchIcon,
   SettingIcon,
@@ -23,14 +25,126 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
     prefs,
     partitions,
     selectedPartitionId,
+    storageStatus,
+    recallPort,
+    recallInvalidationSeq = 0,
+    recallNotice,
+    onDismissRecallNotice,
+    onOpenExternal,
     activeReferenceSummary,
     onSelectPartition,
     onChangeTheme,
     onSummonPalette,
     activeSection: initialSection = 'library',
   } = props;
-  const [section, setSection] = useState<'library' | 'insights' | 'settings'>(initialSection);
+  const [section, setSection] = useState<'library' | 'recall' | 'insights' | 'settings'>(initialSection);
   const [category, setCategory] = useState<LibraryCategory>('bookmarks');
+  const [hasUnreadRecallDot, setHasUnreadRecallDot] = useState(false);
+  const [recallSessionKey, setRecallSessionKey] = useState(0);
+
+  const prevSelectedPartitionRef = useRef<string | null>(selectedPartitionId);
+  const summarySeqRef = useRef(0);
+
+  // Reset active RecallWorkbench session immediately when desktop sidebar switches or locks partition.
+  useEffect(() => {
+    if (prevSelectedPartitionRef.current !== selectedPartitionId) {
+      prevSelectedPartitionRef.current = selectedPartitionId;
+      setHasUnreadRecallDot(false);
+      setRecallSessionKey(k => k + 1);
+    }
+  }, [selectedPartitionId]);
+
+  // Read summary ONLY for the single explicitly selected shared partition to control the sidebar unread dot.
+  useEffect(() => {
+    setHasUnreadRecallDot(false);
+    if (!recallPort || !selectedPartitionId || storageStatus !== 'ready') {
+      return;
+    }
+    let cancelled = false;
+    const seq = ++summarySeqRef.current;
+
+    void (async () => {
+      try {
+        const list = await recallPort.partitions();
+        if (cancelled || seq !== summarySeqRef.current) return;
+        const target = list.find(
+          p => p.partitionId === selectedPartitionId && p.mode === 'SHARED_SQLITE',
+        );
+        if (!target) {
+          setHasUnreadRecallDot(false);
+          return;
+        }
+        const reply = await recallPort.run({
+          partitionId: target.partitionId,
+          authorityEpoch: target.authorityEpoch,
+          querySeq: seq,
+          op: 'summary',
+        });
+        if (cancelled || seq !== summarySeqRef.current) return;
+        if (
+          reply.ok &&
+          reply.partitionId === selectedPartitionId &&
+          reply.authorityEpoch === target.authorityEpoch &&
+          reply.timelineEnabled &&
+          reply.enabled &&
+          reply.totalCount > 0 &&
+          !reply.seen &&
+          !reply.dismissed
+        ) {
+          setHasUnreadRecallDot(true);
+        } else {
+          setHasUnreadRecallDot(false);
+        }
+      } catch {
+        if (!cancelled && seq === summarySeqRef.current) {
+          setHasUnreadRecallDot(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [recallPort, selectedPartitionId, storageStatus, recallInvalidationSeq]);
+
+  function handleRecallExternalLinkClick(event: MouseEvent<HTMLElement>) {
+    if (!onOpenExternal) return;
+    const targetEl = event.target instanceof Element ? event.target : null;
+    const anchor = targetEl?.closest('a[href]');
+    if (!(anchor instanceof HTMLAnchorElement)) return;
+    const href = anchor.getAttribute('href') ?? '';
+    if (anchor.target === '_blank' && href.startsWith('https://')) {
+      event.preventDefault();
+      void onOpenExternal(href);
+    }
+  }
+
+  const noticeBanner = recallNotice ? (
+    <div
+      role="status"
+      data-testid="desktop-recall-notice"
+      className="xh-banner"
+      style={{
+        margin: '12px 16px 0',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 10,
+      }}
+    >
+      <span>{recallNotice}</span>
+      {onDismissRecallNotice && (
+        <button
+          type="button"
+          className="xh-icon-btn"
+          aria-label="关闭提醒提示"
+          onClick={() => void onDismissRecallNotice()}
+        >
+          <CloseIcon size={14} />
+        </button>
+      )}
+    </div>
+  ) : null;
 
   return (
     <div className="xh-root xh-workbench" data-xh-theme={prefs.theme}>
@@ -85,6 +199,7 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
         <button
           type="button"
           className="xh-nav-btn"
+          aria-label={hasUnreadRecallDot ? '个人时间轴，今天有回顾' : undefined}
           aria-pressed={section === 'library' && category === 'timeline'}
           onClick={() => {
             setSection('library');
@@ -94,6 +209,25 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
           <span className="xh-nav-left">
             <CalendarIcon size={15} />
             <span className="xh-nav-label">个人时间轴</span>
+            {hasUnreadRecallDot && (
+              <span
+                className="xh-dot"
+                data-testid="timeline-recall-unread-dot"
+                aria-hidden="true"
+              />
+            )}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="xh-nav-btn"
+          data-testid="recall-open"
+          aria-pressed={section === 'recall'}
+          onClick={() => setSection('recall')}
+        >
+          <span className="xh-nav-left">
+            <CalendarIcon size={15} />
+            <span className="xh-nav-label">那年今日</span>
           </span>
         </button>
         <button
@@ -202,10 +336,39 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
         </div>
       </aside>
 
-      {section === 'library' ? (
-        <LibraryPage {...props} category={category} onOpenSettings={() => setSection('settings')} />
+      {section === 'recall' ? (
+        <main
+          className="xh-wb-full-pane"
+          data-testid="desktop-recall-pane"
+          onClick={handleRecallExternalLinkClick}
+        >
+          {noticeBanner}
+          {recallPort ? (
+            <RecallWorkbench key={recallSessionKey} port={recallPort} />
+          ) : (
+            <div className="xh-empty" role="alert">
+              <b>桌面服务不可用，暂时无法读取回顾</b>
+              <p style={{ fontSize: 12.5, margin: 0 }}>请检查本地数据服务状态后重试。</p>
+            </div>
+          )}
+        </main>
+      ) : section === 'library' ? (
+        <>
+          {noticeBanner && (
+            <div style={{ position: 'fixed', top: 8, right: 16, zIndex: 20, maxWidth: 420 }}>
+              {noticeBanner}
+            </div>
+          )}
+          <LibraryPage
+            {...props}
+            category={category}
+            onOpenSettings={() => setSection('settings')}
+            onOpenRecall={() => setSection('recall')}
+          />
+        </>
       ) : section === 'insights' ? (
         <main className="xh-wb-full-pane">
+          {noticeBanner}
           <InsightsPage
             partitions={partitions}
             selectedPartitionId={selectedPartitionId}
@@ -217,6 +380,7 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
         </main>
       ) : (
         <main className="xh-wb-full-pane">
+          {noticeBanner}
           <SettingsPage {...props} />
         </main>
       )}

@@ -20,7 +20,7 @@ export interface QuickPaletteHostAdapter {
     row: SearchResultRow,
     status: 'unread' | 'read' | 'archived',
   ) => Promise<void>;
-  openWorkbenchSection?: (section: 'search' | 'library' | 'settings') => Promise<void>;
+  openWorkbenchSection?: (section: 'search' | 'library' | 'settings' | 'recall') => Promise<void>;
   dismissAndRestoreFocus: (reason: 'copy_complete' | 'escape_cancel') => Promise<void>;
 }
 
@@ -219,6 +219,7 @@ export function QuickPaletteView(props: QuickPaletteViewProps) {
                   role="option"
                   aria-selected={isSelected}
                   className="xh-palette-row"
+                  data-testid={`palette-cmd-${entry.cmd.id}`}
                   onMouseEnter={() => {
                     if (submenuMode === 'none') setSelectedIndex(idx);
                   }}

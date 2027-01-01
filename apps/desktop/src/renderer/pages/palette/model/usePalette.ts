@@ -6,6 +6,15 @@ import type { MatchedCommand, SearchResultRow } from '@xh/contracts';
 
 import type { QuickPaletteViewProps } from '../PalettePage';
 
+type PaletteCommandEntry =
+  | MatchedCommand
+  | {
+      readonly id: 'open_recall';
+      readonly title: string;
+      readonly subtitle: string;
+    };
+
+const RECALL_EXACT_COMMAND_TEXT = '那年今日';
 interface SubmenuAction {
   id: string;
   label: string;
@@ -75,33 +84,68 @@ export function usePalette({
     };
   }, [wakeupNonce, selectedPartitionId]);
 
+  const isExactRecallCommand = query.trim() === RECALL_EXACT_COMMAND_TEXT;
+
   const localOutput = useMemo(
     () =>
       searchSinglePartition({
         partitionId: selectedPartitionId,
         partitions,
-        records,
-        query,
+        records: isExactRecallCommand ? [] : records,
+        query: isExactRecallCommand ? '' : query,
         nowMs: nowMs ?? Date.now(),
         storageStatus,
       }),
-    [selectedPartitionId, partitions, records, query, nowMs, storageStatus],
+    [selectedPartitionId, partitions, records, query, isExactRecallCommand, nowMs, storageStatus],
   );
-  const output = useLibrarySearch(localOutput, search, selectedPartitionId, query, revision)
+  const rawOutput = useLibrarySearch(
+    localOutput,
+    isExactRecallCommand ? undefined : search,
+    selectedPartitionId,
+    isExactRecallCommand ? '' : query,
+    revision,
+  );
+  const output = useMemo(() => {
+    if (!isExactRecallCommand || rawOutput.status !== 'ok') {
+      return rawOutput;
+    }
+    // DESIGN-SYSTEM.md §2.3: exact input "那年今日" renders 1 local command row and NEVER searches post text.
+    return {
+      ...rawOutput,
+      loading: false,
+      normalizedRepoQuery: null,
+      commands: [],
+      dailyDigest: [],
+      items: [],
+      emptyReason: null,
+    };
+  }, [isExactRecallCommand, rawOutput]);
 
   type NavEntry =
-    | { kind: 'command'; cmd: MatchedCommand }
+    | { kind: 'command'; cmd: PaletteCommandEntry }
     | { kind: 'row'; row: SearchResultRow };
 
   const navEntries: NavEntry[] = useMemo(() => {
     if (output.status !== 'ok') return [];
+    if (isExactRecallCommand) {
+      return [
+        {
+          kind: 'command',
+          cmd: {
+            id: 'open_recall',
+            title: '那年今日',
+            subtitle: '在桌面工作台打开往年今日回顾',
+          },
+        },
+      ];
+    }
     const list: NavEntry[] = [];
     for (const cmd of output.commands) list.push({ kind: 'command', cmd });
     const rowsToDisplay =
       digestExpanded && !query.trim() ? output.dailyDigest : output.items;
     for (const row of rowsToDisplay) list.push({ kind: 'row', row });
     return list;
-  }, [output, digestExpanded, query]);
+  }, [output, isExactRecallCommand, digestExpanded, query]);
 
   const clampedIndex = navEntries.length > 0 ? Math.min(selectedIndex, navEntries.length - 1) : 0;
   const activeEntry = navEntries[clampedIndex] ?? null;
@@ -227,7 +271,12 @@ export function usePalette({
       ? buildSubmenuActions(activeEntry.row, submenuMode)
       : [];
 
-  async function runCommand(cmd: MatchedCommand) {
+  async function runCommand(cmd: PaletteCommandEntry) {
+    if (cmd.id === 'open_recall') {
+      await host.openWorkbenchSection?.('recall');
+      setFeedback('已在工作台打开那年今日');
+      return;
+    }
     if (cmd.id === 'jump_timeline_month' && cmd.targetMonth) {
       setQuery(cmd.targetMonth);
       setFeedback(`已定位月份 ${cmd.targetMonth}`);

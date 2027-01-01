@@ -1,5 +1,6 @@
 import { bridge } from '../runtime/bridge';
-import { useEffect, useRef, useState } from 'react';
+import { createDesktopRecallPort } from '../runtime/recall-port';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import '../shared/ui02.css';
 import { QuickPaletteView } from '../pages/palette/PalettePage';
 import { ReferenceCardView } from '../pages/reference-card/ReferenceCardView';
@@ -28,6 +29,13 @@ export function DesktopRoot() {
   const stateRef = useRef<DesktopBootstrapState | null>(null);
   const reportedKeysRef = useRef<Set<string>>(new Set());
   const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const recallPort = useMemo(
+    () =>
+      windowRole === 'workbench' && typeof bridge?.listRecallPartitions === 'function'
+        ? createDesktopRecallPort(bridge)
+        : undefined,
+    [],
+  );
 
   stateRef.current = state;
 
@@ -119,7 +127,9 @@ export function DesktopRoot() {
             if (!res.ok) throw new Error(res.error);
           },
           openWorkbenchSection: async sec => {
-            await bridge.openWorkbenchSection(sec === 'settings' ? 'settings' : 'library');
+            await bridge.openWorkbenchSection(
+              sec === 'settings' ? 'settings' : sec === 'recall' ? 'recall' : 'library',
+            );
           },
           dismissAndRestoreFocus: reason => bridge.dismissPalette(reason),
         }}
@@ -157,6 +167,15 @@ export function DesktopRoot() {
       revision={state.revision}
       search={state.storageStatus === 'ready' ? bridge.searchPartition : undefined}
       queryInsights={state.storageStatus === 'ready' ? bridge.getBookmarkLiveInsights : undefined}
+      recallPort={recallPort}
+      recallInvalidationSeq={state.recallInvalidationSeq}
+      recallNotice={state.recallNotice}
+      onDismissRecallNotice={async () => {
+        if (typeof bridge.clearRecallNotice === 'function') {
+          const next = await bridge.clearRecallNotice();
+          setState(next);
+        }
+      }}
       selectedPartitionId={state.selectedPartitionId}
       storageStatus={state.storageStatus}
       nowMs={state.clockNowMs}

@@ -6,14 +6,15 @@ it('authorizes the actual WebContents and main frame regardless of the claimed U
   const handle = vi.fn();
   vi.doMock('electron', () => ({ ipcMain: { handle } }));
   try {
-    const { createRegistrar } = await import('@desktop/ipc/register');
+    const { createRegistrar } = await import('../../../ipc/register');
     const html = resolve('apps/desktop/dist/index.html');
     const frame = { url: pathToFileURL(html).href + '?window=workbench' };
     const reference = { id: 1, mainFrame: frame };
     const workbench = { id: 2, mainFrame: frame };
     const register = createRegistrar(html, () => ({
       reference: { isDestroyed: () => false, webContents: reference },
-      workbench: { isDestroyed: () => false, webContents: workbench }, palette: null,
+      workbench: { isDestroyed: () => false, webContents: workbench },
+      palette: null,
     }));
     const listener = vi.fn();
     register('xh:setTheme', listener);
@@ -27,8 +28,9 @@ it('authorizes the actual WebContents and main frame regardless of the claimed U
     invoke(event, 'light');
     expect(listener).toHaveBeenCalledExactlyOnceWith(event, 'light');
 
-    // Least-privilege check: only workbench role may invoke xh:getBookmarkLiveInsights
+    // Least-privilege check: only workbench role may invoke xh:getBookmarkLiveInsights and xh:runRecall
     const insightsListener = vi.fn();
+    const recallListener = vi.fn();
     const palette = { id: 3, mainFrame: { url: pathToFileURL(html).href + '?window=palette' } };
     const registerWithPalette = createRegistrar(html, () => ({
       reference: { isDestroyed: () => false, webContents: reference },
@@ -36,7 +38,9 @@ it('authorizes the actual WebContents and main frame regardless of the claimed U
       palette: { isDestroyed: () => false, webContents: palette },
     }));
     registerWithPalette('xh:getBookmarkLiveInsights', insightsListener);
+    registerWithPalette('xh:runRecall', recallListener);
     const invokeInsights = handle.mock.calls[1]![1];
+    const invokeRecall = handle.mock.calls[2]![1];
     const validInput = { partitionId: 'part_01mori', querySeq: 1 };
 
     expect(() =>
@@ -51,5 +55,26 @@ it('authorizes the actual WebContents and main frame regardless of the claimed U
 
     invokeInsights(event, validInput);
     expect(insightsListener).toHaveBeenCalledExactlyOnceWith(event, validInput);
-  } finally { vi.doUnmock('electron'); }
+
+    const validRecallReq = {
+      partitionId: 'part_01mori',
+      authorityEpoch: 1,
+      querySeq: 1,
+      op: 'summary',
+    };
+    expect(() =>
+      invokeRecall({ sender: palette, senderFrame: palette.mainFrame }, validRecallReq),
+    ).toThrow('FORBIDDEN_IPC_SENDER');
+    expect(() =>
+      invokeRecall({ sender: reference, senderFrame: frame }, validRecallReq),
+    ).toThrow('FORBIDDEN_IPC_SENDER');
+    expect(() =>
+      invokeRecall(event, { ...validRecallReq, op: 'tick' }),
+    ).toThrow('INVALID_ARGUMENT');
+
+    invokeRecall(event, validRecallReq);
+    expect(recallListener).toHaveBeenCalledExactlyOnceWith(event, validRecallReq);
+  } finally {
+    vi.doUnmock('electron');
+  }
 });

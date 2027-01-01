@@ -1,12 +1,17 @@
 import type {
   PartitionSearchOutput,
   PartitionSummary,
+  RecallPartition,
+  RecallReply,
+  RecallRequest,
   SearchBookmarkFilter,
   SearchResultRow,
   SearchScope,
   SyntheticKnowledgeRecord,
 } from '@xh/contracts';
 import type { InsightsFixed30DayBookmarkSummary } from '@xh/domain';
+
+export type DesktopWorkbenchSection = 'library' | 'settings' | 'recall';
 
 export interface DesktopInsightsQueryInput {
   readonly partitionId: string;
@@ -124,7 +129,10 @@ export interface DesktopBootstrapState {
   /** Strictly populated ONLY for PaletteWindow itself. */
   paletteSession: PaletteWindowSessionState | null;
   navigationSeq: number;
-  activeWorkbenchSection: 'library' | 'settings';
+  activeWorkbenchSection: DesktopWorkbenchSection;
+  recallInvalidationSeq?: number;
+  /** Strictly populated ONLY for WorkbenchWindow itself; ALWAYS null for Palette/Reference windows. */
+  recallNotice?: string | null;
   wakeupNonce: number;
   clockNowMs?: number;
   metrics: DesktopRuntimeMetrics;
@@ -154,6 +162,11 @@ export interface XHelperDesktopBridge {
   getBookmarkLiveInsights: (
     input: DesktopInsightsQueryInput,
   ) => Promise<DesktopBookmarkLiveInsightsOutput>;
+  listRecallPartitions: () => Promise<RecallPartition[]>;
+  runRecall: (request: RecallRequest) => Promise<RecallReply>;
+  grantRecallManagement: (partitionId: string) => Promise<boolean>;
+  requestRecallNotificationPermission: () => Promise<boolean>;
+  clearRecallNotice: () => Promise<DesktopBootstrapState>;
   getBootstrapState: () => Promise<DesktopBootstrapState>;
   selectPartition: (partitionId: string | null) => Promise<DesktopBootstrapState>;
   setTheme: (theme: 'light' | 'dark') => Promise<DesktopBootstrapState>;
@@ -181,7 +194,7 @@ export interface XHelperDesktopBridge {
     saveId?: string;
     status: 'unread' | 'read' | 'archived';
   }) => Promise<{ ok: boolean; error?: string; state: DesktopBootstrapState }>;
-  openWorkbenchSection: (section: 'library' | 'settings') => Promise<void>;
+  openWorkbenchSection: (section: DesktopWorkbenchSection) => Promise<void>;
   reportPaletteInputFocused: (payload: {
     wakeupNonce: number;
     paletteInstanceId: number;
