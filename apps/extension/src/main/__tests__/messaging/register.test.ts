@@ -772,9 +772,7 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
     const runHistorySpy = vi.fn(async () => ({ ok: true as const, report: cleaned! }));
     const listSpy = vi.fn(async () => ({ ok: true as const, partitions: [] }));
 
-    const makeStubRuntime = (): ReturnType<
-      typeof import('../../composition/library').assembleExtensionRuntime
-    > => ({
+    const makeStubRuntime = () => ({
       library: vi.fn(),
       insights: {
         listPartitions: listSpy,
@@ -793,6 +791,7 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
         hasEffectiveNotificationPermission: async () => false,
         applyLocalReplySideEffects: vi.fn(async () => {}),
         checkDueAndSync: vi.fn(async () => {}),
+        syncForPlanQuery: vi.fn(async () => {}),
         handleNotificationClick: vi.fn(async () => ({ ok: true as const })),
         pauseForMigration: vi.fn(async () => {}),
         settleMigration: vi.fn(async () => {}),

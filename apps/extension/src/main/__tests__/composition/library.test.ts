@@ -910,6 +910,145 @@ describe('extension library composition (P1-01 & P1-02)', () => {
     discListeners.forEach(fn => fn());
   });
 
+  it('wires insights.runHistory in assembleExtensionRuntime with local watch invalidation on setEnabled/clear, SHARED_SQLITE blocking, and zero Native Host calls (F08 connect)', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const fixedNow = Date.parse('2026-12-28T15:30:00+08:00');
+    const partLocal = 'part_alice_f08_local';
+    const partShared = 'part_alice_f08_shared';
+
+    await extIdb.ensurePartition({ partitionId: partLocal, stableAccountId: '10001', displayHandle: 'alice', nowMs: fixedNow });
+    await extIdb.ensurePartition({ partitionId: partShared, displayHandle: 'alice', nowMs: fixedNow });
+    await extIdb.freezeForForwardMigration({
+      partitionId: partShared,
+      migrationId: 'mig_f08_hist',
+      nowMs: fixedNow + 1,
+    });
+    await extIdb.confirmForwardMigrationCommitted({
+      partitionId: partShared,
+      migrationId: 'mig_f08_hist',
+      newAuthorityEpoch: 2,
+      nowMs: fixedNow + 2,
+    });
+
+    let rpcCalls = 0;
+    let historyCalls = 0;
+    let enabled = true;
+    let rev = 1;
+
+    const runtime = assembleExtensionRuntime({
+      backend,
+      now: () => fixedNow,
+      timeZone: () => 'Asia/Shanghai',
+      activeTabFn: async () => 11,
+      verifyInsightsOwner: async () => '10001',
+      runInsightsHistoryFn: async (_db, cmd, ctx) => {
+        historyCalls += 1;
+        if (cmd.op === 'setEnabled') {
+          enabled = cmd.enabled!;
+          rev += 1;
+        } else if (cmd.op === 'clear') {
+          rev += 1;
+        }
+        return {
+          ok: true,
+          report: {
+            partitionId: cmd.partitionId,
+            authorityEpoch: cmd.authorityEpoch,
+            querySeq: cmd.querySeq,
+            insightsEnabled: enabled,
+            insightsRev: rev,
+            insightsTimeZone: ctx.timeZone,
+            windowDays: cmd.windowDays,
+            metrics: {},
+            searchZeroResultRate: null,
+          },
+        };
+      },
+      sharedRpc: createStubSharedRpc({
+        async invokeRaw() {
+          rpcCalls += 1;
+          return { ok: false, code: 'CORE_UNAVAILABLE', error: 'must not be called' };
+        },
+      }),
+    });
+
+    const watchEvents: unknown[] = [];
+    runtime.attachInsightsWatchPort({
+      postMessage(msg) {
+        watchEvents.push(msg);
+      },
+      disconnect() {},
+      onDisconnect: { addListener() {} },
+    });
+
+    const readOut = await runtime.insights.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 11,
+      command: {
+        partitionId: partLocal,
+        authorityEpoch: 1,
+        querySeq: 1,
+        windowDays: 30,
+        op: 'read',
+      },
+    });
+    expect(readOut.ok).toBe(true);
+    expect(watchEvents).toHaveLength(0);
+
+    const disableOut = await runtime.insights.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 11,
+      command: {
+        partitionId: partLocal,
+        authorityEpoch: 1,
+        querySeq: 2,
+        windowDays: 30,
+        op: 'setEnabled',
+        expectedRev: 1,
+        enabled: false,
+        mutationId: 'ihm-comp-set',
+      },
+    });
+    expect(disableOut.ok).toBe(true);
+    expect(watchEvents).toEqual([{ type: 'insights.changed' }]);
+
+    const clearOut = await runtime.insights.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 11,
+      command: {
+        partitionId: partLocal,
+        authorityEpoch: 1,
+        querySeq: 3,
+        windowDays: 30,
+        op: 'clear',
+        expectedRev: 2,
+        mutationId: 'ihm-comp-clr',
+      },
+    });
+    expect(clearOut.ok).toBe(true);
+    expect(watchEvents).toEqual([{ type: 'insights.changed' }, { type: 'insights.changed' }]);
+
+    const sharedOut = await runtime.insights.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 11,
+      command: {
+        partitionId: partShared,
+        authorityEpoch: 2,
+        querySeq: 4,
+        windowDays: 30,
+        op: 'read',
+      },
+    });
+    expect(sharedOut).toEqual({ ok: false, code: 'SHARED_DESKTOP_ONLY' });
+    expect(historyCalls).toBe(3);
+    expect(rpcCalls).toBe(0);
+  });
+
   it('blocks migration before freezing when recall state lacks recallManagementGranted or peer is incompatible, supports EXT_IDB grantRecall, and leaks zero recall details (F05)', async () => {
     const backend = createMemoryExtensionDbBackend();
     const extIdb = createExtensionIdbProvider(backend);
@@ -1484,144 +1623,5 @@ describe('extension library composition (P1-01 & P1-02)', () => {
     expect(blockedReverse.ok).toBe(false);
     expect(blockedReverse.requiresRecallGrant).toBe(true);
     expect(reverseFreezeCalls).toBe(0);
-  });
-
-  it('wires insights.runHistory in assembleExtensionRuntime with local watch invalidation on setEnabled/clear, SHARED_SQLITE blocking, and zero Native Host calls (F08 connect)', async () => {
-    const backend = createMemoryExtensionDbBackend();
-    const extIdb = createExtensionIdbProvider(backend);
-    const fixedNow = Date.parse('2026-12-28T15:30:00+08:00');
-    const partLocal = 'part_alice_f08_local';
-    const partShared = 'part_alice_f08_shared';
-
-    await extIdb.ensurePartition({ partitionId: partLocal, stableAccountId: '10001', displayHandle: 'alice', nowMs: fixedNow });
-    await extIdb.ensurePartition({ partitionId: partShared, displayHandle: 'alice', nowMs: fixedNow });
-    await extIdb.freezeForForwardMigration({
-      partitionId: partShared,
-      migrationId: 'mig_f08_hist',
-      nowMs: fixedNow + 1,
-    });
-    await extIdb.confirmForwardMigrationCommitted({
-      partitionId: partShared,
-      migrationId: 'mig_f08_hist',
-      newAuthorityEpoch: 2,
-      nowMs: fixedNow + 2,
-    });
-
-    let rpcCalls = 0;
-    let historyCalls = 0;
-    let enabled = true;
-    let rev = 1;
-
-    const runtime = assembleExtensionRuntime({
-      backend,
-      now: () => fixedNow,
-      timeZone: () => 'Asia/Shanghai',
-      activeTabFn: async () => 11,
-      verifyInsightsOwner: async () => '10001',
-      runInsightsHistoryFn: async (_db, cmd, ctx) => {
-        historyCalls += 1;
-        if (cmd.op === 'setEnabled') {
-          enabled = cmd.enabled!;
-          rev += 1;
-        } else if (cmd.op === 'clear') {
-          rev += 1;
-        }
-        return {
-          ok: true,
-          report: {
-            partitionId: cmd.partitionId,
-            authorityEpoch: cmd.authorityEpoch,
-            querySeq: cmd.querySeq,
-            insightsEnabled: enabled,
-            insightsRev: rev,
-            insightsTimeZone: ctx.timeZone,
-            windowDays: cmd.windowDays,
-            metrics: {},
-            searchZeroResultRate: null,
-          },
-        };
-      },
-      sharedRpc: createStubSharedRpc({
-        async invokeRaw() {
-          rpcCalls += 1;
-          return { ok: false, code: 'CORE_UNAVAILABLE', error: 'must not be called' };
-        },
-      }),
-    });
-
-    const watchEvents: unknown[] = [];
-    runtime.attachInsightsWatchPort({
-      postMessage(msg) {
-        watchEvents.push(msg);
-      },
-      disconnect() {},
-      onDisconnect: { addListener() {} },
-    });
-
-    const readOut = await runtime.insights.runHistory({
-      type: 'insights.history',
-      viewer: 'alice',
-      sourceTabId: 11,
-      command: {
-        partitionId: partLocal,
-        authorityEpoch: 1,
-        querySeq: 1,
-        windowDays: 30,
-        op: 'read',
-      },
-    });
-    expect(readOut.ok).toBe(true);
-    expect(watchEvents).toHaveLength(0);
-
-    const disableOut = await runtime.insights.runHistory({
-      type: 'insights.history',
-      viewer: 'alice',
-      sourceTabId: 11,
-      command: {
-        partitionId: partLocal,
-        authorityEpoch: 1,
-        querySeq: 2,
-        windowDays: 30,
-        op: 'setEnabled',
-        expectedRev: 1,
-        enabled: false,
-        mutationId: 'ihm-comp-set',
-      },
-    });
-    expect(disableOut.ok).toBe(true);
-    expect(watchEvents).toEqual([{ type: 'insights.changed' }]);
-
-    const clearOut = await runtime.insights.runHistory({
-      type: 'insights.history',
-      viewer: 'alice',
-      sourceTabId: 11,
-      command: {
-        partitionId: partLocal,
-        authorityEpoch: 1,
-        querySeq: 3,
-        windowDays: 30,
-        op: 'clear',
-        expectedRev: 2,
-        mutationId: 'ihm-comp-clr',
-      },
-    });
-    expect(clearOut.ok).toBe(true);
-    expect(watchEvents).toEqual([{ type: 'insights.changed' }, { type: 'insights.changed' }]);
-
-    const sharedOut = await runtime.insights.runHistory({
-      type: 'insights.history',
-      viewer: 'alice',
-      sourceTabId: 11,
-      command: {
-        partitionId: partShared,
-        authorityEpoch: 2,
-        querySeq: 4,
-        windowDays: 30,
-        op: 'read',
-      },
-    });
-    expect(sharedOut).toEqual({ ok: false, code: 'SHARED_DESKTOP_ONLY' });
-    expect(historyCalls).toBe(3);
-    expect(rpcCalls).toBe(0);
   });
 });
