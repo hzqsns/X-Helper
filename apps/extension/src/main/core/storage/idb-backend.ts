@@ -15,8 +15,33 @@ import type { ExtensionDbBackend, ExtensionStoreSnapshot, Scope } from './reposi
 export const IDB_SCHEMA_VERSION = 3;
 export const RECALL_HOST_STORE = 'recallHost';
 export const RECALL_HOST_SINGLETON_KEY = 'host';
+export const INSIGHTS_ACCEPTANCE_TABLE = 'insightsAcceptance';
+export const INSIGHTS_ACCEPTANCE_KEY_PREFIX = 'xh_f08_acc_v1:';
 export const TIMELINE_MDY_INDEX = 'by_partition_month_day_year';
 export const TIMELINE_MONTH_INDEX = 'by_partition_month';
+
+declare const __XH_TEST__: boolean;
+
+export interface InsightsHistoryAcceptanceOptions {
+  readonly acceptanceEnabled?: boolean;
+  /** Background-only live evidence. Never persist or accept from a message. */
+  readonly verifiedAccountId?: string;
+}
+
+/**
+ * Compile-time isolated acceptance gate:
+ * - Hard-locked to `false` in production WXT builds (`__XH_TEST__ === false`) and unflagged bundles;
+ *   cannot be bypassed at runtime.
+ * - Defaults to `true` only when `__XH_TEST__ === true`, with optional test-only narrowing (`acceptanceEnabled: false`).
+ */
+export function isInsightsHistoryAcceptanceEnabled(
+  options?: InsightsHistoryAcceptanceOptions,
+): boolean {
+  if (typeof __XH_TEST__ === 'undefined' || !__XH_TEST__) {
+    return false;
+  }
+  return options?.acceptanceEnabled !== false;
+}
 
 const partitionTables = [
   'ledgers',
@@ -33,6 +58,7 @@ const allTables = [...partitionTables, RECALL_HOST_STORE] as const;
 
 type PartitionTable = (typeof partitionTables)[number];
 type Table = (typeof allTables)[number];
+type LogicalTable = Table | typeof INSIGHTS_ACCEPTANCE_TABLE;
 
 export type IndexedDbBackend = ExtensionDbBackend;
 
@@ -485,7 +511,24 @@ export function openExtensionDatabase(name: string): Promise<IDBDatabase> {
   });
 }
 
-function range(table: Table, scope?: Scope): IDBKeyRange | undefined {
+function physicalTableOf(table: LogicalTable): Table {
+  return table === INSIGHTS_ACCEPTANCE_TABLE ? RECALL_HOST_STORE : table;
+}
+
+function range(table: LogicalTable, scope?: Scope): IDBKeyRange | undefined {
+  if (table === INSIGHTS_ACCEPTANCE_TABLE) {
+    const id = scope?.partitionId;
+    if (id) {
+      return IDBKeyRange.bound(
+        `${INSIGHTS_ACCEPTANCE_KEY_PREFIX}${id}:`,
+        `${INSIGHTS_ACCEPTANCE_KEY_PREFIX}${id}:\uffff`,
+      );
+    }
+    return IDBKeyRange.bound(
+      INSIGHTS_ACCEPTANCE_KEY_PREFIX,
+      `${INSIGHTS_ACCEPTANCE_KEY_PREFIX}\uffff`,
+    );
+  }
   if (table === RECALL_HOST_STORE) return IDBKeyRange.only(RECALL_HOST_SINGLETON_KEY);
   if (table === 'ledgers' && scope?.allLedgers) return undefined;
   const id = scope?.partitionId;
@@ -502,8 +545,12 @@ function range(table: Table, scope?: Scope): IDBKeyRange | undefined {
 
 function getStateTableMap(
   state: ExtensionStoreSnapshot,
-  table: Table,
+  table: LogicalTable,
 ): Map<string, unknown> {
+  if (table === INSIGHTS_ACCEPTANCE_TABLE) {
+    state.insightsAcceptance ??= new Map<string, unknown>();
+    return state.insightsAcceptance;
+  }
   if (table === RECALL_HOST_STORE) {
     state.recallHost ??= new Map<string, RecallHostState>();
     return state.recallHost;
@@ -529,22 +576,27 @@ function isIndexedTimelineCandidate(value: unknown): value is IndexedTimelineRow
   );
 }
 
-function deserializeRowForSnapshot(table: Table, raw: unknown): unknown {
+function deserializeRowForSnapshot(table: LogicalTable, raw: unknown): unknown {
   if (table === 'timelines' && isIndexedTimelineCandidate(raw)) {
     return fromIndexedTimelineRow(raw);
   }
-  // Keep raw value in `recallHost` even when malformed so corrupt host markers are never treated as missing/unoccupied!
+  // Keep raw value in `recallHost` / `insightsAcceptance` even when malformed so corrupt rows fail closed!
   return raw;
 }
 
-function serializeRowForStore(table: Table, row: unknown): unknown {
+function serializeRowForStore(table: LogicalTable, row: unknown): unknown {
   if (table === 'timelines' && isIndexedTimelineCandidate(row)) {
     return toIndexedTimelineRow(row);
   }
   return row;
 }
 
-export function createIndexedDbExtensionBackend(name = 'xhelper_ext_v1'): ExtensionDbBackend {
+export function createIndexedDbExtensionBackend(
+  name = 'xhelper_ext_v1',
+  options?: InsightsHistoryAcceptanceOptions,
+): ExtensionDbBackend {
+  const acceptanceEnabled = isInsightsHistoryAcceptanceEnabled(options);
+
   async function run<T>(
     mode: 'readonly' | 'readwrite',
     fn: (state: ExtensionStoreSnapshot) => T,
@@ -553,8 +605,15 @@ export function createIndexedDbExtensionBackend(name = 'xhelper_ext_v1'): Extens
     const db = await openExtensionDatabase(name);
     try {
       return await new Promise<T>((resolve, reject) => {
-        const names: Table[] = scope?.tables ? [...scope.tables] : [...allTables];
-        const tx = db.transaction(names, mode);
+        const requestedLogical: LogicalTable[] = scope?.tables
+          ? scope.tables.filter(
+              (t): t is LogicalTable => acceptanceEnabled || t !== INSIGHTS_ACCEPTANCE_TABLE,
+            )
+          : [...allTables];
+        const logicalNames: LogicalTable[] =
+          requestedLogical.length > 0 ? [...new Set(requestedLogical)] : ['ledgers'];
+        const physicalNames: Table[] = [...new Set(logicalNames.map(physicalTableOf))];
+        const tx = db.transaction(physicalNames, mode);
         const state: ExtensionStoreSnapshot = {
           ledgers: new Map(),
           bookmarks: new Map(),
@@ -565,9 +624,10 @@ export function createIndexedDbExtensionBackend(name = 'xhelper_ext_v1'): Extens
           appliedMutations: new Map(),
           reverseStaging: new Map(),
           recallHost: new Map(),
+          ...(acceptanceEnabled ? { insightsAcceptance: new Map<string, unknown>() } : {}),
         };
         let result: T;
-        let pending = names.length;
+        let pending = logicalNames.length;
         tx.oncomplete = () => {
           if (mode === 'readwrite') {
             notifyLocalIdbChanged();
@@ -576,14 +636,27 @@ export function createIndexedDbExtensionBackend(name = 'xhelper_ext_v1'): Extens
         };
         tx.onabort = () => reject(tx.error ?? new Error('IDB_ABORTED'));
         const changes: (() => void)[] = [];
-        for (const table of names) {
-          const store = tx.objectStore(table);
+        for (const table of logicalNames) {
+          const store = tx.objectStore(physicalTableOf(table));
           const rows = getStateTableMap(state, table);
           const loaded = () => {
             try {
               if (mode === 'readwrite') {
                 const original = new Map(rows);
                 changes.push(() => {
+                  if (table === INSIGHTS_ACCEPTANCE_TABLE) {
+                    for (const key of [...original.keys(), ...rows.keys()]) {
+                      if (!key.startsWith(INSIGHTS_ACCEPTANCE_KEY_PREFIX)) {
+                        throw new Error('IDB_INVALID_ACCEPTANCE_KEY');
+                      }
+                    }
+                  } else if (table === RECALL_HOST_STORE) {
+                    for (const key of [...original.keys(), ...rows.keys()]) {
+                      if (key.startsWith(INSIGHTS_ACCEPTANCE_KEY_PREFIX)) {
+                        throw new Error('IDB_KEY_NAMESPACE_COLLISION');
+                      }
+                    }
+                  }
                   for (const key of original.keys()) {
                     if (!rows.has(key)) store.delete(key);
                   }

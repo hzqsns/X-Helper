@@ -1,5 +1,18 @@
 import { removeArchivedFile, verifiedHashes, withArchiveLock } from './archive';
-import { hasCorruptRecallField, isStrictValidRecallHostState } from './idb-backend';
+import {
+  INSIGHTS_ACCEPTANCE_TABLE,
+  hasCorruptRecallField,
+  isInsightsHistoryAcceptanceEnabled,
+  isStrictValidRecallHostState,
+  type InsightsHistoryAcceptanceOptions,
+} from './idb-backend';
+import {
+  recordBookmarkCreatedInsightsInTx,
+  recordBookmarkMarkedReadInsightsInTx,
+  resolveDefaultLocalTimeZone,
+  sealAndPurgePartitionInsightsOnReverseCommitInTx,
+  sealPartitionInsightsOnForwardCommitInTx,
+} from './insights-history';
 import { cancelReminder, mutationConflict, planDelete, planStatus } from '@xh/domain/bookmarks';
 import { writeGate } from '@xh/domain/partition';
 import {
@@ -69,6 +82,8 @@ export interface ExtensionStoreSnapshot {
   >;
   /** Host-local reminder singleton (`key = 'host'`), never exported in partition snapshots or bundles. */
   recallHost?: Map<string, RecallHostState>;
+  /** Acceptance-only isolated F08 daily insights KV (`__XH_TEST__` gate only), never exported or broadcast. */
+  insightsAcceptance?: Map<string, unknown>;
 }
 
 export interface Scope {
@@ -167,9 +182,49 @@ export interface ExtensionIdbProvider extends StorageProvider {
   >;
 }
 
+export interface ExtensionIdbProviderOptions extends InsightsHistoryAcceptanceOptions {
+  readonly timeZone?: () => string;
+}
+
 export function createExtensionIdbProvider(
   backend: ExtensionDbBackend,
+  options?: ExtensionIdbProviderOptions,
 ): ExtensionIdbProvider {
+  const acceptanceEnabled = isInsightsHistoryAcceptanceEnabled(options);
+  const resolveTimeZone = options?.timeZone ?? resolveDefaultLocalTimeZone;
+  const bookmarkUpsertTables: (keyof ExtensionStoreSnapshot)[] = acceptanceEnabled
+    ? ['appliedMutations', 'bookmarks', 'ledgers', 'tombstones', INSIGHTS_ACCEPTANCE_TABLE]
+    : ['appliedMutations', 'bookmarks', 'ledgers', 'tombstones'];
+  const bookmarkStateTables: (keyof ExtensionStoreSnapshot)[] = acceptanceEnabled
+    ? ['appliedMutations', 'bookmarks', 'ledgers', 'reminders', 'tombstones', INSIGHTS_ACCEPTANCE_TABLE]
+    : ['appliedMutations', 'bookmarks', 'ledgers', 'reminders', 'tombstones'];
+  const forwardCommitTables: (keyof ExtensionStoreSnapshot)[] = acceptanceEnabled
+    ? ['footprints', 'ledgers', 'recallHost', INSIGHTS_ACCEPTANCE_TABLE]
+    : ['footprints', 'ledgers', 'recallHost'];
+  const reverseCommitTables: (keyof ExtensionStoreSnapshot)[] = acceptanceEnabled
+    ? [
+        'appliedMutations',
+        'bookmarks',
+        'footprints',
+        'ledgers',
+        'recallHost',
+        'reminders',
+        'reverseStaging',
+        'timelines',
+        'tombstones',
+        INSIGHTS_ACCEPTANCE_TABLE,
+      ]
+    : [
+        'appliedMutations',
+        'bookmarks',
+        'footprints',
+        'ledgers',
+        'recallHost',
+        'reminders',
+        'reverseStaging',
+        'timelines',
+        'tombstones',
+      ];
   function cancelRelated(s: ExtensionStoreSnapshot, input: BookmarkDeleteInput | BookmarkUpdateStateInput, nowMs: number) {
     let count = 0;
     for (const [key, rem] of s.reminders) {
@@ -330,8 +385,10 @@ export function createExtensionIdbProvider(
           }
 
           const itemKey = `${input.partitionId}:${input.post.postId}`;
+          const existingBookmark = s.bookmarks.get(itemKey);
+          const previousSaveId = existingBookmark?.saveId ?? null;
           const tomb = s.tombstones.get(itemKey);
-          const decision = planSave(input, s.bookmarks.get(itemKey), tomb, author, nowMs, crypto.randomUUID());
+          const decision = planSave(input, existingBookmark, tomb, author, nowMs, crypto.randomUUID());
           if (!decision.ok) return decision;
           const merged = decision.bookmark;
           const supplied = new Set(input.post.mediaSha256s);
@@ -346,6 +403,19 @@ export function createExtensionIdbProvider(
             status: merged.status,
             updatedRev: merged.updatedRev,
           });
+          if (acceptanceEnabled) {
+            recordBookmarkCreatedInsightsInTx({
+              snapshot: s,
+              ledger: gate.ledger,
+              authorityEpoch: input.authorityEpoch,
+              commitNowMs: nowMs,
+              previousSaveId,
+              committedSaveId: merged.saveId,
+              trigger: input.trigger,
+              defaultTimeZone: resolveTimeZone,
+              options,
+            });
+          }
           return {
             ok: true,
             saveId: merged.saveId,
@@ -353,7 +423,7 @@ export function createExtensionIdbProvider(
             status: merged.status,
             updatedRev: merged.updatedRev,
           };
-        }, { partitionId: input.partitionId, mutationId: input.mutationId, postId: input.post.postId, tables: ['appliedMutations', 'bookmarks', 'ledgers', 'tombstones'] });
+        }, { partitionId: input.partitionId, mutationId: input.mutationId, postId: input.post.postId, tables: bookmarkUpsertTables });
       });
     },
 
@@ -371,7 +441,8 @@ export function createExtensionIdbProvider(
             previous.saveId !== input.saveId)) return mutationConflict;
         if (previous) return { ok: true, ...previous, status: previous.status ?? 'unread', cancelledReminders: 0,
           superseded: !sameSave(s.bookmarks.get(itemKey), previous.saveId) };
-        const plan = planStatus(input, s.bookmarks.get(itemKey), s.tombstones.get(itemKey)?.deletedAtMs, nowMs);
+        const existingBookmark = s.bookmarks.get(itemKey);
+        const plan = planStatus(input, existingBookmark, s.tombstones.get(itemKey)?.deletedAtMs, nowMs);
         if (!plan.ok) return plan;
         const { updated } = plan;
         const nextRev = updated.updatedRev;
@@ -379,6 +450,19 @@ export function createExtensionIdbProvider(
         s.appliedMutations.set(mutationKey, { partitionId: input.partitionId, saveId: updated.saveId,
           operation: 'state', postId: updated.postId, status: updated.status, updatedRev: nextRev });
         const cancelledReminders = plan.cancelReminders ? cancelRelated(s, input, nowMs) : 0;
+        if (acceptanceEnabled && existingBookmark) {
+          recordBookmarkMarkedReadInsightsInTx({
+            snapshot: s,
+            ledger: gate.ledger,
+            authorityEpoch: input.authorityEpoch,
+            commitNowMs: nowMs,
+            previousStatus: existingBookmark.status,
+            nextStatus: updated.status,
+            sameSaveGeneration: sameSave(existingBookmark, updated.saveId),
+            defaultTimeZone: resolveTimeZone,
+            options,
+          });
+        }
 
         return {
           ok: true,
@@ -388,7 +472,7 @@ export function createExtensionIdbProvider(
           updatedRev: nextRev,
           cancelledReminders,
         };
-      }, { partitionId: input.partitionId, mutationId: input.mutationId, postId: input.postId, tables: ['appliedMutations', 'bookmarks', 'ledgers', 'reminders', 'tombstones'] });
+      }, { partitionId: input.partitionId, mutationId: input.mutationId, postId: input.postId, tables: bookmarkStateTables });
     },
 
     bookmarkDelete(input: BookmarkDeleteInput) {
@@ -804,6 +888,9 @@ export function createExtensionIdbProvider(
           ledger.mode === 'SHARED_SQLITE' &&
           ledger.authorityEpoch === newAuthorityEpoch
         ) {
+          if (acceptanceEnabled) {
+            sealPartitionInsightsOnForwardCommitInTx(s, partitionId, newAuthorityEpoch, options);
+          }
           return { ok: true, ledger, purgedFootprintCount: 0 };
         }
         if (ledger.activeMigrationId && ledger.activeMigrationId !== migrationId) {
@@ -831,8 +918,11 @@ export function createExtensionIdbProvider(
         s.ledgers.set(partitionId, committed);
         // Disable extension host schedule on authority handoff while retaining host occupiedDay limit.
         applyRecallHostInvalidation(s, partitionId, true);
+        if (acceptanceEnabled) {
+          sealPartitionInsightsOnForwardCommitInTx(s, partitionId, newAuthorityEpoch, options);
+        }
         return { ok: true, ledger: committed, purgedFootprintCount };
-      }, { partitionId, tables: ['footprints', 'ledgers', 'recallHost'] });
+      }, { partitionId, tables: forwardCommitTables });
     },
 
     stageReverseMigrationBundle({ bundle, nowMs = Date.now() }) {
@@ -1008,6 +1098,14 @@ export function createExtensionIdbProvider(
         s.reverseStaging.delete(partitionId);
         // Old host plan bound to previous epoch cannot auto-resume on reverse switch without re-confirmation.
         applyRecallHostInvalidation(s, partitionId, true);
+        if (acceptanceEnabled) {
+          sealAndPurgePartitionInsightsOnReverseCommitInTx(
+            s,
+            partitionId,
+            newAuthorityEpoch,
+            options,
+          );
+        }
 
         const { recall: _staleSealedRecall, ...ledgerWithoutStaleRecall } = ledger;
         void _staleSealedRecall;
@@ -1026,7 +1124,7 @@ export function createExtensionIdbProvider(
         };
         s.ledgers.set(partitionId, nextLedger);
         return { ok: true, ledger: nextLedger };
-      }, { partitionId, allLedgers: true, tables: ['appliedMutations', 'bookmarks', 'footprints', 'ledgers', 'recallHost', 'reminders', 'reverseStaging', 'timelines', 'tombstones'] });
+      }, { partitionId, allLedgers: true, tables: reverseCommitTables });
     },
 
     recoverFromSealedBackupToNewPartition({
