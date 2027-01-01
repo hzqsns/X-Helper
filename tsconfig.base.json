@@ -55,6 +55,9 @@
       "@xh/ui/recall": [
         "./packages/ui/recall/index.ts"
       ],
+      "@xh/ui/insights": [
+        "./packages/ui/insights/index.ts"
+      ],
       "@desktop/*": [
         "./apps/desktop/src/*"
       ],
