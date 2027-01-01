@@ -486,6 +486,148 @@ export function groupRecallItemsByYear(items: readonly RecallPostItem[]): Recall
   return groups;
 }
 
+export type ResolvedThreadRejectionReason = 'pure_repost' | 'reply_to_other' | 'unconfirmed_reply';
+
+/**
+ * Shared linear O(N) non-recursive parent-chain resolver used by both `evaluateOnThisDayRecall`
+ * and `parseOfficialXArchive` so archive import and recall queries never drift in self-thread semantics.
+ */
+export function resolvePartitionSelfThreads(params: {
+  readonly ownerAccountId?: string | null;
+  readonly candidatesById: ReadonlyMap<string, RecallCandidatePost>;
+  readonly hardExcludedIds?: ReadonlySet<string>;
+}): {
+  readonly confirmedKinds: ReadonlyMap<string, SelfOriginalPostKind>;
+  readonly rejectedReasons: ReadonlyMap<string, ResolvedThreadRejectionReason>;
+} {
+  const ownerAcct = normalizeTrimmed(params.ownerAccountId);
+  const hardExcluded = params.hardExcludedIds;
+  const confirmedKinds = new Map<string, SelfOriginalPostKind>();
+  const rejectedReasons = new Map<string, ResolvedThreadRejectionReason>();
+  // 0 = active trail (cycle guard), 1 = confirmed self chain, 2 = rejected
+  const state = new Map<string, 0 | 1 | 2>();
+
+  for (const startId of params.candidatesById.keys()) {
+    if (state.has(startId)) continue;
+    const trail: string[] = [];
+    let cursorId: string | null = startId;
+    let outcome: 1 | 2 = 2;
+    let failReason: ResolvedThreadRejectionReason = 'unconfirmed_reply';
+
+    while (cursorId !== null) {
+      const existingState = state.get(cursorId);
+      if (existingState === 1) {
+        outcome = 1;
+        break;
+      }
+      if (existingState === 2) {
+        outcome = 2;
+        const parentReason = rejectedReasons.get(cursorId);
+        failReason =
+          parentReason === 'pure_repost' ? 'reply_to_other' : (parentReason ?? 'unconfirmed_reply');
+        break;
+      }
+      if (existingState === 0) {
+        outcome = 2;
+        failReason = 'unconfirmed_reply';
+        break;
+      }
+
+      state.set(cursorId, 0);
+      trail.push(cursorId);
+      const node: RecallCandidatePost = params.candidatesById.get(cursorId)!;
+
+      if (node.isRepost === true) {
+        state.set(cursorId, 2);
+        rejectedReasons.set(cursorId, 'pure_repost');
+        trail.pop();
+        outcome = 2;
+        failReason = 'reply_to_other';
+        break;
+      }
+
+      const replyToPostId: string | null = normalizeTrimmed(node.inReplyToPostId);
+      const replyToAcct = normalizeTrimmed(node.inReplyToAccountId);
+      const authorAcct = normalizeTrimmed(node.authorAccountId);
+      const hasReplySignal =
+        node.isReply === true || replyToPostId !== null || replyToAcct !== null;
+
+      if (!hasReplySignal) {
+        confirmedKinds.set(cursorId, node.isQuote === true ? 'self_quote' : 'self_original');
+        state.set(cursorId, 1);
+        trail.pop();
+        outcome = 1;
+        break;
+      }
+
+      if (
+        (ownerAcct !== null && replyToAcct !== null && replyToAcct !== ownerAcct) ||
+        (authorAcct !== null && replyToAcct !== null && replyToAcct !== authorAcct) ||
+        (replyToPostId !== null && hardExcluded?.has(replyToPostId))
+      ) {
+        outcome = 2;
+        failReason = 'reply_to_other';
+        break;
+      }
+
+      if (replyToPostId === cursorId) {
+        outcome = 2;
+        failReason = 'unconfirmed_reply';
+        break;
+      }
+
+      const parentNode =
+        replyToPostId !== null ? params.candidatesById.get(replyToPostId) : undefined;
+      if (parentNode && replyToPostId !== null) {
+        const parentAcct = normalizeTrimmed(parentNode.authorAccountId);
+        if (parentAcct !== null && replyToAcct !== null && parentAcct !== replyToAcct) {
+          outcome = 2;
+          failReason = 'reply_to_other';
+          break;
+        }
+        cursorId = replyToPostId;
+        continue;
+      }
+
+      if (
+        node.isConfirmedSelfThread === true &&
+        !(ownerAcct === null && authorAcct === null && replyToAcct !== null)
+      ) {
+        outcome = 1;
+      } else {
+        outcome = 2;
+        const replyMatchesSelf =
+          (ownerAcct !== null && replyToAcct === ownerAcct) ||
+          (authorAcct !== null && replyToAcct === authorAcct);
+        failReason =
+          replyToAcct !== null && !replyMatchesSelf && (ownerAcct !== null || authorAcct !== null)
+            ? 'reply_to_other'
+            : 'unconfirmed_reply';
+      }
+      break;
+    }
+
+    for (const id of trail) {
+      state.set(id, outcome);
+      if (outcome === 1) {
+        confirmedKinds.set(id, 'self_thread');
+      } else {
+        rejectedReasons.set(id, failReason);
+      }
+    }
+  }
+
+  return { confirmedKinds, rejectedReasons };
+}
+
+function hasRenderablePostContent(post: RecallCandidatePost): boolean {
+  return (
+    post.text.trim().length > 0 ||
+    (post.externalLinks?.length ?? 0) > 0 ||
+    Boolean(post.codeSnippet?.trim())
+  );
+}
+
 function collectPartitionSelfPosts(params: {
   partitionId: string;
   ownerAccountId?: string | null;
@@ -496,14 +638,13 @@ function collectPartitionSelfPosts(params: {
   readonly hiddenPostIds: ReadonlySet<string>;
   readonly mutedMonthDays: ReadonlySet<string>;
 } {
-  const ownerAcct = normalizeTrimmed(params.ownerAccountId);
   const mergedByPostId = new Map<string, RecallCandidatePost>();
   const invalidInPartition = new Set<string>();
   const hardNonSelfInPartition = new Set<string>();
 
   for (const raw of params.posts) {
     if (raw.partitionId !== params.partitionId || !isValidPostId(raw.postId)) continue;
-    if (!isTrustedTimelineSource(raw.source)) {
+    if (!isTrustedTimelineSource(raw.source) || typeof raw.text !== 'string') {
       invalidInPartition.add(raw.postId);
       continue;
     }
@@ -525,88 +666,16 @@ function collectPartitionSelfPosts(params: {
     invalidInPartition.delete(validId);
   }
 
-  // Linear O(N) iterative memoized parent-chain walk (0 = active trail, 1 = confirmed, 2 = rejected).
-  const confirmedKinds = new Map<string, SelfOriginalPostKind>();
-  const state = new Map<string, 0 | 1 | 2>();
-
-  for (const startId of mergedByPostId.keys()) {
-    if (state.has(startId)) continue;
-    const trail: string[] = [];
-    let cursorId: string | null = startId;
-    let outcome: 1 | 2 = 2;
-
-    while (cursorId !== null) {
-      const existingState = state.get(cursorId);
-      if (existingState === 1 || existingState === 2) {
-        outcome = existingState;
-        break;
-      }
-      if (existingState === 0) {
-        outcome = 2;
-        break;
-      }
-
-      state.set(cursorId, 0);
-      trail.push(cursorId);
-      const node = mergedByPostId.get(cursorId)!;
-      if (node.isRepost === true) {
-        outcome = 2;
-        break;
-      }
-
-      const replyToPostId = normalizeTrimmed(node.inReplyToPostId);
-      const replyToAcct = normalizeTrimmed(node.inReplyToAccountId);
-      const authorAcct = normalizeTrimmed(node.authorAccountId);
-      const hasReplySignal =
-        node.isReply === true || replyToPostId !== null || replyToAcct !== null;
-
-      if (!hasReplySignal) {
-        confirmedKinds.set(cursorId, node.isQuote === true ? 'self_quote' : 'self_original');
-        state.set(cursorId, 1);
-        trail.pop();
-        outcome = 1;
-        break;
-      }
-
-      if (
-        (ownerAcct !== null && replyToAcct !== null && replyToAcct !== ownerAcct) ||
-        (authorAcct !== null && replyToAcct !== null && replyToAcct !== authorAcct) ||
-        replyToPostId === cursorId ||
-        (replyToPostId !== null && invalidInPartition.has(replyToPostId))
-      ) {
-        outcome = 2;
-        break;
-      }
-
-      const parentNode = replyToPostId !== null ? mergedByPostId.get(replyToPostId) : undefined;
-      if (parentNode && replyToPostId !== null) {
-        const parentAcct = normalizeTrimmed(parentNode.authorAccountId);
-        if (parentAcct !== null && replyToAcct !== null && parentAcct !== replyToAcct) {
-          outcome = 2;
-          break;
-        }
-        cursorId = replyToPostId;
-        continue;
-      }
-
-      outcome =
-        node.isConfirmedSelfThread === true &&
-        !(ownerAcct === null && authorAcct === null && replyToAcct !== null)
-          ? 1
-          : 2;
-      break;
-    }
-
-    for (const id of trail) {
-      state.set(id, outcome);
-      if (outcome === 1) confirmedKinds.set(id, 'self_thread');
-    }
-  }
+  const { confirmedKinds } = resolvePartitionSelfThreads({
+    ownerAccountId: params.ownerAccountId,
+    candidatesById: mergedByPostId,
+    hardExcludedIds: invalidInPartition,
+  });
 
   const items: RecallPostItem[] = [];
   for (const [postId, post] of mergedByPostId) {
     const postKind = confirmedKinds.get(postId);
-    if (!postKind) continue;
+    if (!postKind || !hasRenderablePostContent(post)) continue;
     const parsedDate = parseGregorianDate(post.publishedDate);
     if (!parsedDate) continue;
     items.push({
