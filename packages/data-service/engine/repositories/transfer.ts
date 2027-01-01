@@ -1,11 +1,35 @@
 import { createHash } from 'node:crypto';
-import { CHUNK_BYTES, validBatch, type Batch, type PartitionMigrationBundle } from '@xh/contracts';
+import {
+  CHUNK_BYTES,
+  hasRecallState,
+  isValidPostId,
+  isValidRecallAccountId,
+  validBatch,
+  validMigrationSettings,
+  type Batch,
+  type PartitionMigrationBundle,
+} from '@xh/contracts';
+import { migrationRequiresRecallGrant } from '@xh/domain/migration';
 import type { SqliteCoreEngine } from '../database';
+import { validateMigrationStableIdentity } from './recall';
 
 const sha = (input: Buffer) => createHash('sha256').update(input).digest('hex');
 const invalid = { ok: false as const, code: 'INVALID_INPUT' as const, error: '分片或迁移校验失败' };
+const forbiddenRecall = {
+  ok: false as const,
+  code: 'FORBIDDEN' as const,
+  error: '缺少那年今日回顾管理权限，无法迁入或导出非默认回顾设置',
+};
 
-export function transfer(this: SqliteCoreEngine, op: string, p: Batch & { nowMs?: number }) {
+export function transfer(
+  this: SqliteCoreEngine,
+  op: string,
+  p: Batch & {
+    nowMs?: number;
+    canManageRecall?: boolean;
+    callerStableAccountId?: string | null;
+  },
+) {
   const { partitionId: id, migrationId: mid } = p;
   const ledger = this.getAuthorityState(id);
   if (!ledger || ledger.activeMigrationId && ledger.activeMigrationId !== mid) return invalid;
@@ -36,15 +60,74 @@ export function transfer(this: SqliteCoreEngine, op: string, p: Batch & { nowMs?
     if (sha(bytes) !== p.sha256) return invalid;
     const bundle: PartitionMigrationBundle = JSON.parse(bytes.toString('utf8'));
     if (bundle.migrationId !== mid || bundle.partitionId !== id ||
+        !validMigrationSettings(bundle.settings) ||
         !Number.isSafeInteger(bundle.fromEpoch) || bundle.fromEpoch < 1 ||
         (ledger.mode === 'EXT_IDB' && ledger.authorityEpoch > bundle.fromEpoch) ||
         ![bundle.bookmarks, bundle.footprints, bundle.reminders, bundle.timelines, bundle.tombstones, bundle.receipts ?? []]
           .every(rows => Array.isArray(rows) && rows.every(row => row?.partitionId === id)) ||
+        bundle.timelines.some(tm =>
+          !isValidPostId(tm.postId) ||
+          typeof tm.text !== 'string' ||
+          (tm.source !== 'official_archive' && tm.source !== 'web_passive') ||
+          (tm.publishedAtMs !== undefined && tm.publishedAtMs !== null &&
+            (typeof tm.publishedAtMs !== 'number' || !Number.isSafeInteger(tm.publishedAtMs) || tm.publishedAtMs < 0)) ||
+          (tm.authorAccountId !== undefined && tm.authorAccountId !== null && !isValidRecallAccountId(tm.authorAccountId)),
+        ) ||
         bundle.bookmarks.some(bm => !bm.saveId)) return invalid;
-    return this.stageForwardMigration({ displayHandle: ledger.displayHandle, bundle,
-      expectedSha256: p.sha256, nowMs: p.nowMs });
+    const idCheck = validateMigrationStableIdentity(this, {
+      partitionId: id,
+      ledger,
+      callerStableAccountId: p.callerStableAccountId,
+      bundle,
+    });
+    if (!idCheck.ok) {
+      this.inTransaction(() => {
+        this.db.prepare('DELETE FROM transfer_parts WHERE partition_id=? AND migration_id=?').run(id, mid);
+        this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+      });
+      return idCheck;
+    }
+    if (
+      p.canManageRecall === false &&
+      migrationRequiresRecallGrant({
+        sourceRecall: bundle.settings.recall,
+        targetRecall: ledger.recall,
+        replacingSealedTarget: ledger.mode === 'EXT_IDB',
+      })
+    ) {
+      this.inTransaction(() => {
+        this.db.prepare('DELETE FROM transfer_parts WHERE partition_id=? AND migration_id=?').run(id, mid);
+        this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+      });
+      return forbiddenRecall;
+    }
+    return this.stageForwardMigration({
+      displayHandle: ledger.displayHandle,
+      stableAccountId: p.callerStableAccountId ?? ledger.stableAccountId,
+      bundle,
+      expectedSha256: p.sha256,
+      canManageRecall: p.canManageRecall,
+      nowMs: p.nowMs,
+    });
   }
   if (op === 'core.reverseMigrateFreezeAndExport') {
+    const idCheck = validateMigrationStableIdentity(this, {
+      partitionId: id,
+      ledger,
+      callerStableAccountId: p.callerStableAccountId,
+    });
+    if (!idCheck.ok) {
+      this.inTransaction(() => {
+        this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+      });
+      return idCheck;
+    }
+    if (p.canManageRecall === false && hasRecallState(ledger.recall)) {
+      this.inTransaction(() => {
+        this.db.prepare('DELETE FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL').run(id, mid);
+      });
+      return forbiddenRecall;
+    }
     const cached = part.get(id, mid, 0);
     if (cached && ledger.activeMigrationId === mid) return { ok: true as const, total: cached.total, sha256: cached.sha };
     return this.inTransaction(() => {

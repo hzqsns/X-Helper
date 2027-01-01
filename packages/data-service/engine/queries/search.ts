@@ -3,6 +3,7 @@ import { evaluateUnifiedPartitionSearch, normalizeRepoKey, parseMonthQuery } fro
 import type { SearchPartitionInput, StoredFootprintRecord, StoredTimelineRecord } from '@xh/contracts';
 
 import type { SqliteCoreEngine } from '../database';
+import { rowToTimelineRecord } from '../repositories/recall';
 
 export function searchPartition(this: SqliteCoreEngine, input: SearchPartitionInput) {
   const nowMs = input.nowMs ?? Date.now();
@@ -50,20 +51,7 @@ export function searchPartition(this: SqliteCoreEngine, input: SearchPartitionIn
     expiresAtMs: Number(r.expires_at_ms),
     clearEpoch: Number(r.clear_epoch),
   }));
-  const timelines: StoredTimelineRecord[] = tmRows.map(r => ({
-    partitionId: String(r.partition_id),
-    postId: String(r.post_id),
-    authorHandle: String(r.author_handle),
-    authorName: String(r.author_name),
-    publishedDate: String(r.published_date),
-    publishedMonth: String(r.published_month),
-    text: String(r.text),
-    isExcerpt: Number(r.is_excerpt) === 1,
-    codeSnippet: r.code_snippet ? String(r.code_snippet) : undefined,
-    externalLinks: JSON.parse(String(r.external_links_json)) as ExternalLink[],
-    source: r.source as 'official_archive' | 'web_passive',
-    updatedAtMs: Number(r.updated_at_ms),
-  }));
+  const timelines: StoredTimelineRecord[] = tmRows.map(r => rowToTimelineRecord(r));
 
   const out = evaluateUnifiedPartitionSearch({
     ledger,

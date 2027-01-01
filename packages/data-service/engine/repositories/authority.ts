@@ -1,13 +1,34 @@
 import { writeGate } from '@xh/domain/partition';
 import { randomUUID } from 'node:crypto';
 import { handleOf } from '@xh/domain';
-import { ALL_PAIRING_CAPABILITIES, isValidPartitionId } from '@xh/contracts';
+import { ALL_PAIRING_CAPABILITIES, isValidPartitionId, isValidRecallState } from '@xh/contracts';
 import { resolveProfilePartitionBinding, verifyPairingAccess } from '@xh/domain';
-import type { AuthRequestToken, AuthorityLedgerRecord, MigrationPhase, PairingCapability, PairingGrant } from '@xh/contracts';
+import type {
+  AuthRequestToken,
+  AuthorityLedgerRecord,
+  MigrationPhase,
+  PairingCapability,
+  PairingGrant,
+  RecallState,
+} from '@xh/contracts';
 
 import type { SqliteCoreEngine } from '../database';
+import { CORRUPT_RECALL_STATE_SENTINEL } from './recall';
 
 export function rowToLedger(this: SqliteCoreEngine, row: Record<string, unknown>): AuthorityLedgerRecord {
+  let recall: RecallState | undefined;
+  if (row.recall_json !== null && row.recall_json !== undefined) {
+    if (typeof row.recall_json === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(row.recall_json);
+        recall = isValidRecallState(parsed) ? parsed : CORRUPT_RECALL_STATE_SENTINEL;
+      } catch {
+        recall = CORRUPT_RECALL_STATE_SENTINEL;
+      }
+    } else {
+      recall = CORRUPT_RECALL_STATE_SENTINEL;
+    }
+  }
   return {
     partitionId: String(row.partition_id),
     displayHandle: String(row.display_handle),
@@ -21,6 +42,7 @@ export function rowToLedger(this: SqliteCoreEngine, row: Record<string, unknown>
     dailyDigestEnabled: Number(row.daily_digest_enabled) === 1,
     clearEpoch: Number(row.clear_epoch),
     footprintMutationRev: Number(row.footprint_mutation_rev),
+    ...(recall !== undefined ? { recall } : {}),
     updatedAtMs: Number(row.updated_at_ms),
   };
 }
@@ -81,7 +103,11 @@ export function ensurePartition(this: SqliteCoreEngine, input: {
 
     this.db
       .prepare(
-        `INSERT INTO authority_ledger VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO authority_ledger (
+           partition_id, display_handle, display_name, stable_account_id, mode, authority_epoch,
+           active_migration_id, migration_phase, footprint_state, daily_digest_enabled,
+           clear_epoch, footprint_mutation_rev, updated_at_ms, recall_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         created.partitionId,
@@ -115,6 +141,7 @@ export function listPairings(this: SqliteCoreEngine): PairingGrant[] {
     sessionEpoch: Number(r.session_epoch),
     authRev: Number(r.auth_rev),
     capabilities: JSON.parse(String(r.capabilities_json)) as PairingCapability[],
+    recallManagementGranted: Number(r.recall_management_granted ?? 0) === 1,
     createdAtMs: Number(r.created_at_ms),
     revokedAtMs: r.revoked_at_ms !== null ? Number(r.revoked_at_ms) : null,
   }));
@@ -129,6 +156,7 @@ export function pairProfile(this: SqliteCoreEngine, input: {
   requestedPartitionId?: string;
   confirmedMode?: AuthorityLedgerRecord['mode'] | null;
   capabilities?: readonly PairingCapability[];
+  recallManagementGranted?: boolean;
   nowMs?: number;
 }):
   | { ok: true; grant: PairingGrant; ledger: AuthorityLedgerRecord }
@@ -184,6 +212,10 @@ export function pairProfile(this: SqliteCoreEngine, input: {
 
     const pairingId = 'pair_' + randomUUID();
     const caps = input.capabilities ?? ALL_PAIRING_CAPABILITIES;
+    const recallGranted =
+      input.recallManagementGranted === true &&
+      caps.includes('read_search') &&
+      caps.includes('manage_settings');
     const grant: PairingGrant = {
       pairingId,
       profileLabel: input.profileLabel,
@@ -193,13 +225,18 @@ export function pairProfile(this: SqliteCoreEngine, input: {
       sessionEpoch: 1,
       authRev: 1,
       capabilities: [...caps],
+      recallManagementGranted: recallGranted,
       createdAtMs: nowMs,
       revokedAtMs: null,
     };
 
     this.db
       .prepare(
-        `INSERT INTO pairings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO pairings (
+           pairing_id, profile_label, partition_id, stable_account_id, display_handle,
+           session_epoch, auth_rev, capabilities_json, created_at_ms, revoked_at_ms,
+           recall_management_granted
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         grant.pairingId,
@@ -212,6 +249,7 @@ export function pairProfile(this: SqliteCoreEngine, input: {
         JSON.stringify(grant.capabilities),
         grant.createdAtMs,
         grant.revokedAtMs,
+        recallGranted ? 1 : 0,
       );
 
     return { ok: true, grant, ledger };
@@ -220,12 +258,116 @@ export function pairProfile(this: SqliteCoreEngine, input: {
 
 export function revokePairing(this: SqliteCoreEngine, pairingId: string, nowMs = Date.now()): { ok: boolean } {
   return this.inTransaction(() => {
-    const res = this.db.prepare('UPDATE pairings SET revoked_at_ms=?, auth_rev=auth_rev+1 WHERE pairing_id=? AND revoked_at_ms IS NULL')
+    const res = this.db
+      .prepare(
+        'UPDATE pairings SET revoked_at_ms=?, auth_rev=auth_rev+1, recall_management_granted=0 WHERE pairing_id=? AND revoked_at_ms IS NULL',
+      )
       .run(nowMs, pairingId);
     const sessions = this.db.prepare('SELECT partition_id,migration_id FROM migration_sessions WHERE pairing_id=? AND epoch IS NULL')
       .all(pairingId);
     for (const row of sessions) this.cancelUncommitted(String(row.partition_id), String(row.migration_id));
     return { ok: Number(res.changes) > 0 };
+  });
+}
+
+export function grantRecallManagement(
+  this: SqliteCoreEngine,
+  pairingId: string,
+  options?: {
+    expectedPartitionId?: string;
+    expectedSessionEpoch?: number;
+    expectedAuthRev?: number;
+  },
+):
+  | { ok: true; grant: PairingGrant; token: AuthRequestToken }
+  | { ok: false; code: 'UNPAIRED' | 'FORBIDDEN'; error: string } {
+  return this.inTransaction(() => {
+    const current = this.listPairings().find(g => g.pairingId === pairingId);
+    if (!current || current.revokedAtMs !== null) {
+      return {
+        ok: false,
+        code: 'UNPAIRED',
+        error: '该浏览器配置尚未配对或已被撤销授权',
+      };
+    }
+    if (
+      (options?.expectedPartitionId !== undefined &&
+        current.partitionId !== options.expectedPartitionId) ||
+      (options?.expectedSessionEpoch !== undefined &&
+        current.sessionEpoch !== options.expectedSessionEpoch) ||
+      (options?.expectedAuthRev !== undefined &&
+        current.authRev !== options.expectedAuthRev)
+    ) {
+      return {
+        ok: false,
+        code: 'FORBIDDEN',
+        error: '确认期间分区、会话纪元或授权版本已变更，请重新申请',
+      };
+    }
+    if (
+      !current.capabilities.includes('read_search') ||
+      !current.capabilities.includes('manage_settings')
+    ) {
+      return {
+        ok: false,
+        code: 'FORBIDDEN',
+        error: '缺少 read_search 或 manage_settings 基础权限，请在桌面配对管理中检查权限',
+      };
+    }
+    const casAuthRev = options?.expectedAuthRev ?? current.authRev;
+    const res = this.db
+      .prepare(
+        `UPDATE pairings
+         SET recall_management_granted = 1, auth_rev = auth_rev + 1
+         WHERE pairing_id = ?
+           AND revoked_at_ms IS NULL
+           AND partition_id = ?
+           AND session_epoch = ?
+           AND auth_rev = ?`,
+      )
+      .run(pairingId, current.partitionId, current.sessionEpoch, casAuthRev);
+    if (Number(res.changes) !== 1) {
+      return {
+        ok: false,
+        code: 'FORBIDDEN',
+        error: '确认期间授权状态已变化，未授予回顾管理权限',
+      };
+    }
+    const updated = this.listPairings().find(g => g.pairingId === pairingId);
+    if (!updated || updated.revokedAtMs !== null) {
+      return {
+        ok: false,
+        code: 'UNPAIRED',
+        error: '该浏览器配置已被撤销授权',
+      };
+    }
+    const token: AuthRequestToken = {
+      pairingId: updated.pairingId,
+      partitionId: updated.partitionId,
+      sessionEpoch: updated.sessionEpoch,
+      authRev: updated.authRev,
+    };
+    return { ok: true, grant: updated, token };
+  });
+}
+
+export function revokeRecallManagement(
+  this: SqliteCoreEngine,
+  pairingId: string,
+):
+  | { ok: true; grant: PairingGrant }
+  | { ok: false; code: 'UNPAIRED'; error: string } {
+  return this.inTransaction(() => {
+    const res = this.db
+      .prepare(
+        'UPDATE pairings SET recall_management_granted = 0, auth_rev = auth_rev + 1 WHERE pairing_id = ? AND revoked_at_ms IS NULL',
+      )
+      .run(pairingId);
+    const updated = this.listPairings().find(g => g.pairingId === pairingId);
+    if (Number(res.changes) === 0 || !updated || updated.revokedAtMs !== null) {
+      return { ok: false, code: 'UNPAIRED', error: '该浏览器配置尚未配对或已被撤销授权' };
+    }
+    return { ok: true, grant: updated };
   });
 }
 

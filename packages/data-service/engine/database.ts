@@ -17,6 +17,8 @@ import {
   listPairings,
   pairProfile,
   revokePairing,
+  grantRecallManagement,
+  revokeRecallManagement,
   verifyAuth,
   checkWritableShared,
 } from './repositories/authority';
@@ -34,6 +36,12 @@ import {
 import { mediaBatch } from './media/transfer';
 import { recoverMedia, storeMediaAsset } from './media/assets';
 import { footprintRecord, footprintControl, timelineImportBatch } from './repositories/activity';
+import {
+  getAppliedRecallMutation,
+  getRecallHost,
+  listRecallPartitions,
+  recall,
+} from './repositories/recall';
 import { queryBookmarkLiveInsights } from './queries/insights';
 import { searchPartition } from './queries/search';
 import {
@@ -170,6 +178,8 @@ export class SqliteCoreEngine {
   readonly listPairings = listPairings;
   readonly pairProfile = pairProfile;
   readonly revokePairing = revokePairing;
+  readonly grantRecallManagement = grantRecallManagement;
+  readonly revokeRecallManagement = revokeRecallManagement;
   readonly verifyAuth = verifyAuth;
   readonly checkWritableShared = checkWritableShared;
   readonly rowToBookmark = rowToBookmark;
@@ -185,6 +195,10 @@ export class SqliteCoreEngine {
   readonly footprintRecord = footprintRecord;
   readonly footprintControl = footprintControl;
   readonly timelineImportBatch = timelineImportBatch;
+  readonly recall = recall;
+  readonly getRecallHost = getRecallHost;
+  readonly listRecallPartitions = listRecallPartitions;
+  readonly getAppliedRecallMutation = getAppliedRecallMutation;
   readonly queryBookmarkLiveInsights = queryBookmarkLiveInsights;
   readonly searchPartition = searchPartition;
   claimMigration(partitionId: string, migrationId: string, pairingId: string, direction: string, create: boolean) {

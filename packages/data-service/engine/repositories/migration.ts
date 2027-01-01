@@ -1,15 +1,40 @@
-import { migrationSettings, validMigrationSettings } from '@xh/contracts';
+import {
+  hasRecallState,
+  migrationSettings,
+  validMigrationSettings,
+} from '@xh/contracts';
 import type { ExternalLink } from '@xh/contracts';
 import { mergeBookmarkRecordsDeterministic } from '@xh/domain';
+import {
+  migrationRequiresRecallGrant,
+  resolveMigratedRecallState,
+} from '@xh/domain/migration';
+import {
+  invalidateRecallHost,
+  mergeRecallRecord,
+} from '@xh/domain/timeline';
 import type {
   PartitionMigrationBundle,
+  RecallState,
   StoredFootprintRecord,
   StoredTimelineRecord,
   StoredTombstoneRecord,
 } from '@xh/contracts';
 
 import type { SqliteCoreEngine } from '../database';
-import { computeBundleSha256 } from '../models';
+import { computeBundleSha256, isoDateFromMs } from '../models';
+import {
+  defaultHostTimeZone,
+  hasBookmarkMutationId,
+  inspectRecallHostRow,
+  prepareTimelineUpsertStmt,
+  resolveHostCivilDate,
+  rowToTimelineRecord,
+  runTimelineUpsertStmt,
+  syncRecallMutations,
+  validateMigrationStableIdentity,
+  writeRecallHost,
+} from './recall';
 
 /**
  * Forward Migration Step 1: Stage & verify SHA-256 of extension bundle into SQLite `migration_staging`.
@@ -19,6 +44,7 @@ export function stageForwardMigration(this: SqliteCoreEngine, input: {
   stableAccountId?: string | null;
   bundle: PartitionMigrationBundle;
   expectedSha256: string;
+  canManageRecall?: boolean;
   nowMs?: number;
 }) {
   const nowMs = input.nowMs ?? Date.now();
@@ -36,11 +62,35 @@ export function stageForwardMigration(this: SqliteCoreEngine, input: {
 
   return this.inTransaction(() => {
     let ledger = this.getAuthorityState(input.bundle.partitionId);
+    const idCheck = validateMigrationStableIdentity(this, {
+      partitionId: input.bundle.partitionId,
+      ledger,
+      callerStableAccountId: input.stableAccountId,
+      bundle: input.bundle,
+    });
+    if (!idCheck.ok) {
+      return idCheck;
+    }
+    const replacing = !ledger || ledger.mode === 'EXT_IDB';
+    if (
+      input.canManageRecall === false &&
+      migrationRequiresRecallGrant({
+        sourceRecall: input.bundle.settings.recall,
+        targetRecall: ledger?.recall,
+        replacingSealedTarget: replacing,
+      })
+    ) {
+      return {
+        ok: false as const,
+        code: 'FORBIDDEN' as const,
+        error: '缺少那年今日回顾管理权限，无法迁入或覆盖非默认回顾设置',
+      };
+    }
     if (!ledger) {
       ledger = this.ensurePartition({
         partitionId: input.bundle.partitionId,
         displayHandle: input.displayHandle,
-        stableAccountId: input.stableAccountId ?? null,
+        stableAccountId: idCheck.resolvedAccountId ?? input.stableAccountId ?? null,
         mode: 'EXT_IDB',
         authorityEpoch: input.bundle.fromEpoch,
         footprintState: input.bundle.settings.footprintState,
@@ -110,6 +160,9 @@ export function abortForwardMigration(this: SqliteCoreEngine, partitionId: strin
 export function commitForwardMigration(this: SqliteCoreEngine, input: {
   partitionId: string;
   migrationId: string;
+  canManageRecall?: boolean;
+  callerStableAccountId?: string | null;
+  timeZone?: string;
   nowMs?: number;
 }) {
   const nowMs = input.nowMs ?? Date.now();
@@ -123,8 +176,23 @@ export function commitForwardMigration(this: SqliteCoreEngine, input: {
       .prepare('SELECT 1 FROM committed_migrations WHERE partition_id = ? AND migration_id = ?')
       .get(input.partitionId, input.migrationId);
 
-    // If THIS exact migrationId was already committed (e.g. lost receipt retry), return idempotent confirmation!
+    // If THIS exact migrationId was already committed (e.g. lost receipt retry), verify identity & state integrity before returning confirmation!
     if (alreadyCommitted && ledger.mode === 'SHARED_SQLITE') {
+      const retryIdCheck = validateMigrationStableIdentity(this, {
+        partitionId: input.partitionId,
+        ledger,
+        callerStableAccountId: input.callerStableAccountId,
+      });
+      if (!retryIdCheck.ok) {
+        return retryIdCheck;
+      }
+      if (input.canManageRecall === false && hasRecallState(ledger.recall)) {
+        return {
+          ok: false as const,
+          code: 'FORBIDDEN' as const,
+          error: '缺少那年今日回顾管理权限，无法对账含非默认回顾状态的迁移',
+        };
+      }
       const bmCount = (
         this.db
           .prepare('SELECT COUNT(*) AS c FROM bm_items WHERE partition_id = ?')
@@ -166,14 +234,63 @@ export function commitForwardMigration(this: SqliteCoreEngine, input: {
         (ledger.mode === 'EXT_IDB' && bundle.fromEpoch < ledger.authorityEpoch)) {
       return { ok: false as const, code: 'INVALID_INPUT' as const, error: '分区设置、来源纪元或会话无效' };
     }
+    const idCheck = validateMigrationStableIdentity(this, {
+      partitionId: input.partitionId,
+      ledger,
+      callerStableAccountId: input.callerStableAccountId,
+      bundle,
+    });
+    if (!idCheck.ok) {
+      return idCheck;
+    }
     const replacing = ledger.mode === 'EXT_IDB';
+    if (
+      input.canManageRecall === false &&
+      migrationRequiresRecallGrant({
+        sourceRecall: bundle.settings.recall,
+        targetRecall: ledger.recall,
+        replacingSealedTarget: replacing,
+      })
+    ) {
+      return {
+        ok: false as const,
+        code: 'FORBIDDEN' as const,
+        error: '缺少那年今日回顾管理权限，无法提交含非默认回顾状态的迁移',
+      };
+    }
+    const incomingBmMutationIds = new Set((bundle.receipts ?? []).map(r => r.mutationId));
+    for (const tb of bundle.tombstones) incomingBmMutationIds.add(tb.mutationId);
+    for (const bm of bundle.bookmarks) incomingBmMutationIds.add(bm.lastMutationId);
+    for (const r of bundle.settings.recall?.receipts ?? []) {
+      if (
+        incomingBmMutationIds.has(r.mutationId) ||
+        (!replacing && hasBookmarkMutationId(this, input.partitionId, r.mutationId))
+      ) {
+        return {
+          ok: false as const,
+          code: 'INVALID_INPUT' as const,
+          error: '迁移包中存在跨操作复用的 mutationId',
+        };
+      }
+    }
     const settings = migrationSettings(replacing ? bundle.settings : ledger);
     if (!replacing && bundle.settings.footprintState === 'off') settings.footprintState = 'off';
+    const localDate =
+      resolveHostCivilDate(nowMs, input.timeZone ?? defaultHostTimeZone()) ?? isoDateFromMs(nowMs);
+    let nextRecall: RecallState | undefined = resolveMigratedRecallState({
+      replacingSealedTarget: replacing,
+      target: ledger.recall,
+      source: bundle.settings.recall,
+      localDate,
+      targetStableAccountId: ledger.stableAccountId,
+      sourceStableAccountId: idCheck.resolvedAccountId,
+    });
     // A sealed Core contains a backup, never an independent source for a subsequent merge.
     // Keep old files until the destination has verified the incoming media.
     if (replacing) {
       for (const table of ['bm_items', 'bm_tombstones', 'bm_media_links', 'posts_fts', 'fh_entries',
-        'tm_posts', 'reminders', 'applied_mutations', 'state_mutations', 'deleted_mutations', 'media_parts']) {
+        'tm_posts', 'reminders', 'applied_mutations', 'state_mutations', 'deleted_mutations',
+        'recall_mutations', 'media_parts']) {
         this.db.prepare('DELETE FROM ' + table + ' WHERE partition_id=?').run(input.partitionId);
       }
     }
@@ -256,24 +373,26 @@ export function commitForwardMigration(this: SqliteCoreEngine, input: {
       .prepare('DELETE FROM fh_entries WHERE partition_id = ? AND expires_at_ms <= ?')
       .run(input.partitionId, nowMs);
 
-    // 4. Timelines
-    for (const tm of bundle.timelines) {
-      this.db
-        .prepare('INSERT OR REPLACE INTO tm_posts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(
-          input.partitionId,
-          tm.postId,
-          tm.authorHandle,
-          tm.authorName,
-          tm.publishedDate,
-          tm.publishedMonth,
-          tm.text,
-          tm.isExcerpt ? 1 : 0,
-          tm.codeSnippet ?? null,
-          JSON.stringify(tm.externalLinks),
-          tm.source,
-          tm.updatedAtMs,
-        );
+    // 4. Timelines (preserve target valid date, timestamp, and non-excerpt text when merging active shared Core)
+    if (bundle.timelines.length > 0) {
+      const upsertTmStmt = prepareTimelineUpsertStmt(this);
+      const selectTmStmt = replacing
+        ? null
+        : this.db.prepare('SELECT * FROM tm_posts WHERE partition_id = ? AND post_id = ?');
+      for (const tm of bundle.timelines) {
+        const existingRow = selectTmStmt
+          ? (selectTmStmt.get(input.partitionId, tm.postId) as Record<string, unknown> | undefined)
+          : undefined;
+        const existingRec = existingRow ? rowToTimelineRecord(existingRow) : undefined;
+        const mergedTm = mergeRecallRecord(existingRec, { ...tm, partitionId: input.partitionId });
+        runTimelineUpsertStmt(upsertTmStmt, mergedTm);
+      }
+      if (!replacing && nextRecall !== undefined && nextRecall.recallRev <= (ledger.recall?.recallRev ?? 0)) {
+        nextRecall = {
+          ...nextRecall,
+          recallRev: (ledger.recall?.recallRev ?? 0) + 1,
+        };
+      }
     }
 
     // 5. Reminders (auto-cancel any reminder whose resolved bookmark is already `read` or `archived`!)
@@ -316,13 +435,60 @@ export function commitForwardMigration(this: SqliteCoreEngine, input: {
     this.db
       .prepare(
         `UPDATE authority_ledger
-         SET mode = 'SHARED_SQLITE', authority_epoch = ?, active_migration_id = NULL,
+         SET mode = 'SHARED_SQLITE',
+             stable_account_id = COALESCE(stable_account_id, ?),
+             authority_epoch = ?, active_migration_id = NULL,
              migration_phase = 'IDLE', footprint_state = ?, clear_epoch = ?, footprint_mutation_rev = ?,
-             daily_digest_enabled = ?, updated_at_ms = ?
+             daily_digest_enabled = ?, recall_json = ?, updated_at_ms = ?
          WHERE partition_id = ?`,
       )
-      .run(newEpoch, settings.footprintState, settings.clearEpoch, settings.footprintMutationRev,
-        Number(settings.dailyDigestEnabled), nowMs, input.partitionId);
+      .run(
+        idCheck.resolvedAccountId,
+        newEpoch,
+        settings.footprintState,
+        settings.clearEpoch,
+        settings.footprintMutationRev,
+        Number(settings.dailyDigestEnabled),
+        nextRecall !== undefined ? JSON.stringify(nextRecall) : null,
+        nowMs,
+        input.partitionId,
+      );
+    syncRecallMutations(this, input.partitionId, nextRecall);
+
+    // Host notification plan transition (never exported, updated atomically with partition switch/merge):
+    // - Replacing a sealed Core backup from EXT_IDB MUST NOT auto-resume stale Desktop plans (`disable = true`).
+    // - Merging into an already active SHARED_SQLITE partition keeps an active Desktop plan bound to `newEpoch`
+    //   and invalidates old callbacks/tokens, unless merged recall/timeline is now disabled (`disable = true`).
+    const hostCheck = inspectRecallHostRow(this);
+    const host = hostCheck.status === 'valid' ? hostCheck.host : undefined;
+    if (host && host.planPartitionId === input.partitionId) {
+      if (replacing) {
+        const disabledHost = invalidateRecallHost(host, input.partitionId, true);
+        if (disabledHost) writeRecallHost(this, disabledHost, nowMs);
+      } else {
+        const recallStaysEnabled =
+          (nextRecall?.enabled ?? true) && (nextRecall?.timelineEnabled ?? true);
+        if (!recallStaysEnabled || !host.enabled || host.planEpoch !== ledger.authorityEpoch) {
+          const disabledHost = invalidateRecallHost(host, input.partitionId, true);
+          if (disabledHost) writeRecallHost(this, disabledHost, nowMs);
+        } else {
+          const tokenCleared = invalidateRecallHost(host, input.partitionId, false) ?? host;
+          const nextPlanVersion = Math.max(
+            tokenCleared.planVersion ?? 0,
+            (host.planVersion ?? 0) + 1,
+          );
+          writeRecallHost(
+            this,
+            {
+              ...tokenCleared,
+              planEpoch: newEpoch,
+              planVersion: nextPlanVersion,
+            },
+            nowMs,
+          );
+        }
+      }
+    }
 
     this.db
       .prepare('INSERT OR REPLACE INTO committed_migrations VALUES (?, ?, ?, ?)')
@@ -368,6 +534,8 @@ export function commitForwardMigration(this: SqliteCoreEngine, input: {
 export function freezeAndExportForReverseMigration(this: SqliteCoreEngine, input: {
   partitionId: string;
   migrationId: string;
+  canManageRecall?: boolean;
+  callerStableAccountId?: string | null;
   nowMs?: number;
 }) {
   const nowMs = input.nowMs ?? Date.now();
@@ -382,6 +550,21 @@ export function freezeAndExportForReverseMigration(this: SqliteCoreEngine, input
     if (ledger.migrationPhase !== 'IDLE' && ledger.activeMigrationId !== input.migrationId) {
       return { ok: false as const, code: 'MIGRATION_FROZEN' as const, error: '已有另一场迁移进行中' };
     }
+    const idCheck = validateMigrationStableIdentity(this, {
+      partitionId: input.partitionId,
+      ledger,
+      callerStableAccountId: input.callerStableAccountId,
+    });
+    if (!idCheck.ok) {
+      return idCheck;
+    }
+    if (input.canManageRecall === false && hasRecallState(ledger.recall)) {
+      return {
+        ok: false as const,
+        code: 'FORBIDDEN' as const,
+        error: '缺少那年今日回顾管理权限，无法导出非默认回顾设置',
+      };
+    }
 
     this.db
       .prepare(
@@ -390,6 +573,14 @@ export function freezeAndExportForReverseMigration(this: SqliteCoreEngine, input
          WHERE partition_id = ?`,
       )
       .run(input.migrationId, nowMs, input.partitionId);
+
+    // Invalidate in-flight notify/click tokens while keeping plan recoverable if reverse migration aborts
+    const hostCheck = inspectRecallHostRow(this);
+    const host = hostCheck.status === 'valid' ? hostCheck.host : undefined;
+    if (host && host.planPartitionId === input.partitionId) {
+      const nextHost = invalidateRecallHost(host, input.partitionId, false);
+      if (nextHost) writeRecallHost(this, nextHost, nowMs);
+    }
 
     const bookmarks = (
       this.db
@@ -419,20 +610,7 @@ export function freezeAndExportForReverseMigration(this: SqliteCoreEngine, input
       this.db
         .prepare('SELECT * FROM tm_posts WHERE partition_id = ?')
         .all(input.partitionId) as Record<string, unknown>[]
-    ).map(r => ({
-      partitionId: String(r.partition_id),
-      postId: String(r.post_id),
-      authorHandle: String(r.author_handle),
-      authorName: String(r.author_name),
-      publishedDate: String(r.published_date),
-      publishedMonth: String(r.published_month),
-      text: String(r.text),
-      isExcerpt: Number(r.is_excerpt) === 1,
-      codeSnippet: r.code_snippet ? String(r.code_snippet) : undefined,
-      externalLinks: JSON.parse(String(r.external_links_json)) as ExternalLink[],
-      source: r.source as 'official_archive' | 'web_passive',
-      updatedAtMs: Number(r.updated_at_ms),
-    }));
+    ).map(r => rowToTimelineRecord(r));
 
     const reminders = this.listReminders(input.partitionId);
     const tombstones: StoredTombstoneRecord[] = (
@@ -503,7 +681,14 @@ export function abortReverseMigration(this: SqliteCoreEngine, partitionId: strin
   });
 }
 
-export function commitReverseMigration(this: SqliteCoreEngine, partitionId: string, migrationId: string, nowMs = Date.now()) {
+export function commitReverseMigration(
+  this: SqliteCoreEngine,
+  partitionId: string,
+  migrationId: string,
+  nowMs = Date.now(),
+  canManageRecall?: boolean,
+  callerStableAccountId?: string | null,
+) {
   return this.inTransaction(() => {
     const ledger = this.getAuthorityState(partitionId);
     if (!ledger) {
@@ -512,12 +697,27 @@ export function commitReverseMigration(this: SqliteCoreEngine, partitionId: stri
     if (ledger.activeMigrationId && ledger.activeMigrationId !== migrationId) {
       return { ok: false as const, code: 'MIGRATION_FROZEN' as const, error: '已有另一场迁移' };
     }
+    const idCheck = validateMigrationStableIdentity(this, {
+      partitionId,
+      ledger,
+      callerStableAccountId,
+    });
+    if (!idCheck.ok) {
+      return idCheck;
+    }
     // Idempotent reconciliation when commit receipt was lost (`ARCHITECTURE.md §4.2 #⑦`)
     if (ledger.mode === 'EXT_IDB' && ledger.migrationPhase === 'IDLE') {
       return { ok: true as const, ledger };
     }
     if (ledger.activeMigrationId !== migrationId) {
       return { ok: false as const, code: 'INVALID_INPUT' as const, error: 'migrationId 不匹配' };
+    }
+    if (canManageRecall === false && hasRecallState(ledger.recall)) {
+      return {
+        ok: false as const,
+        code: 'FORBIDDEN' as const,
+        error: '缺少那年今日回顾管理权限，无法提交含非默认回顾状态的回迁',
+      };
     }
     const nextEpoch = ledger.authorityEpoch + 1;
     this.db
@@ -528,6 +728,12 @@ export function commitReverseMigration(this: SqliteCoreEngine, partitionId: stri
          WHERE partition_id = ?`,
       )
       .run(nextEpoch, nowMs, partitionId);
+    const hostCheck = inspectRecallHostRow(this);
+    const host = hostCheck.status === 'valid' ? hostCheck.host : undefined;
+    if (host && host.planPartitionId === partitionId) {
+      const disabledHost = invalidateRecallHost(host, partitionId, true);
+      if (disabledHost) writeRecallHost(this, disabledHost, nowMs);
+    }
     this.db.prepare('DELETE FROM fh_entries WHERE partition_id=?').run(partitionId);
     this.db.prepare('UPDATE migration_sessions SET epoch=? WHERE partition_id=? AND migration_id=?')
       .run(nextEpoch, partitionId, migrationId);

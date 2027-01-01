@@ -15,6 +15,7 @@ import type {
 } from '@xh/contracts';
 
 import type { SqliteCoreEngine } from '../database';
+import { hasRecallMutationId } from './recall';
 
 export function rowToBookmark(this: SqliteCoreEngine, r: Record<string, unknown>): StoredBookmarkRecord {
   return {
@@ -123,7 +124,8 @@ export function bookmarkUpsert(this: SqliteCoreEngine, input: BookmarkUpsertInpu
     if (!gate.ok) return gate;
 
     const prevMut = this.getAppliedMutation(input.partitionId, input.mutationId);
-    if (usedBy(this, 'deleted_mutations', input) || prevMut &&
+    if (hasRecallMutationId(this, input.partitionId, input.mutationId) ||
+        usedBy(this, 'deleted_mutations', input) || prevMut &&
         (prevMut.postId !== input.post.postId || usedBy(this, 'state_mutations', input))) return mutationConflict;
     if (prevMut) {
       return {
@@ -177,7 +179,8 @@ export function bookmarkUpdateState(this: SqliteCoreEngine, input: BookmarkUpdat
     if (!gate.ok) return gate;
 
     const prior = this.getAppliedMutation(input.partitionId, input.mutationId);
-    if (usedBy(this, 'deleted_mutations', input) || prior && (!usedBy(this, 'state_mutations', input) ||
+    if (hasRecallMutationId(this, input.partitionId, input.mutationId) ||
+        usedBy(this, 'deleted_mutations', input) || prior && (!usedBy(this, 'state_mutations', input) ||
         prior.postId !== input.postId || prior.saveId !== input.saveId)) return mutationConflict;
     if (prior) return { ok: true as const, ...prior, cancelledReminders: 0 };
     const tomb = this.db
@@ -222,7 +225,8 @@ export function bookmarkDelete(this: SqliteCoreEngine, input: BookmarkDeleteInpu
     if (!gate.ok) return gate;
     const prior = this.db.prepare('SELECT * FROM deleted_mutations WHERE partition_id=? AND mutation_id=?')
       .get(input.partitionId, input.mutationId);
-    if (this.getAppliedMutation(input.partitionId, input.mutationId) ||
+    if (hasRecallMutationId(this, input.partitionId, input.mutationId) ||
+        this.getAppliedMutation(input.partitionId, input.mutationId) ||
         prior && (prior.post_id !== input.postId || prior.save_id !== input.saveId)) return mutationConflict;
     if (prior) return { ok: true as const, postId: String(prior.post_id), deletedSaveId: String(prior.save_id),
       deletedAtMs: Number(prior.deleted_at_ms), superseded:

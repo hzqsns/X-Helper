@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalizeMigrationBundle } from '@xh/domain';
 import type { InsightsFixed30DayBookmarkSummary, InsightsTrendErrorCode } from '@xh/domain';
-import type { PartitionMigrationBundle } from '@xh/contracts';
+import type { PartitionMigrationBundle, RecallUpdateAction } from '@xh/contracts';
 
 export interface WorkerInitConfig {
   dbPath: string;
@@ -68,6 +68,17 @@ export function isoDateFromMs(ms: number): string {
 
 export function computeBundleSha256(bundle: Omit<PartitionMigrationBundle, 'migrationId'> | PartitionMigrationBundle): string {
   return createHash('sha256').update(canonicalizeMigrationBundle(bundle), 'utf8').digest('hex');
+}
+
+export interface ReconciledRecallMutation {
+  readonly partitionId: string;
+  readonly mutationId: string;
+  readonly op: 'update' | 'import';
+  readonly action?: RecallUpdateAction;
+  readonly recallRev: number;
+  readonly currentRecallRev: number;
+  readonly imported?: number;
+  readonly superseded: boolean;
 }
 
 export interface WorkerRequestEnvelope {

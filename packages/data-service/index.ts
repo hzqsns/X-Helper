@@ -3,6 +3,10 @@ export type {
   LocalCoreServiceOptions,
   OpenRefCardHostResult,
   PairingProposal,
+  RecallGrantProposal,
   VerifiedOpenRefCardContext,
 } from './server/service';
-export type { BookmarkLiveInsightsSnapshotResult } from './engine/models';
+export type {
+  BookmarkLiveInsightsSnapshotResult,
+  ReconciledRecallMutation,
+} from './engine/models';

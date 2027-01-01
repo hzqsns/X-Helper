@@ -25,6 +25,11 @@ import type {
   PairingGrant,
   PartitionInvalidationEvent,
   PartitionMigrationBundle,
+  RecallContext,
+  RecallHostState,
+  RecallPartition,
+  RecallReply,
+  RecallRequest,
   SearchPartitionInput,
   SearchPartitionResult,
   StorageResult,
@@ -36,6 +41,7 @@ import type {
   BookmarkLiveInsightsSnapshotResult,
   BookmarkLiveInsightsWorkerResult,
   MediaStoreInput,
+  ReconciledRecallMutation,
   WorkerResponseEnvelope,
 } from '../engine/models';
 
@@ -52,6 +58,17 @@ export interface PairingProposal {
   incomingHandle: string;
   requestedPartitionId: string;
   capabilities: readonly PairingCapability[];
+}
+
+export interface RecallGrantProposal {
+  pairingId: string;
+  profileLabel: string;
+  partitionId: string;
+  displayHandle: string;
+  stableAccountId: string | null;
+  capabilities: readonly PairingCapability[];
+  currentAuthRev: number;
+  isReissue?: boolean;
 }
 
 export interface CoreEndpointManifest {
@@ -96,13 +113,25 @@ export interface LocalCoreServiceOptions {
   userDataDir: string;
   workerScriptPath: string;
   approvePairing?: (proposal: PairingProposal) => Promise<boolean>;
+  approveRecallGrant?: (proposal: RecallGrantProposal) => Promise<boolean>;
   workerCallTimeoutMs?: number;
   clock?: () => number;
+  timeZone?: () => string;
   onUnavailable?: () => void;
   guiReady?: () => boolean;
   openRefCard?: (ctx: VerifiedOpenRefCardContext) => Promise<OpenRefCardHostResult> | OpenRefCardHostResult;
   customMediaDir?: string;
   onDataChanged?: () => void;
+}
+
+export function redactLedgerRecall(
+  ledger: AuthorityLedgerRecord | null | undefined,
+): AuthorityLedgerRecord | null {
+  if (!ledger) return null;
+  if (ledger.recall === undefined) return ledger;
+  const copy: AuthorityLedgerRecord = { ...ledger };
+  delete copy.recall;
+  return copy;
 }
 
 function resolveSafeSocketPath(userDataDir: string): string {
@@ -407,6 +436,7 @@ export class LocalCoreService {
     requestedPartitionId?: string;
     confirmedMode?: AuthorityLedgerRecord['mode'] | null;
     capabilities?: readonly PairingCapability[];
+    recallManagementGranted?: boolean;
     nowMs?: number;
   }) {
     return this.callWorker<
@@ -417,6 +447,35 @@ export class LocalCoreService {
 
   listPairings() {
     return this.callWorker<PairingGrant[]>('listPairings', []);
+  }
+
+  async grantRecallManagement(
+    pairingId: string,
+    options?: {
+      expectedPartitionId?: string;
+      expectedSessionEpoch?: number;
+      expectedAuthRev?: number;
+    },
+  ) {
+    const res = await this.callWorker<
+      | { ok: true; grant: PairingGrant; token: AuthRequestToken }
+      | { ok: false; code: 'UNPAIRED' | 'FORBIDDEN'; error: string }
+    >('grantRecallManagement', [pairingId, options]);
+    if (res.ok) {
+      this.notifyChange();
+    }
+    return res;
+  }
+
+  async revokeRecallManagement(pairingId: string) {
+    const res = await this.callWorker<
+      | { ok: true; grant: PairingGrant }
+      | { ok: false; code: 'UNPAIRED'; error: string }
+    >('revokeRecallManagement', [pairingId]);
+    if (res.ok) {
+      this.notifyChange();
+    }
+    return res;
   }
 
   async cancelUncommitted(partitionId: string, migrationId: string) {
@@ -565,6 +624,16 @@ export class LocalCoreService {
     } | null>('getAppliedMutation', [partitionId, mutationId]);
   }
 
+  getAppliedRecallMutation(input: {
+    partitionId: string;
+    mutationId: string;
+    actorId: string;
+    canManage: boolean;
+    canImport: boolean;
+  }) {
+    return this.callWorker<ReconciledRecallMutation | null>('getAppliedRecallMutation', [input]);
+  }
+
   storeMediaAsset(input: MediaStoreInput) {
     return this.callWorker<
       StorageResult<{ sha256: string; refCount: number; filePath: string }>
@@ -602,6 +671,47 @@ export class LocalCoreService {
       this.notifyPartitionInvalidated(input.partitionId);
     }
     return res;
+  }
+
+  async recall(request: RecallRequest, context: RecallContext): Promise<RecallReply> {
+    if (!this.isReady()) {
+      return {
+        ok: false,
+        error: 'CORE_UNAVAILABLE',
+        code: 'CORE_UNAVAILABLE',
+      };
+    }
+    try {
+      const res = await this.callWorker<RecallReply>('recall', [request, context]);
+      if (res.ok) {
+        if ((request.op === 'update' || request.op === 'import') && !res.superseded) {
+          this.notifyPartitionInvalidated(request.partitionId);
+          this.notifyChange();
+        } else if (
+          request.op === 'schedule' ||
+          request.op === 'tick' ||
+          request.op === 'verify' ||
+          request.op === 'settle'
+        ) {
+          this.notifyChange();
+        }
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'CORE_UNAVAILABLE' || msg === 'TIMEOUT_UNCONFIRMED') {
+        return { ok: false, error: msg, code: msg };
+      }
+      throw err;
+    }
+  }
+
+  getRecallHost(): Promise<RecallHostState | undefined> {
+    return this.callWorker<RecallHostState | undefined>('getRecallHost', []);
+  }
+
+  listRecallPartitions(): Promise<RecallPartition[]> {
+    return this.callWorker<RecallPartition[]>('listRecallPartitions', []);
   }
 
   searchPartition(input: SearchPartitionInput) {
@@ -670,6 +780,7 @@ export class LocalCoreService {
     stableAccountId?: string | null;
     bundle: PartitionMigrationBundle;
     expectedSha256: string;
+    canManageRecall?: boolean;
     nowMs?: number;
   }) {
     return this.callWorker<
@@ -687,6 +798,9 @@ export class LocalCoreService {
   async commitForwardMigration(input: {
     partitionId: string;
     migrationId: string;
+    canManageRecall?: boolean;
+    callerStableAccountId?: string | null;
+    timeZone?: string;
     nowMs?: number;
   }) {
     const res = await this.callWorker<
@@ -694,7 +808,12 @@ export class LocalCoreService {
         ledger: AuthorityLedgerRecord;
         mergedStats: { bookmarks: number; validFootprints: number; activeReminders: number };
       }>
-    >('commitForwardMigration', [input]);
+    >('commitForwardMigration', [
+      {
+        ...input,
+        timeZone: input.timeZone ?? this.timeZone(),
+      },
+    ]);
     if (res.ok) {
       this.notifyPartitionInvalidated(input.partitionId);
       this.onDataChanged?.();
@@ -705,6 +824,8 @@ export class LocalCoreService {
   async freezeAndExportForReverseMigration(input: {
     partitionId: string;
     migrationId: string;
+    canManageRecall?: boolean;
+    callerStableAccountId?: string | null;
     nowMs?: number;
   }) {
     const res = await this.callWorker<
@@ -731,10 +852,16 @@ export class LocalCoreService {
     return res;
   }
 
-  async commitReverseMigration(partitionId: string, migrationId: string, nowMs?: number) {
+  async commitReverseMigration(
+    partitionId: string,
+    migrationId: string,
+    nowMs?: number,
+    canManageRecall?: boolean,
+    callerStableAccountId?: string | null,
+  ) {
     const res = await this.callWorker<StorageResult<{ ledger: AuthorityLedgerRecord }>>(
       'commitReverseMigration',
-      [partitionId, migrationId, nowMs],
+      [partitionId, migrationId, nowMs, canManageRecall, callerStableAccountId],
     );
     if (res.ok) {
       this.notifyPartitionInvalidated(partitionId);
@@ -759,7 +886,130 @@ export class LocalCoreService {
   }
 
   now() { return this.options.clock?.() ?? Date.now(); }
+  timeZone(): string {
+    const custom = this.options.timeZone?.();
+    if (typeof custom === 'string' && custom.trim().length > 0) {
+      return custom.trim();
+    }
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch {
+      return 'UTC';
+    }
+  }
   private approvalPending = false;
+
+  async requestRecallGrant(
+    reqId: string,
+    topAuth: AuthRequestToken | undefined,
+    rawPayload: unknown,
+  ): Promise<SocketRpcResponse> {
+    const payloadObj =
+      rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+        ? (rawPayload as Record<string, unknown>)
+        : undefined;
+    const payloadAuth =
+      payloadObj?.auth && typeof payloadObj.auth === 'object' && !Array.isArray(payloadObj.auth)
+        ? (payloadObj.auth as AuthRequestToken)
+        : undefined;
+
+    if (
+      topAuth &&
+      payloadAuth &&
+      (topAuth.pairingId !== payloadAuth.pairingId ||
+        topAuth.partitionId !== payloadAuth.partitionId ||
+        topAuth.sessionEpoch !== payloadAuth.sessionEpoch ||
+        topAuth.authRev !== payloadAuth.authRev)
+    ) {
+      return { reqId, ok: false, code: 'FORBIDDEN', error: '认证凭据不一致' };
+    }
+    const auth = topAuth ?? payloadAuth;
+    if (!auth) {
+      return { reqId, ok: false, code: 'UNPAIRED', error: '未提供配对凭据' };
+    }
+    if (
+      typeof auth.pairingId !== 'string' ||
+      auth.pairingId.length === 0 ||
+      !isValidPartitionId(auth.partitionId) ||
+      typeof auth.sessionEpoch !== 'number' ||
+      !Number.isSafeInteger(auth.sessionEpoch) ||
+      typeof auth.authRev !== 'number' ||
+      !Number.isSafeInteger(auth.authRev) ||
+      auth.authRev < 1
+    ) {
+      return { reqId, ok: false, code: 'INVALID_INPUT', error: '配对凭据格式无效' };
+    }
+    if (
+      payloadObj?.partitionId !== undefined &&
+      payloadObj.partitionId !== auth.partitionId
+    ) {
+      return { reqId, ok: false, code: 'FORBIDDEN', error: '目标分区与配对凭据不匹配' };
+    }
+
+    const pairings = await this.listPairings();
+    const grant = pairings.find(g => g.pairingId === auth.pairingId);
+    if (!grant || grant.revokedAtMs !== null) {
+      return { reqId, ok: false, code: 'UNPAIRED', error: '该浏览器配置尚未配对或已被撤销授权' };
+    }
+    if (grant.partitionId !== auth.partitionId || grant.sessionEpoch !== auth.sessionEpoch) {
+      return { reqId, ok: false, code: 'FORBIDDEN', error: '分区或会话纪元不匹配' };
+    }
+    if (
+      !grant.capabilities.includes('read_search') ||
+      !grant.capabilities.includes('manage_settings')
+    ) {
+      return {
+        reqId,
+        ok: false,
+        code: 'FORBIDDEN',
+        error: '缺少 read_search 或 manage_settings 基础权限，请在桌面配对管理中检查权限',
+      };
+    }
+
+    // Standard request matches current `grant.authRev`.
+    // Lost-receipt recovery (`auth.authRev < grant.authRev` while `recallManagementGranted === true`)
+    // NEVER silently hands out new credentials: it MUST still pass a fresh Desktop confirmation (`isReissue = true`).
+    let isReissue: boolean;
+    if (auth.authRev === grant.authRev) {
+      isReissue = grant.recallManagementGranted === true;
+    } else if (auth.authRev < grant.authRev && grant.recallManagementGranted === true) {
+      isReissue = true;
+    } else {
+      return { reqId, ok: false, code: 'FORBIDDEN', error: '授权版本已失效，请重新握手对账' };
+    }
+
+    if (this.approvalPending) {
+      return { reqId, ok: false, code: 'BUSY', error: '已有待确认的桌面授权请求' };
+    }
+    this.approvalPending = true;
+    try {
+      const expectedAuthRev = grant.authRev;
+      const proposal: RecallGrantProposal = {
+        pairingId: grant.pairingId,
+        profileLabel: grant.profileLabel,
+        partitionId: grant.partitionId,
+        displayHandle: grant.displayHandle,
+        stableAccountId: grant.stableAccountId,
+        capabilities: grant.capabilities,
+        currentAuthRev: expectedAuthRev,
+        ...(isReissue ? { isReissue: true } : {}),
+      };
+      if (!(await this.options.approveRecallGrant?.(proposal))) {
+        return { reqId, ok: false, code: 'FORBIDDEN', error: '桌面端拒绝授予那年今日管理权限' };
+      }
+      const out = await this.grantRecallManagement(grant.pairingId, {
+        expectedPartitionId: grant.partitionId,
+        expectedSessionEpoch: grant.sessionEpoch,
+        expectedAuthRev,
+      });
+      if (!out.ok) {
+        return { reqId, ok: false, code: out.code, error: out.error };
+      }
+      return { reqId, ok: true, data: out };
+    } finally {
+      this.approvalPending = false;
+    }
+  }
 
   async requestPairing(reqId: string, value: unknown): Promise<SocketRpcResponse> {
     const p = value as Partial<PairingProposal>;
@@ -779,9 +1029,10 @@ export class LocalCoreService {
     try {
       const partitions = await this.listPartitions();
       const target = partitions.find(item => item.partitionId === p.requestedPartitionId);
+      const targetOwnerId = target?.stableAccountId ?? target?.recall?.ownerAccountId ?? null;
       if (target && handleOf(target.displayHandle) !== handle ||
-          account && target?.stableAccountId && account !== target.stableAccountId ||
-          account && partitions.some(item => item.stableAccountId === account && item.partitionId !== p.requestedPartitionId)) {
+          account && targetOwnerId && account !== targetOwnerId ||
+          account && partitions.some(item => (item.stableAccountId === account || item.recall?.ownerAccountId === account) && item.partitionId !== p.requestedPartitionId)) {
         return { reqId, ok: false, code: 'FORBIDDEN' };
       }
       const proposal: PairingProposal = { profileLabel: p.profileLabel, incomingHandle: handle,
@@ -791,7 +1042,14 @@ export class LocalCoreService {
       const out = await this.pairProfile({ ...proposal, explicitConfirmPartitionId: proposal.requestedPartitionId,
         confirmedMode: target?.mode ?? null, nowMs: this.now() });
       if (!out.ok) return { reqId, ok: false, code: out.code, error: out.error };
-      return { reqId, ok: true, data: out };
+      return {
+        reqId,
+        ok: true,
+        data: {
+          ...out,
+          ledger: redactLedgerRecall(out.ledger)!,
+        },
+      };
     } finally {
       this.approvalPending = false;
     }
