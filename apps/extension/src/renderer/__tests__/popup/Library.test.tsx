@@ -18,6 +18,103 @@ async function flush() {
 afterEach(() => {
   document.body.replaceChildren();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('F06/F08 explicit read action in bookmark details', () => {
+  const partitionId = 'part_alice_local';
+  const selector = '[data-testid="xh-library-mark-read"]';
+
+  async function mount(mark: () => Promise<LibraryReply>) {
+    const requests: LibraryRequest[] = [];
+    let readId: string | undefined;
+    const sendMessage = async (request: LibraryRequest): Promise<LibraryReply> => {
+      requests.push(request);
+      if (request.action === 'list') return { ok: true, message: 'ok',
+        partitions: [{ partitionId, displayHandle: 'alice', mode: 'EXT_IDB' }] };
+      if (request.action === 'search') return { ok: true, message: 'ok', authorityEpoch: 3, items: [
+        { postId: '100', text: 'Archived', read: readId === '100',
+          bookmarkStatus: readId === '100' ? 'read' : 'archived', saveId: 'save_100' },
+        { postId: '101', text: 'Selected', read: readId === '101',
+          bookmarkStatus: readId === '101' ? 'read' : 'unread', saveId: 'save_101' },
+        { postId: '102', text: 'Missing generation', read: false, bookmarkStatus: 'unread' },
+      ] };
+      if (request.action !== 'markRead') throw Error('Unexpected action');
+      const reply = await mark();
+      if (reply.ok) readId = request.postId;
+      return reply;
+    };
+    vi.stubGlobal('chrome', { runtime: { sendMessage } });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Library viewer="alice" sourceTabId={7} />));
+    await act(async () => {
+      host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    const select = async (index: number) => {
+      await act(async () => host.querySelectorAll<HTMLButtonElement>('.xh-ext-flat-item')[index]!.click());
+    };
+    return { host, root, requests, select };
+  }
+
+  it.each([
+    { expectedStatus: 'unread', index: 1, postId: '101', label: '未读收藏' },
+    { expectedStatus: 'archived', index: 0, postId: '100', label: '已归档收藏' },
+  ])('submits the displayed $expectedStatus status once on double-click and refreshes the selected post', async ({
+    expectedStatus, index, postId, label,
+  }) => {
+    const { host, root, requests, select } = await mount(async () => ({ ok: true, message: '成功' }));
+    expect(host.textContent).toContain('已归档收藏');
+    await select(2);
+    expect(host.querySelector(selector)).toBeNull();
+    await select(index);
+    expect(host.textContent).toContain(label);
+    expect(requests.map(r => r.action)).toEqual(['list', 'search']);
+    const mark = host.querySelector<HTMLButtonElement>(selector)!;
+    expect(mark.textContent).toBe('标为已读');
+    await act(async () => {
+      mark.click();
+      mark.click();
+    });
+    expect(requests.map(r => r.action)).toEqual(['list', 'search', 'markRead', 'search']);
+    expect(requests[2]).toEqual({ type: 'library', action: 'markRead', viewer: 'alice', sourceTabId: 7,
+      partitionId, authorityEpoch: 3, postId, saveId: `save_${postId}`, expectedStatus });
+    expect(host.textContent).toContain('已读收藏');
+    expect(host.querySelector(selector)).toBeNull();
+    expect(host.querySelector('[aria-selected=true] .xh-status-dot')).toBeNull();
+    await act(async () => root.unmount());
+  });
+
+  it('clears stale content on rejection and reports an unknown outcome without retrying on disconnect', async () => {
+    for (const disconnected of [false, true]) {
+      const { host, root, requests, select } = await mount(async () => {
+        if (disconnected) throw Error('offline');
+        return { ok: false, message: '无法核实当前账号' };
+      });
+      await select(1);
+      await act(async () => host.querySelector<HTMLButtonElement>(selector)!.click());
+      expect(host.querySelector('[role=alert]')?.textContent).toContain(disconnected ? '待核对' : '无法核实当前账号');
+      expect(host.textContent).not.toContain('Selected');
+      expect(requests.map(r => r.action)).toEqual(['list', 'search', 'markRead']);
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('discards a pending reply after a source tab switch even with the same handle', async () => {
+    let resolveMark!: (reply: LibraryReply) => void;
+    const { host, root, requests, select } = await mount(() => new Promise(resolve => { resolveMark = resolve; }));
+    await select(1);
+    const button = host.querySelector<HTMLButtonElement>(selector)!;
+    await act(async () => button.click());
+    expect(button.disabled).toBe(true);
+    await act(async () => root.render(<Library viewer="alice" sourceTabId={8} />));
+    await act(async () => resolveMark({ ok: true, message: '成功' }));
+    expect(requests.map(r => r.action)).toEqual(['list', 'search', 'markRead', 'list']);
+    expect(host.textContent).not.toContain('Selected');
+    expect(host.textContent).not.toContain('已读收藏');
+    await act(async () => root.unmount());
+  });
 });
 
 describe('Library first-migration disclosure & confirmation dialog (P1-05)', () => {

@@ -7,6 +7,7 @@ import {
   type InsightsHistoryAcceptanceOptions,
 } from './idb-backend';
 import {
+  checkLedgerAndViewerGate,
   recordBookmarkCreatedInsightsInTx,
   recordBookmarkMarkedReadInsightsInTx,
   resolveDefaultLocalTimeZone,
@@ -184,6 +185,8 @@ export interface ExtensionIdbProvider extends StorageProvider {
 
 export interface ExtensionIdbProviderOptions extends InsightsHistoryAcceptanceOptions {
   readonly timeZone?: () => string;
+  /** Restrict one workbench click to the verified viewer and the displayed state. */
+  readonly markRead?: { readonly viewer: string; readonly expectedStatus: 'unread' | 'archived' };
 }
 
 export function createExtensionIdbProvider(
@@ -436,12 +439,24 @@ export function createExtensionIdbProvider(
 
         const itemKey = `${input.partitionId}:${input.postId}`;
         const mutationKey = input.partitionId + ':' + input.mutationId;
+        const existingBookmark = s.bookmarks.get(itemKey);
+        if (options?.markRead) {
+          if (!acceptanceEnabled || input.status !== 'read' ||
+              checkLedgerAndViewerGate(gate.ledger, input.partitionId, input.authorityEpoch,
+                options.markRead.viewer, options.verifiedAccountId)) {
+            return { ok: false, code: 'STALE_CONTEXT', error: '无法核实当前账号，请重新打开工作台' };
+          }
+          if (existingBookmark?.partitionId !== input.partitionId || existingBookmark.postId !== input.postId ||
+              existingBookmark.saveId !== input.saveId || existingBookmark.status !== options.markRead.expectedStatus ||
+              s.tombstones.has(itemKey)) {
+            return { ok: false, code: 'STALE_CONTEXT', error: '收藏状态已变化，请重新搜索核对' };
+          }
+        }
         const previous = s.appliedMutations.get(mutationKey);
         if (previous && (previous.operation !== 'state' || previous.postId !== input.postId ||
             previous.saveId !== input.saveId)) return mutationConflict;
         if (previous) return { ok: true, ...previous, status: previous.status ?? 'unread', cancelledReminders: 0,
           superseded: !sameSave(s.bookmarks.get(itemKey), previous.saveId) };
-        const existingBookmark = s.bookmarks.get(itemKey);
         const plan = planStatus(input, existingBookmark, s.tombstones.get(itemKey)?.deletedAtMs, nowMs);
         if (!plan.ok) return plan;
         const { updated } = plan;

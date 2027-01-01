@@ -23,6 +23,7 @@ import {
 } from '@xh/contracts';
 import {
   actions,
+  validLibraryMessage,
   validLibraryWatchMessage,
   type InsightsLocalInvalidationEvent,
   type LibraryRequest,
@@ -35,6 +36,7 @@ import {
 import { createExtensionStorageRouter } from './router';
 import { binding } from '../core/storage/bindings';
 import { createIndexedDbExtensionBackend, isInsightsHistoryAcceptanceEnabled } from '../core/storage/idb-backend';
+import { checkLedgerAndViewerGate } from '../core/storage/insights-history';
 import { getIdbRecallHost, runIdbRecall } from '../core/storage/recall';
 import { createExtensionIdbProvider, type ExtensionDbBackend } from '../core/storage/repositories';
 import { createSharedCoreRpcClient } from '../core/native-messaging/core-rpc-client';
@@ -220,6 +222,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     });
   }
   const verifyOwner = deps.verifyInsightsOwner ?? verifiedInsightsAccountId;
+  const historyEnabled = isInsightsHistoryAcceptanceEnabled({ acceptanceEnabled: deps.insightsHistoryExperimentEnabled });
   const insights = createExtensionInsightsService({
     verifyOwner,
     backend,
@@ -302,6 +305,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   async function perform(input: LibraryRequest): Promise<LibraryReply> {
     const { action, viewer, partitionId } = input;
     if (!actions.includes(action) || !viewer || viewer !== handleOf(viewer)) return failure('请求无效');
+    if (action === 'markRead' && (!historyEnabled || !validLibraryMessage(input))) return failure('请求无效');
     const sourceTab = await activeTabFn(viewer, input.sourceTabId);
     if (action === 'create' || action === 'list') {
       let createdPartitionId: string | undefined;
@@ -340,6 +344,36 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     if (!isValidPartitionId(partitionId)) return failure('请先选择分区');
     const ledger = await extIdb.getAuthorityState(partitionId);
     if (!ledger || ledger.displayHandle !== viewer) return failure('账号已变更，请重新打开面板');
+    if (action === 'markRead') {
+      if (ledger.mode !== 'EXT_IDB') return failure('仅可在浏览器本机资料库标为已读');
+      if (ledger.migrationPhase !== 'IDLE') return failure('正在迁移本机资料，写入已临时冻结，请稍后重试');
+      if (ledger.authorityEpoch !== input.authorityEpoch) return failure('资料库已切换，请重新搜索核对');
+      const stale = failure('无法核实当前账号，请重新打开工作台');
+      if (sourceTab !== input.sourceTabId || !ledger.stableAccountId) return stale;
+      const verifiedAccountId = await verifyOwner(viewer, sourceTab);
+      if (!verifiedAccountId ||
+          checkLedgerAndViewerGate(ledger, partitionId, input.authorityEpoch, viewer, verifiedAccountId) ||
+          await activeTabFn(viewer, sourceTab) !== sourceTab ||
+          await verifyOwner(viewer, sourceTab) !== verifiedAccountId) return stale;
+
+      // This acceptance-only action must never follow a changing route into Shared Core.
+      // IDB verifies the live ledger, generation and the state displayed at click time together.
+      const local = createExtensionIdbProvider(backend, {
+        verifiedAccountId, timeZone, markRead: { viewer, expectedStatus: input.expectedStatus },
+      });
+      const nowMs = now();
+      const out = await local.bookmarkUpdateState({
+        partitionId, authorityEpoch: input.authorityEpoch, postId: input.postId, saveId: input.saveId,
+        status: 'read', mutationId: createMutationId(), requestCreatedAtMs: nowMs, nowMs,
+      });
+      if (!out.ok) return failure(out.error);
+      if (out.superseded || out.status !== 'read') return failure('收藏状态已变化，请重新搜索核对');
+      notifyInsightsWatchers();
+      if (await verifyOwner(viewer, sourceTab) !== verifiedAccountId) {
+        return failure('账号已变化，请重新打开工作台核对已读状态');
+      }
+      return { ok: true, message: '已标为已读' };
+    }
     const linked = await bindingStore(partitionId);
     if (linked) {
       router.setPairingAuth(linked.token);
@@ -509,14 +543,27 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         scope: 'bookmarks',
       });
       if (!out.ok) return failure('本地数据服务暂时不可读，无法执行检索');
+      let allowMarkRead = false;
+      if (historyEnabled && ledger.mode === 'EXT_IDB' && ledger.stableAccountId) {
+        const owner = await verifyOwner(viewer, sourceTab);
+        const current = await extIdb.getAuthorityState(partitionId);
+        const gate = checkLedgerAndViewerGate(current, partitionId, out.sourceEpochSnapshot.authorityEpoch,
+          viewer, owner ?? undefined);
+        if (owner !== ledger.stableAccountId || (gate && gate !== 'MIGRATION_FROZEN')) {
+          return failure('无法核实当前账号或资料库，请重新打开工作台');
+        }
+        allowMarkRead = !gate && sourceTab === input.sourceTabId;
+      }
       const bookmarkItems = out.items.filter(row => row.memoryBadges.bookmarkStatus !== undefined);
       return {
         ok: true,
+        ...(allowMarkRead ? { authorityEpoch: out.sourceEpochSnapshot.authorityEpoch } : {}),
         ...(out.partitionRevision !== undefined ? { partitionRevision: out.partitionRevision } : {}),
         message: bookmarkItems.length ? '当前账号的收藏结果' : '未找到匹配的收藏',
         items: bookmarkItems.slice(0, 30).map(row => ({
           text: row.text.slice(0, 360),
           postId: row.postId,
+          ...(allowMarkRead && row.partitionId === partitionId ? { saveId: row.saveId } : {}),
           read: row.memoryBadges.bookmarkStatus === 'read',
           bookmarkStatus: row.memoryBadges.bookmarkStatus,
           authorHandle: row.authorHandle,
@@ -573,8 +620,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       await bindingStore(partitionId, linked);
     }
     let saveRouter = router;
-    if (ledger.mode === 'EXT_IDB' && ledger.stableAccountId &&
-        isInsightsHistoryAcceptanceEnabled({ acceptanceEnabled: deps.insightsHistoryExperimentEnabled })) {
+    if (ledger.mode === 'EXT_IDB' && ledger.stableAccountId && historyEnabled) {
       // Scope the proof to this one operation; parallel tabs must not share it.
       const verifiedAccountId = await verifyOwner(viewer, sourceTab).catch(() => null);
       if (verifiedAccountId && verifiedAccountId === ledger.stableAccountId) {
@@ -609,6 +655,9 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     } catch (error) {
       if (error instanceof Error && error.message.startsWith('IDB_')) {
         return failure('本机资料库打开或升级失败。请关闭其他扩展页面后重试，仍失败请保留原库并从备份恢复');
+      }
+      if (input.action === 'markRead') {
+        return failure('无法确认已读状态，请重新打开工作台核对');
       }
       return failure('无法确认当前账号或原帖，请在原帖详情页重试');
     }

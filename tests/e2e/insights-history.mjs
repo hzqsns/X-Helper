@@ -110,13 +110,31 @@ async function exercise(enabled) {
     await save(a);
     await save(a);
     await save(b);
+    const sourceTabId = await popup.evaluate(async () =>
+      (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id);
     const wb = await context.newPage();
     await wb.goto(base + 'workbench.html');
     const testId = name => wb.getByTestId('xh-history-' + name);
     const message = pid => ({ type: 'insights.history', viewer: 'alice',
       command: { op: 'read', partitionId: pid, authorityEpoch: 1, windowDays: 30, querySeq: 1 } });
     const history = msg => wb.evaluate(msg => chrome.runtime.sendMessage(msg), msg);
+    assert.ok(Number.isSafeInteger(sourceTabId));
+    const library = { type: 'library', viewer: 'alice', partitionId: a, sourceTabId };
+    const search = () => history({ ...library, action: 'search', query: '' });
+    const before = await search();
+    assert.equal(before.items?.[0]?.bookmarkStatus, 'unread');
+    const mark = { ...library, action: 'markRead', expectedStatus: 'unread', authorityEpoch: 1, postId: '1234',
+      saveId: before.items[0].saveId ?? 'missing' };
+    await wb.getByRole('button', { name: '我的收藏', exact: true }).click();
+    await wb.getByLabel('资料库选择').selectOption(a);
+    await wb.getByRole('button', { name: '搜索', exact: true }).click();
+    await wb.getByText('未读收藏', { exact: true }).waitFor();
+    const button = wb.getByRole('button', { name: '标为已读', exact: true });
     if (!enabled) {
+      assert.equal(await button.count(), 0);
+      assert.equal(before.items[0].saveId, undefined);
+      assert.equal((await history(mark)).ok, false);
+      assert.equal((await search()).items[0].bookmarkStatus, 'unread');
       assert.equal((await history(message(a))).code, 'UNAVAILABLE');
       assert.deepEqual(await keys(popup), []);
       console.log('PASS production: no persisted counters, history endpoint closed');
@@ -129,17 +147,36 @@ async function exercise(enabled) {
     assert.equal(report.report.metrics.bookmarks_added_count.summary.total, 1);
     assert.equal((await history(message(b))).code, 'FORBIDDEN');
     assert.equal((await history({ ...message(b), verifiedAccountId: '20002' })).code, 'INVALID_INPUT');
+    assert.equal(before.authorityEpoch, 1);
+    assert.notEqual(mark.saveId, 'missing');
+    const reads = async () => (await history(message(a))).report.metrics.rereads_completed_count.summary.total;
+    assert.equal((await history({ ...mark, saveId: 'stale' })).ok, false);
+    assert.equal((await history({ ...mark, authorityEpoch: 2 })).ok, false);
+    assert.equal(await popup.evaluate(mark => chrome.runtime.sendMessage(mark).then(r => r.ok), mark), false);
     const owner = x.getByTestId('AppTabBar_Profile_Link');
     await owner.evaluate(a => a.removeAttribute('data-user-id'));
     assert.equal((await history(message(a))).code, 'FORBIDDEN');
     await owner.evaluate(a => a.setAttribute('data-user-id', '20002'));
     assert.equal((await history(message(a))).code, 'FORBIDDEN');
+    assert.equal((await history(mark)).ok, false);
+    assert.equal((await search()).ok, false);
     await owner.evaluate(a => a.setAttribute('data-user-id', '10001'));
+    assert.equal((await search()).items[0].bookmarkStatus, 'unread');
+    assert.equal((await reads()) ?? 0, 0);
+    await button.click();
+    await wb.getByText('已读收藏', { exact: true }).waitFor();
+    assert.equal(await button.count(), 0);
+    assert.equal((await history(mark)).ok, false);
+    assert.equal((await search()).items[0].bookmarkStatus, 'read');
+    assert.equal(await reads(), 1);
+    console.log('PASS workbench: explicit read, no passive count, stale/duplicate/owner checks');
     console.log('PASS real MV3 + IDB: duplicate saves, missing, conflicting and forged owner');
     await wb.getByTestId('xh-wb-nav-insights').click();
     await wb.getByTestId('xh-insights-partition-select').selectOption(a);
     const count = testId('metric-bookmarks_added_count').locator('.xh-insights-metric-value').filter({ hasText: /^1 条$/ });
     await count.waitFor();
+    await testId('metric-rereads_completed_count').locator('.xh-insights-metric-value')
+      .filter({ hasText: /^1 次$/ }).waitFor();
     await wb.getByTestId('xh-insights-partition-select').selectOption(b);
     await wb.getByTestId('xh-insights-error').filter({ hasText: '无法核实当前账号' }).waitFor();
     assert.equal(await count.count(), 0);
@@ -165,6 +202,8 @@ async function exercise(enabled) {
     const cleared = await history(message(a));
     assert.equal(cleared.report.metrics.bookmarks_added_count.summary.total, null);
     assert.equal(cleared.report.insightsEnabled, false);
+    assert.equal(cleared.report.metrics.rereads_completed_count.summary.total, null);
+    assert.equal((await search()).items[0].bookmarkStatus, 'read');
     await wb.getByTestId('xh-insights-total-count').locator('.xh-ext-insights-stat-val').filter({ hasText: /^1$/ }).waitFor();
     console.log('PASS workbench: 7/30 days, 90-day weeks, pause and clear');
   } finally {

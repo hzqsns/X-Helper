@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { assembleExtensionRuntime, assembleLibrary, type LibraryWatchPortLike } from '../../composition/library';
 import type { LibraryWatchServerEvent } from '../../../messaging/registry';
 import type { Binding } from '../../core/storage/bindings';
@@ -19,6 +19,141 @@ function createStubSharedRpc(overrides: Partial<SharedCoreRpcClient> = {}): Shar
     ...overrides,
   };
 }
+
+describe('F06/F08 explicit workbench mark read', () => {
+  const partitionId = 'part_alice_read';
+  const postId = '1234';
+  const nowMs = Date.parse('2026-12-28T12:00:00Z');
+  const context = { type: 'library', viewer: 'alice', sourceTabId: 7, partitionId } as const;
+  const search = { ...context, action: 'search', query: '' } as const;
+  const history = { type: 'insights.history', viewer: 'alice', sourceTabId: 7,
+    command: { op: 'read', partitionId, authorityEpoch: 1, querySeq: 1, windowDays: 30 } } as const;
+
+  async function setup(enabled = true) {
+    const backend = createMemoryExtensionDbBackend();
+    const db = createExtensionIdbProvider(backend);
+    await db.ensurePartition({ partitionId, stableAccountId: '10001', displayHandle: 'alice' });
+    const save = { partitionId, authorityEpoch: 1, mutationId: 'initial', requestCreatedAtMs: nowMs - 10,
+      nowMs: nowMs - 10, trigger: 'manual', post: { postId, authorHandle: 'mori', authorName: 'Mori',
+        publishedDate: '2026-12-27', text: 'Synthetic reading example', externalLinks: [] } } as const;
+    const saved = await db.bookmarkUpsert(save);
+    if (!saved.ok) throw Error(saved.error);
+    const verify = vi.fn(async (): Promise<string | null> => '10001');
+    const activeTab = vi.fn(async () => context.sourceTabId);
+    const rpc = vi.fn<SharedCoreRpcClient['bookmarkUpdateState']>();
+    const runtime = assembleExtensionRuntime({
+      backend, now: () => nowMs, timeZone: () => 'UTC', bindingStore: async () => undefined,
+      activeTabFn: activeTab, verifyInsightsOwner: verify, insightsHistoryExperimentEnabled: enabled,
+      sharedRpc: createStubSharedRpc({ bookmarkUpdateState: rpc }),
+    });
+    const mark = { ...context, action: 'markRead', authorityEpoch: 1, postId, saveId: saved.saveId,
+      expectedStatus: 'unread' } as const;
+    const readCount = async () => {
+      const reply = await runtime.insights.runHistory(history);
+      if (!reply.ok) throw Error(reply.code);
+      return reply.report.metrics.rereads_completed_count?.summary.total;
+    };
+    return { backend, db, save, mark, verify, rpc, runtime, library: runtime.library, readCount };
+  }
+
+  it('never counts opening or retries, changes only the selected generation and invalidates insights once', async () => {
+    const { library, mark, readCount, db, runtime } = await setup();
+    const changed = vi.fn();
+    runtime.attachInsightsWatchPort({ postMessage: changed, disconnect() {}, onDisconnect: { addListener() {} } });
+    expect(await library(search)).toMatchObject({
+      authorityEpoch: 1, items: [{ postId, saveId: mark.saveId, bookmarkStatus: 'unread' }],
+    });
+    expect(await readCount()).toBeNull();
+    const concurrent = await Promise.all([library(mark), library(mark)]);
+    expect(concurrent.filter(reply => reply.ok)).toHaveLength(1);
+    expect((await library(mark)).ok).toBe(false);
+    expect(await db.getBookmark(partitionId, postId)).toMatchObject({ saveId: mark.saveId, status: 'read', updatedRev: 2 });
+    expect((await library(search)).items?.[0]).toMatchObject({ bookmarkStatus: 'read', read: true });
+    expect(changed).toHaveBeenCalledExactlyOnceWith({ type: 'insights.changed' });
+    expect(await readCount()).toBe(1);
+  });
+
+  it('allows explicit state changes when history is paused without turning it back on', async () => {
+    const { runtime, library, mark, db, readCount } = await setup();
+    const paused = await runtime.insights.runHistory({ ...history, command: { ...history.command,
+      op: 'setEnabled', enabled: false, expectedRev: 1, mutationId: 'pause-reading' } });
+    expect(paused.ok).toBe(true);
+    expect((await library(mark)).ok).toBe(true);
+    expect((await db.getBookmark(partitionId, postId))?.status).toBe('read');
+    expect(await readCount()).toBeNull();
+    expect(await runtime.insights.runHistory(history)).toMatchObject({ report: { insightsEnabled: false } });
+  });
+
+  it('rejects an old unread click after archiving and counts an explicit archived-to-read click exactly once', async () => {
+    const { library, mark, db, readCount } = await setup();
+    const archived = { ...mark, expectedStatus: 'archived' } as const;
+    expect((await library(archived)).ok).toBe(false);
+    const target = { partitionId, postId, saveId: mark.saveId, authorityEpoch: 1 };
+    await db.bookmarkUpdateState({ ...target, mutationId: 'archive', requestCreatedAtMs: nowMs - 8,
+      nowMs: nowMs - 8, status: 'archived' });
+    expect((await library(mark)).ok).toBe(false);
+    expect((await library(search)).items?.[0]).toMatchObject({ saveId: mark.saveId, bookmarkStatus: 'archived' });
+    expect(await readCount()).toBeNull();
+    expect((await library(archived)).ok).toBe(true);
+    expect((await library(archived)).ok).toBe(false);
+    expect(await db.getBookmark(partitionId, postId)).toMatchObject({ saveId: mark.saveId, status: 'read', updatedRev: 3 });
+    expect(await readCount()).toBe(1);
+  });
+
+  it('rejects stale epochs, tombstones and clicks that target a superseded save', async () => {
+    const { library, mark, save, db, readCount } = await setup();
+    expect((await library({ ...mark, authorityEpoch: 2 })).ok).toBe(false);
+    const target = { partitionId, postId, saveId: mark.saveId, authorityEpoch: 1 };
+    await db.bookmarkDelete({ ...target, mutationId: 'delete', nowMs: nowMs - 6 });
+    expect((await library(mark)).ok).toBe(false);
+    const restored = await db.bookmarkUpsert({ ...save, mutationId: 'restore', clearTombstone: true,
+      deletedSaveId: mark.saveId, requestCreatedAtMs: nowMs - 3, nowMs: nowMs - 3 });
+    expect(restored.ok).toBe(true);
+    expect((await library(mark)).ok).toBe(false);
+    expect((await db.getBookmark(partitionId, postId))?.status).toBe('unread');
+    expect(await readCount()).toBeNull();
+  });
+
+  it('revalidates live evidence and the stored owner inside the write, including a same-handle switch', async () => {
+    const { library, mark, verify, backend, db } = await setup();
+    verify.mockResolvedValueOnce(null);
+    expect((await library(mark)).ok).toBe(false);
+    verify.mockResolvedValueOnce('20002');
+    expect((await library(search)).items).toBeUndefined();
+    verify.mockResolvedValueOnce('10001').mockResolvedValueOnce('20002');
+    expect((await library(mark)).ok).toBe(false);
+    verify.mockResolvedValueOnce('10001').mockImplementationOnce(async () => {
+      await backend.transact(s => {
+        s.ledgers.set(partitionId, { ...s.ledgers.get(partitionId)!, stableAccountId: '20002' });
+      });
+      return '10001';
+    });
+    expect((await library(mark)).ok).toBe(false);
+    expect((await db.getBookmark(partitionId, postId))?.status).toBe('unread');
+    expect(await backend.read(s => s.insightsAcceptance?.size ?? 0)).toBe(0);
+  });
+
+  it('does not route a frozen or switched partition into Shared Core or write the sealed copy', async () => {
+    const { library, mark, db, rpc } = await setup();
+    const migration = { partitionId, migrationId: 'migration-read' };
+    expect((await db.freezeForForwardMigration(migration)).ok).toBe(true);
+    expect((await library(mark)).ok).toBe(false);
+    expect((await db.confirmForwardMigrationCommitted({ ...migration, newAuthorityEpoch: 2 })).ok).toBe(true);
+    expect((await library({ ...mark, authorityEpoch: 2 })).ok).toBe(false);
+    expect((await db.getBookmark(partitionId, postId))?.status).toBe('unread');
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it('hides the action and rejects direct requests with the acceptance gate disabled', async () => {
+    const { library, mark, verify, db } = await setup(false);
+    const result = await library(search);
+    expect(result.authorityEpoch).toBeUndefined();
+    expect(result.items?.[0]?.saveId).toBeUndefined();
+    expect((await library(mark)).ok).toBe(false);
+    expect(verify).not.toHaveBeenCalled();
+    expect((await db.getBookmark(partitionId, postId))?.status).toBe('unread');
+  });
+});
 
 describe('extension library composition (P1-01 & P1-02)', () => {
   it('returns explicit createdPartitionId when adding a second same-handle partition and never falls back on offline shared partition', async () => {

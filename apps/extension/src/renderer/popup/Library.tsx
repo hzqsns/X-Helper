@@ -3,6 +3,8 @@ import { formatPartitionShortCode } from '@xh/domain';
 import type { ForwardMigrationPreview, LibraryReply, LibraryRequest } from '../../messaging/registry';
 import { libraryRequest, subscribeLibraryPartitionWatch } from '../runtime/popup';
 
+declare const __XH_TEST__: boolean;
+
 export interface LibraryProps {
   viewer: string;
   sourceTabId?: number;
@@ -32,6 +34,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
 
   const searchSeqRef = useRef(0);
   const manualOpSeqRef = useRef(0);
+  const pendingMarkReadRef = useRef<number | null>(null);
   const lastSearchRevisionRef = useRef<number | null>(null);
   const committedSearchRef = useRef(committedSearch);
   committedSearchRef.current = committedSearch;
@@ -110,7 +113,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
   }, [mode]);
 
   async function run(
-    action: LibraryRequest['action'],
+    action: Exclude<LibraryRequest['action'], 'markRead'>,
     explicitPartitionId?: string,
     confirmMigration?: boolean,
   ) {
@@ -168,7 +171,8 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         sourceTabId,
       });
 
-      if (liveViewerRef.current !== opViewer) {
+      if (liveViewerRef.current !== opViewer || liveSourceTabIdRef.current !== sourceTabId ||
+          myManualSeq !== manualOpSeqRef.current) {
         return;
       }
       if (targetId && reply.missingRecallBaseCapability) {
@@ -271,7 +275,8 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         );
       }
     } catch {
-      if (liveViewerRef.current === opViewer && (action !== 'search' || mySearchSeq === searchSeqRef.current)) {
+      if (myManualSeq === manualOpSeqRef.current && liveViewerRef.current === opViewer &&
+          liveSourceTabIdRef.current === sourceTabId && (action !== 'search' || mySearchSeq === searchSeqRef.current)) {
         setResult({ ok: false, message: '连接中断，请刷新页面并核对进度' });
       }
     } finally {
@@ -304,12 +309,53 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
     setResult(undefined);
     setSelectedPostId(null);
     if (viewer) void run('list');
-  }, [viewer, clearActiveSearchWatch]);
+    return () => { manualOpSeqRef.current += 1; };
+  }, [viewer, sourceTabId, clearActiveSearchWatch]);
 
   const allPartitionIds = partitions?.map(p => p.partitionId) ?? [];
   const currentPart = partitions?.find(p => p.partitionId === id);
   const items = result?.items ?? [];
   const activeItem = items.find(i => i.postId === selectedPostId) ?? items[0] ?? null;
+  const expectedStatus = activeItem?.bookmarkStatus;
+  const canMarkRead = typeof __XH_TEST__ !== 'undefined' && __XH_TEST__ && currentPart?.mode === 'EXT_IDB' &&
+    sourceTabId !== undefined && (expectedStatus === 'unread' || expectedStatus === 'archived') &&
+    Boolean(activeItem?.saveId && result?.authorityEpoch);
+
+  async function markRead() {
+    const search = committedSearchRef.current;
+    if (!canMarkRead || busy || pendingMarkReadRef.current === manualOpSeqRef.current ||
+        !search || search.partitionId !== id || search.viewer !== viewer ||
+        sourceTabId === undefined || !result?.authorityEpoch || !activeItem?.saveId) return;
+    const seq = ++manualOpSeqRef.current;
+    pendingMarkReadRef.current = seq;
+    const current = () => seq === manualOpSeqRef.current && search === committedSearchRef.current &&
+      liveIdRef.current === id && liveViewerRef.current === viewer && liveSourceTabIdRef.current === sourceTabId;
+    const context = { type: 'library' as const, viewer, sourceTabId, partitionId: id };
+    setBusy(true);
+    let confirmed = false;
+    try {
+      const reply = await libraryRequest({
+        ...context, action: 'markRead', authorityEpoch: result.authorityEpoch,
+        postId: activeItem.postId, saveId: activeItem.saveId, expectedStatus,
+      });
+      if (!current()) return;
+      if (!reply.ok) {
+        setResult(reply);
+        return;
+      }
+      confirmed = true;
+      // Refresh the submitted query and keep the selected post, even if the user edited the search box.
+      const updated = await libraryRequest({ ...context, action: 'search', query: search.query });
+      if (current()) setResult(updated);
+    } catch {
+      if (current()) setResult({ ok: false, message: confirmed
+        ? '已标为已读，列表刷新失败，请重新搜索核对'
+        : '已读状态待核对，请重新搜索确认' });
+    } finally {
+      if (pendingMarkReadRef.current === seq) pendingMarkReadRef.current = null;
+      if (seq === manualOpSeqRef.current) setBusy(false);
+    }
+  }
 
   const shouldWatchSharedPartition =
     mode === 'bookmarks' &&
@@ -680,7 +726,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
 
         <div style={{ flex: 1, overflowY: 'auto', padding: '8px' }}>
           {items.length === 0 ? (
-            <div style={{ padding: '32px 14px', textAlign: 'center', fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
+            <div role={result?.ok === false ? 'alert' : undefined} style={{ padding: '32px 14px', textAlign: 'center', fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
               {result?.message || (id ? '输入关键词或直接点击「搜索」浏览已保存帖子' : '请先选择或初始化当前账号资料库')}
             </div>
           ) : (
@@ -732,6 +778,12 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                       ? '未读收藏'
                       : '本地记录'}
               </span>
+              {canMarkRead && (
+                <button type="button" className="xh-ext-btn xh-ext-btn-sm" data-testid="xh-library-mark-read"
+                  disabled={busy} onClick={() => void markRead()}>
+                  标为已读
+                </button>
+              )}
               {activeItem.postUrl && (
                 <a
                   href={activeItem.postUrl}

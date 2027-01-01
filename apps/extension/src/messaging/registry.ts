@@ -123,6 +123,7 @@ export const actions = [
   'reverse',
   'search',
   'save',
+  'markRead',
   'reconcile',
   'media',
   'cancelMigration',
@@ -149,9 +150,8 @@ export interface ForwardMigrationPreview {
   inFlight: boolean;
 }
 
-export interface LibraryRequest {
+export type LibraryRequest = {
   type: 'library';
-  action: typeof actions[number];
   viewer: string;
   partitionId?: string;
   profileLabel?: string;
@@ -159,7 +159,18 @@ export interface LibraryRequest {
   expectedPostId?: string;
   confirmMigration?: boolean;
   sourceTabId?: number;
-}
+} & (
+  | { action: Exclude<typeof actions[number], 'markRead'> }
+  | {
+      action: 'markRead';
+      sourceTabId: number;
+      partitionId: string;
+      authorityEpoch: number;
+      postId: string;
+      saveId: string;
+      expectedStatus: 'unread' | 'archived';
+    }
+);
 export interface LibraryReply {
   ok: boolean;
   message: string;
@@ -172,6 +183,7 @@ export interface LibraryReply {
   missingRecallBaseCapability?: boolean;
   migrationPreview?: ForwardMigrationPreview;
   partitionRevision?: number;
+  authorityEpoch?: number;
   pendingMedia?: number; failedMedia?: string[]; canCancel?: boolean;
   partitions?: {
     partitionId: string;
@@ -185,6 +197,7 @@ export interface LibraryReply {
   items?: {
     text: string;
     postId: string;
+    saveId?: string;
     read: boolean;
     bookmarkStatus?: 'unread' | 'read' | 'archived';
     authorHandle?: string;
@@ -197,9 +210,21 @@ export function isValidOptionalTabId(value: unknown): value is number | undefine
   return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
 }
 
+const MARK_READ_KEYS = new Set([
+  'type', 'action', 'viewer', 'sourceTabId', 'partitionId', 'authorityEpoch', 'postId', 'saveId', 'expectedStatus',
+]);
+
 export function validLibraryMessage(value: unknown): value is LibraryRequest {
   if (!value || typeof value !== 'object') return false;
   const p = value as Partial<LibraryRequest>;
+  if (p.action === 'markRead') {
+    return hasOnlyAllowedPlainKeys(value, MARK_READ_KEYS) &&
+      p.type === 'library' && typeof p.viewer === 'string' && /^[a-z0-9_]{1,15}$/.test(p.viewer) &&
+      p.sourceTabId !== undefined && isValidOptionalTabId(p.sourceTabId) &&
+      isValidPartitionId(p.partitionId) && isPositiveSafeInteger(p.authorityEpoch) &&
+      (p.expectedStatus === 'unread' || p.expectedStatus === 'archived') &&
+      isValidPostId(p.postId) && typeof p.saveId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(p.saveId);
+  }
   return p.type === 'library' && typeof p.viewer === 'string' && p.viewer.length <= 15 &&
     !!p.action && actions.includes(p.action) &&
     (p.partitionId === undefined || typeof p.partitionId === 'string' && p.partitionId.length <= 45) &&

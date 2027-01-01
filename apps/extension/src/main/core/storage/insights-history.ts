@@ -430,7 +430,7 @@ function matchesBoundOwner(ledger: AuthorityLedgerRecord, accountId?: string): b
     (!ledger.recall?.ownerAccountId || ledger.recall.ownerAccountId === accountId);
 }
 
-function checkLedgerAndViewerGate(
+export function checkLedgerAndViewerGate(
   ledger: AuthorityLedgerRecord | null | undefined,
   partitionId: string,
   expectedAuthorityEpoch: number,

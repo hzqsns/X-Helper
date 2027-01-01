@@ -87,6 +87,22 @@ describe('extension privileged UI sender allowlist & content sender validation',
     expect(validLibraryMessage({ type: 'library', action: 'list', viewer: 'mori', sourceTabId: 1.5 })).toBe(false);
   });
 
+  it('accepts only explicit markRead targets and never accepts identity evidence or counters from the UI', () => {
+    const valid = { type: 'library', action: 'markRead', viewer: 'alice', sourceTabId: 12,
+      partitionId: 'part_alice', authorityEpoch: 2, postId: '10001', saveId: 'save-123', expectedStatus: 'unread' };
+    expect(validLibraryMessage(valid)).toBe(true);
+    expect(validLibraryMessage({ ...valid, expectedStatus: 'archived' })).toBe(true);
+    for (const extra of [
+      { expectedStatus: undefined }, { expectedStatus: 'read' }, { expectedStatus: 'other' },
+      { sourceTabId: undefined }, { sourceTabId: -1 }, { viewer: 'Alice' }, { authorityEpoch: 0 },
+      { authorityEpoch: 1.5 }, { partitionId: 'alice' }, { postId: '' }, { saveId: '' }, { saveId: 'a:b' },
+      { expectedPostId: '10002' }, { mutationId: 'spoofed' }, { status: 'read' }, { verifiedAccountId: '10001' },
+      { deltas: { rereads_completed_count: 20 } },
+    ]) {
+      expect(validLibraryMessage({ ...valid, ...extra })).toBe(false);
+    }
+  });
+
   it('validates ref.sendToDesktop messages strictly against route, partitionId, and displayed post bounds', () => {
     const validMsg = {
       type: 'ref.sendToDesktop',
@@ -771,9 +787,12 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
 
     const runHistorySpy = vi.fn(async () => ({ ok: true as const, report: cleaned! }));
     const listSpy = vi.fn(async () => ({ ok: true as const, partitions: [] }));
+    const librarySpy = vi.fn(async () => ({ ok: true, message: 'ok' }));
+    const markRead = { type: 'library', action: 'markRead', viewer: 'alice', sourceTabId: 12,
+      partitionId: 'part_01alice', authorityEpoch: 1, postId: '1234', saveId: 'save_1234', expectedStatus: 'unread' };
 
     const makeStubRuntime = () => ({
-      library: vi.fn(),
+      library: librarySpy,
       insights: {
         listPartitions: listSpy,
         readBookmarkRates: vi.fn(),
@@ -815,6 +834,9 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
     listener!(validWireMsg, wbSender, disabledReply);
     expect(disabledReply).toHaveBeenCalledWith({ ok: false, code: 'UNAVAILABLE' });
     expect(runHistorySpy).not.toHaveBeenCalled();
+    listener!(markRead, wbSender, disabledReply);
+    expect(disabledReply).toHaveBeenLastCalledWith(expect.objectContaining({ ok: false }));
+    expect(librarySpy).not.toHaveBeenCalled();
 
     const listReply = vi.fn();
     expect(
@@ -825,6 +847,15 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
 
     // 2. Experimental slice enabled: blocks popup, iframe, content script, and arbitrary `insights.accumulate`
     registerMessages(makeStubRuntime);
+    for (const invalid of [
+      { ...wbSender, url: resolveUrl('popup.html') }, { ...wbSender, frameId: 1 },
+      { ...wbSender, frameId: undefined }, { ...wbSender, url: 'https://x.com/home' },
+    ]) {
+      listener!(markRead, invalid, vi.fn());
+    }
+    expect(librarySpy).not.toHaveBeenCalled();
+    expect(listener!(markRead, wbSender, vi.fn())).toBe(true);
+    expect(librarySpy).toHaveBeenCalledExactlyOnceWith(markRead);
 
     const popupHistReply = vi.fn();
     listener!(

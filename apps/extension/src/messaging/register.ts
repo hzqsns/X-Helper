@@ -456,6 +456,11 @@ export function registerMessages(
         reply({ ok: false, message: '请求参数无效' });
         return;
       }
+      if (message.action === 'markRead' && (!isHistoryEnabled ||
+          !isTrustedWorkbenchTopFrameSender(sender, chrome.runtime.id, page => chrome.runtime.getURL(page)))) {
+        reply({ ok: false, message: '此处不可标为已读' });
+        return;
+      }
       void getRuntime().library(message).then(reply);
       return true;
     }
