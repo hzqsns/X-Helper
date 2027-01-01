@@ -34,6 +34,8 @@ function checkImport(file, spec) {
     if (!spec.startsWith('.') && !(workspace.endsWith('domain') && spec === '@xh/contracts')) fail('impure');
   }
   if (workspace === 'packages/data-service' && (spec === 'electron' || spec.startsWith('react'))) fail('host');
+  if (workspace === 'packages/ui' && !spec.startsWith('.') &&
+      !/^(react|react-dom|@xh\/(contracts|domain|ui))(\/|$)/.test(spec)) fail('shared UI must use host ports');
   if (spec === 'node:sqlite' && !file.startsWith('packages/data-service/engine/')) fail('SQLite outside engine');
   if (file.includes('/native-host/') && !(isBuiltin(spec) || spec === '@xh/data-service/protocol' || target.includes('/native-host/'))) fail('host bridge');
   if ((file.includes('/renderer/') || workspace === 'apps/extension') &&
@@ -71,7 +73,8 @@ for (const file of files) {
       ts.isCallExpression(n) && ['Date.now', 'Math.random', 'crypto.randomUUID'].includes(n.expression.getText(ast)) ||
       ts.isNewExpression(n) && n.expression.getText(ast) === 'Date' && !n.arguments?.length
     )) errors.push(file + ' must inject time and randomness');
-    if (file.startsWith('apps/desktop/src/renderer/') && file !== 'apps/desktop/src/renderer/runtime/bridge.ts' &&
+    if ((file.startsWith('packages/ui/') || file.startsWith('apps/desktop/src/renderer/')) &&
+        file !== 'apps/desktop/src/renderer/runtime/bridge.ts' &&
         ((ts.isIdentifier(n) || ts.isStringLiteral(n)) && n.text === 'xhelperDesktop')) {
       errors.push(file + ' must use runtime/bridge');
     }

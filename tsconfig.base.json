@@ -52,6 +52,9 @@
       "@xh/ui/tokens.css": [
         "./packages/ui/styles/tokens.css"
       ],
+      "@xh/ui/recall": [
+        "./packages/ui/recall/index.ts"
+      ],
       "@desktop/*": [
         "./apps/desktop/src/*"
       ],

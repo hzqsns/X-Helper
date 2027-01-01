@@ -12,7 +12,7 @@ export default [
     rules: {
       'no-restricted-globals': ['error', ...(['domain', 'contracts'].includes(name)
         ? ['process', 'document', 'window', 'chrome', 'browser', 'indexedDB', 'fetch', 'crypto', 'setTimeout']
-        : name === 'entrypoints' ? ['process', 'indexedDB'] : name.endsWith('-renderer') ? ['process', 'indexedDB'] : ['document', 'window'])],
+        : name === 'entrypoints' ? ['process', 'indexedDB'] : name === 'ui' ? ['process', 'chrome', 'browser', 'indexedDB'] : name.endsWith('-renderer') ? ['process', 'indexedDB'] : ['document', 'window'])],
     },
   })),
   {
