@@ -17,6 +17,7 @@
     "test:linked": "node tests/e2e/linked.mjs",
     "test:recall": "node tests/e2e/recall-storage.mjs && node tests/e2e/recall.mjs",
     "test:idb": "node tests/e2e/indexeddb.mjs",
+    "test:insights-history": "node tests/e2e/insights-history.mjs",
     "test:extension": "node tests/e2e/extension.mjs",
     "test:desktop": "esbuild tests/fixtures/demo.ts --format=esm --outfile=test-results/demo.mjs && node tests/e2e/desktop-e2e.mjs",
     "test:shared-core": "node tests/e2e/shared-core-e2e.mjs",
