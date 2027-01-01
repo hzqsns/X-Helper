@@ -1145,7 +1145,7 @@ export function HistoryDashboard({
               data-testid="xh-history-unconnected-note"
             >
               <span>
-                目前只统计新增收藏和标记已读的次数。暂未接入
+                新增收藏按保存成功计数。已读次数仅统计明确标记为已读的操作，打开帖子不计入。暂未接入
                 {UNCONNECTED_CAPABILITY_LABELS.join('、')}。
               </span>
             </footer>

@@ -1,11 +1,14 @@
 import type { DiagnosticSummary } from '../content/diagnostics';
-import { handleOf } from '@xh/domain';
+import { handleOf, type HistoryReply } from '@xh/domain';
 import {
   INSIGHTS_IDB_BROADCAST_CHANNEL,
   INSIGHTS_WATCH_PORT_NAME,
   LIBRARY_WATCH_PORT_NAME,
+  normalizeHistoryWireReply,
+  validInsightsHistoryMessage,
   type InsightsBookmarkRatesReply,
   type InsightsBookmarkRatesRequest,
+  type InsightsHistoryRequest,
   type InsightsListPartitionsReply,
   type InsightsListPartitionsRequest,
   type LibraryReply,
@@ -15,6 +18,8 @@ import {
   type SaveRequest,
   type SaveResult,
 } from '../../messaging/registry';
+
+declare const __XH_TEST__: boolean;
 
 export interface XPageContext {
   viewer: string;
@@ -221,6 +226,22 @@ export function readBookmarkInsights(
   input: InsightsBookmarkRatesRequest,
 ): Promise<InsightsBookmarkRatesReply> {
   return chrome.runtime.sendMessage(input);
+}
+
+export function runInsightsHistoryRequest(
+  input: InsightsHistoryRequest,
+  options?: { readonly historyExperimentEnabled?: boolean },
+): Promise<HistoryReply> {
+  if (typeof __XH_TEST__ === 'undefined' || !__XH_TEST__ || options?.historyExperimentEnabled === false) {
+    return Promise.resolve({ ok: false, code: 'UNAVAILABLE' });
+  }
+  if (!validInsightsHistoryMessage(input)) {
+    return Promise.resolve({ ok: false, code: 'INVALID_INPUT' });
+  }
+  return chrome.runtime.sendMessage(input).then(
+    (raw: unknown): HistoryReply => normalizeHistoryWireReply(raw, input.command),
+    (): HistoryReply => ({ ok: false, code: 'UNAVAILABLE' }),
+  );
 }
 
 /**

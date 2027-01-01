@@ -4,23 +4,52 @@ import {
   type AuthorityMode,
   type StoredBookmarkRecord,
 } from '@xh/contracts';
-import { computeFixed30DayBookmarkRates, handleOf } from '@xh/domain';
 import {
+  computeFixed30DayBookmarkRates,
+  handleOf,
+  validateInsightsTimeZone,
+  type HistoryCommand,
+  type HistoryReply,
+} from '@xh/domain';
+import {
+  isInsightsHistoryErrorCode,
+  sanitizeHistoryReportPayload,
   validInsightsBookmarkRatesMessage,
+  validInsightsHistoryMessage,
   validInsightsListPartitionsMessage,
   type InsightsBookmarkRatesReply,
   type InsightsBookmarkRatesRequest,
+  type InsightsHistoryErrorCode,
+  type InsightsHistoryRequest,
   type InsightsListPartitionsReply,
   type InsightsListPartitionsRequest,
   type InsightsPartitionOption,
 } from '../../../messaging/registry';
+import { runInsightsHistory } from '../../core/storage/insights-history';
 import type { ExtensionDbBackend } from '../../core/storage/repositories';
+
+declare const __XH_TEST__: boolean;
+
+export type RunInsightsHistoryFn = (
+  backend: ExtensionDbBackend,
+  command: HistoryCommand,
+  context: {
+    viewer: string;
+    verifiedAccountId?: string;
+    nowMs: number;
+    timeZone: string;
+  },
+) => Promise<HistoryReply>;
 
 export interface ExtensionInsightsDeps {
   readonly backend: ExtensionDbBackend;
   readonly activeTabFn: (viewer: string, explicitTabId?: number) => Promise<number>;
   readonly now: () => number;
   readonly timeZone: () => string;
+  readonly verifyOwner?: (viewer: string, tabId: number) => Promise<string | null>;
+  readonly runInsightsHistoryFn?: RunInsightsHistoryFn;
+  readonly onHistoryMutated?: (partitionId: string) => void;
+  readonly historyExperimentEnabled?: boolean;
 }
 
 export interface ExtensionInsightsService {
@@ -30,6 +59,9 @@ export interface ExtensionInsightsService {
   readonly readBookmarkRates: (
     input: InsightsBookmarkRatesRequest,
   ) => Promise<InsightsBookmarkRatesReply>;
+  readonly runHistory: (
+    input: InsightsHistoryRequest | unknown,
+  ) => Promise<HistoryReply>;
 }
 
 const DESKTOP_SHARED_INSIGHTS_MESSAGE = '请在桌面工作台查看';
@@ -129,9 +161,70 @@ function mapStorageError(error: unknown, querySeq?: number): {
   };
 }
 
+function checkHistoryLedgerGate(
+  ledger: AuthorityLedgerRecord | undefined | null,
+  viewer: string,
+  expectedAuthorityEpoch: number,
+): InsightsHistoryErrorCode | null {
+  if (!ledger || ledger.displayHandle !== viewer) {
+    return 'FORBIDDEN';
+  }
+  if (!isKnownAuthorityMode(ledger.mode) || !isPositiveSafeInt(ledger.authorityEpoch)) {
+    return 'STORAGE_ERROR';
+  }
+  if (ledger.migrationPhase !== 'IDLE') {
+    return 'MIGRATION_FROZEN';
+  }
+  if (ledger.mode === 'SHARED_SQLITE') {
+    return 'SHARED_DESKTOP_ONLY';
+  }
+  if (ledger.authorityEpoch !== expectedAuthorityEpoch) {
+    return 'EPOCH_MISMATCH';
+  }
+  return null;
+}
+
+function mapHistoryErrorCode(rawCode: unknown): InsightsHistoryErrorCode {
+  if (isInsightsHistoryErrorCode(rawCode)) {
+    return rawCode;
+  }
+  switch (rawCode) {
+    case 'INSIGHTS_REV_CONFLICT':
+    case 'STALE_INSIGHTS_REV':
+      return 'REV_CONFLICT';
+    case 'FROZEN_SEALED_BACKUP':
+    case 'UNMIGRATED_PARTITION':
+      return 'SHARED_DESKTOP_ONLY';
+    case 'PARTITION_MISMATCH':
+    case 'ACCOUNT_ID_CONFLICT':
+    case 'UNPAIRED':
+    case 'UNBOUND_PARTITION':
+    case 'CONFIRMATION_REQUIRED':
+      return 'FORBIDDEN';
+    case 'STALE_CONTEXT_VERSION':
+    case 'HANDLE_SESSION_EXPIRED':
+    case 'IDENTITY_UNCERTAIN':
+      return 'STALE_CONTEXT';
+    case 'INVALID_WINDOW_DAYS':
+    case 'INVALID_MUTATION_ID':
+    case 'MUTATION_ID_CONFLICT':
+    case 'INVALID_PAYLOAD_SHAPE':
+    case 'FORBIDDEN_CONTENT_FIELD':
+    case 'UNKNOWN_METRIC_CODE':
+      return 'INVALID_INPUT';
+    case 'CORE_UNAVAILABLE':
+      return 'UNAVAILABLE';
+    default:
+      return 'STORAGE_ERROR';
+  }
+}
+
 export function createExtensionInsightsService(
   deps: ExtensionInsightsDeps,
 ): ExtensionInsightsService {
+  const isHistoryEnabled = typeof __XH_TEST__ !== 'undefined' && __XH_TEST__ && (deps.historyExperimentEnabled ?? true);
+  const runHistoryStorage: RunInsightsHistoryFn =
+    deps.runInsightsHistoryFn ?? runInsightsHistory;
   async function listPartitions(
     input: InsightsListPartitionsRequest,
   ): Promise<InsightsListPartitionsReply> {
@@ -377,8 +470,158 @@ export function createExtensionInsightsService(
     }
   }
 
+  async function runHistory(input: InsightsHistoryRequest | unknown): Promise<HistoryReply> {
+    if (!isHistoryEnabled) {
+      return { ok: false, code: 'UNAVAILABLE' };
+    }
+    if (!validInsightsHistoryMessage(input)) {
+      return { ok: false, code: 'INVALID_INPUT' };
+    }
+    const cleanViewer = handleOf(input.viewer);
+    if (!cleanViewer || cleanViewer !== input.viewer) {
+      return { ok: false, code: 'INVALID_INPUT' };
+    }
+
+    const initialTabId = await verifyLiveTabId(deps.activeTabFn, cleanViewer, input.sourceTabId);
+    if (initialTabId === null) {
+      return { ok: false, code: 'STALE_CONTEXT' };
+    }
+
+    const rawPartitionId = input.command.partitionId;
+    const trimmedPartitionId = rawPartitionId.trim();
+    if (!trimmedPartitionId) {
+      return { ok: false, code: 'PARTITION_REQUIRED' };
+    }
+    if (trimmedPartitionId !== rawPartitionId || !isValidPartitionId(trimmedPartitionId)) {
+      return { ok: false, code: 'INVALID_PARTITION' };
+    }
+
+    let resolvedTimeZone: string;
+    let resolvedNowMs: number;
+    try {
+      resolvedTimeZone = deps.timeZone();
+      resolvedNowMs = deps.now();
+    } catch {
+      return { ok: false, code: 'INVALID_TIME_ZONE' };
+    }
+    if (!validateInsightsTimeZone(resolvedTimeZone).ok) {
+      return { ok: false, code: 'INVALID_TIME_ZONE' };
+    }
+    if (
+      typeof resolvedNowMs !== 'number' ||
+      !Number.isSafeInteger(resolvedNowMs) ||
+      resolvedNowMs < 0
+    ) {
+      return { ok: false, code: 'STORAGE_ERROR' };
+    }
+
+    try {
+      const preLedger = await deps.backend.read(
+        state => state.ledgers.get(trimmedPartitionId) ?? null,
+        { partitionId: trimmedPartitionId, tables: ['ledgers'] },
+      );
+      const preGate = checkHistoryLedgerGate(
+        preLedger,
+        cleanViewer,
+        input.command.authorityEpoch,
+      );
+      if (preGate) {
+        return { ok: false, code: preGate };
+      }
+      const lockedEpoch = preLedger!.authorityEpoch;
+
+      if (input.command.op !== 'read') {
+        const preMutTabId = await verifyLiveTabId(deps.activeTabFn, cleanViewer, initialTabId);
+        if (preMutTabId !== initialTabId) {
+          return { ok: false, code: 'STALE_CONTEXT' };
+        }
+      }
+
+      const cleanCommand: HistoryCommand =
+        input.command.op === 'read'
+          ? {
+              partitionId: trimmedPartitionId,
+              authorityEpoch: lockedEpoch,
+              querySeq: input.command.querySeq,
+              windowDays: input.command.windowDays,
+              op: 'read',
+            }
+          : input.command.op === 'setEnabled'
+            ? {
+                partitionId: trimmedPartitionId,
+                authorityEpoch: lockedEpoch,
+                querySeq: input.command.querySeq,
+                windowDays: input.command.windowDays,
+                op: 'setEnabled',
+                expectedRev: input.command.expectedRev!,
+                enabled: input.command.enabled!,
+                mutationId: input.command.mutationId!,
+              }
+            : {
+                partitionId: trimmedPartitionId,
+                authorityEpoch: lockedEpoch,
+                querySeq: input.command.querySeq,
+                windowDays: input.command.windowDays,
+                op: 'clear',
+                expectedRev: input.command.expectedRev!,
+                mutationId: input.command.mutationId!,
+              };
+
+      const verifiedAccountId = await deps.verifyOwner?.(cleanViewer, initialTabId);
+      if (!verifiedAccountId || verifiedAccountId !== preLedger?.stableAccountId) {
+        return { ok: false, code: 'FORBIDDEN' };
+      }
+      const rawReply = await runHistoryStorage(deps.backend, cleanCommand, {
+        verifiedAccountId,
+        viewer: cleanViewer,
+        nowMs: resolvedNowMs,
+        timeZone: resolvedTimeZone,
+      });
+
+      if (!rawReply || typeof rawReply !== 'object') {
+        return { ok: false, code: 'STORAGE_ERROR' };
+      }
+
+      if (rawReply.ok && cleanCommand.op !== 'read') {
+        deps.onHistoryMutated?.(trimmedPartitionId);
+      }
+
+      const postLedger = await deps.backend.read(
+        state => state.ledgers.get(trimmedPartitionId) ?? null,
+        { partitionId: trimmedPartitionId, tables: ['ledgers'] },
+      );
+      const postGate = checkHistoryLedgerGate(postLedger, cleanViewer, lockedEpoch);
+
+      const finalTabId = await verifyLiveTabId(deps.activeTabFn, cleanViewer, initialTabId);
+      if (finalTabId !== initialTabId) {
+        return { ok: false, code: 'STALE_CONTEXT' };
+      }
+      if (postGate) {
+        return { ok: false, code: postGate };
+      }
+
+      if (postLedger?.stableAccountId !== verifiedAccountId ||
+          await deps.verifyOwner?.(cleanViewer, initialTabId) !== verifiedAccountId) {
+        return { ok: false, code: 'STALE_CONTEXT' };
+      }
+      if (!rawReply.ok) {
+        return { ok: false, code: mapHistoryErrorCode(rawReply.code) };
+      }
+
+      const cleanReport = sanitizeHistoryReportPayload(rawReply.report, cleanCommand);
+      if (!cleanReport) {
+        return { ok: false, code: 'STORAGE_ERROR' };
+      }
+
+      return { ok: true, report: cleanReport };
+    } catch {
+      return { ok: false, code: 'STORAGE_ERROR' };
+    }
+  }
+
   return {
     listPartitions,
     readBookmarkRates,
+    runHistory,
   };
 }

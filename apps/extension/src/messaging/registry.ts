@@ -15,6 +15,13 @@ import {
   type StoredTimelineRecord,
 } from '@xh/contracts';
 import type { Settings } from '@xh/domain/filtering';
+import {
+  isValidInsightsMutationId,
+  isValidInsightsWindowDays,
+  type HistoryCommand,
+  type HistoryReply,
+  type HistoryReport,
+} from '@xh/domain';
 
 export type SaveRequest = {
   type: 'filter.save';
@@ -336,6 +343,40 @@ export type InsightsErrorCode =
   | 'INVALID_TIME_ZONE'
   | 'STORAGE_ERROR';
 
+export const INSIGHTS_HISTORY_ERROR_CODES = [
+  'INVALID_INPUT',
+  'PARTITION_REQUIRED',
+  'INVALID_PARTITION',
+  'STALE_CONTEXT',
+  'FORBIDDEN',
+  'EPOCH_MISMATCH',
+  'MIGRATION_FROZEN',
+  'SHARED_DESKTOP_ONLY',
+  'INVALID_TIME_ZONE',
+  'STORAGE_ERROR',
+  'REV_CONFLICT',
+  'UNAVAILABLE',
+] as const;
+
+export type InsightsHistoryErrorCode = (typeof INSIGHTS_HISTORY_ERROR_CODES)[number];
+
+export interface InsightsHistoryRequest {
+  readonly type: 'insights.history';
+  readonly viewer: string;
+  readonly sourceTabId?: number;
+  readonly command: HistoryCommand;
+}
+
+export type InsightsHistoryReply =
+  | {
+      readonly ok: true;
+      readonly report: HistoryReport;
+    }
+  | {
+      readonly ok: false;
+      readonly code: InsightsHistoryErrorCode;
+    };
+
 export interface InsightsListPartitionsRequest {
   readonly type: 'insights.listPartitions';
   readonly viewer: string;
@@ -407,6 +448,35 @@ const ALLOWED_READ_RATES_KEYS = new Set([
   'expectedAuthorityEpoch',
   'sourceTabId',
 ]);
+const ALLOWED_INSIGHTS_HISTORY_KEYS = new Set(['type', 'viewer', 'sourceTabId', 'command']);
+const ALLOWED_HISTORY_COMMAND_KEYS = new Set([
+  'partitionId',
+  'authorityEpoch',
+  'querySeq',
+  'windowDays',
+  'op',
+  'expectedRev',
+  'enabled',
+  'mutationId',
+]);
+const ALLOWED_HISTORY_REPORT_KEYS = new Set([
+  'partitionId',
+  'authorityEpoch',
+  'querySeq',
+  'insightsEnabled',
+  'insightsRev',
+  'insightsTimeZone',
+  'windowDays',
+  'metrics',
+  'searchZeroResultRate',
+]);
+const ALLOWED_HISTORY_SLICE_METRICS = new Set([
+  'bookmarks_added_count',
+  'rereads_completed_count',
+]);
+const INSIGHTS_HISTORY_ERROR_CODE_SET: ReadonlySet<string> = new Set(
+  INSIGHTS_HISTORY_ERROR_CODES,
+);
 
 function hasOnlyAllowedPlainKeys(
   value: unknown,
@@ -449,6 +519,145 @@ export function validInsightsBookmarkRatesMessage(
     (p.expectedAuthorityEpoch === undefined || isPositiveSafeInteger(p.expectedAuthorityEpoch)) &&
     isValidOptionalTabId(p.sourceTabId)
   );
+}
+
+export function isInsightsHistoryErrorCode(value: unknown): value is InsightsHistoryErrorCode {
+  return typeof value === 'string' && INSIGHTS_HISTORY_ERROR_CODE_SET.has(value);
+}
+
+export function validHistoryCommand(value: unknown): value is HistoryCommand {
+  if (!hasOnlyAllowedPlainKeys(value, ALLOWED_HISTORY_COMMAND_KEYS)) return false;
+  const p = value as Partial<HistoryCommand>;
+  if (
+    typeof p.partitionId !== 'string' ||
+    p.partitionId.length > 64 ||
+    hasControlCharsInString(p.partitionId)
+  ) {
+    return false;
+  }
+  if (!isPositiveSafeInteger(p.authorityEpoch) || !isPositiveSafeInteger(p.querySeq)) {
+    return false;
+  }
+  if (!isValidInsightsWindowDays(p.windowDays)) {
+    return false;
+  }
+  if (p.op === 'read') {
+    return p.expectedRev === undefined && p.enabled === undefined && p.mutationId === undefined;
+  }
+  if (p.op === 'setEnabled') {
+    return (
+      isPositiveSafeInteger(p.expectedRev) &&
+      typeof p.enabled === 'boolean' &&
+      isValidInsightsMutationId(p.mutationId)
+    );
+  }
+  if (p.op === 'clear') {
+    return (
+      isPositiveSafeInteger(p.expectedRev) &&
+      p.enabled === undefined &&
+      isValidInsightsMutationId(p.mutationId)
+    );
+  }
+  return false;
+}
+
+export function validInsightsHistoryMessage(value: unknown): value is InsightsHistoryRequest {
+  if (!hasOnlyAllowedPlainKeys(value, ALLOWED_INSIGHTS_HISTORY_KEYS)) return false;
+  const p = value as Partial<InsightsHistoryRequest>;
+  return (
+    p.type === 'insights.history' &&
+    typeof p.viewer === 'string' &&
+    /^[a-z0-9_]{1,15}$/.test(p.viewer) &&
+    isValidOptionalTabId(p.sourceTabId) &&
+    validHistoryCommand(p.command)
+  );
+}
+
+export function sanitizeHistoryReportPayload(
+  rawReport: unknown,
+  expected: Pick<HistoryCommand, 'partitionId' | 'authorityEpoch' | 'querySeq' | 'windowDays'>,
+): HistoryReport | null {
+  if (!rawReport || typeof rawReport !== 'object' || Array.isArray(rawReport)) {
+    return null;
+  }
+  const proto = Object.getPrototypeOf(rawReport);
+  if (proto !== Object.prototype && proto !== null) {
+    return null;
+  }
+  const record = rawReport as Record<string, unknown>;
+  for (const key of ALLOWED_HISTORY_REPORT_KEYS) {
+    if (!(key in record)) {
+      // Allow omitted optional-like fields only if explicitly validated below
+      if (key !== 'searchZeroResultRate') {
+        return null;
+      }
+    }
+  }
+  if (
+    record.partitionId !== expected.partitionId ||
+    record.authorityEpoch !== expected.authorityEpoch ||
+    record.querySeq !== expected.querySeq ||
+    record.windowDays !== expected.windowDays ||
+    typeof record.insightsEnabled !== 'boolean' ||
+    !isPositiveSafeInteger(record.insightsRev) ||
+    typeof record.insightsTimeZone !== 'string' ||
+    record.insightsTimeZone.trim().length === 0 ||
+    record.insightsTimeZone.length > 64 ||
+    hasControlCharsInString(record.insightsTimeZone)
+  ) {
+    return null;
+  }
+  const rawMetrics = record.metrics;
+  if (!rawMetrics || typeof rawMetrics !== 'object' || Array.isArray(rawMetrics)) {
+    return null;
+  }
+  const metricsProto = Object.getPrototypeOf(rawMetrics);
+  if (metricsProto !== Object.prototype && metricsProto !== null) {
+    return null;
+  }
+  const cleanMetrics: Record<string, unknown> = {};
+  for (const [metricKey, metricVal] of Object.entries(rawMetrics as Record<string, unknown>)) {
+    if (!ALLOWED_HISTORY_SLICE_METRICS.has(metricKey)) {
+      continue;
+    }
+    if (!metricVal || typeof metricVal !== 'object' || Array.isArray(metricVal)) {
+      return null;
+    }
+    cleanMetrics[metricKey] = metricVal;
+  }
+  return {
+    partitionId: expected.partitionId,
+    authorityEpoch: expected.authorityEpoch,
+    querySeq: expected.querySeq,
+    insightsEnabled: record.insightsEnabled,
+    insightsRev: record.insightsRev,
+    insightsTimeZone: record.insightsTimeZone,
+    windowDays: expected.windowDays,
+    metrics: cleanMetrics as HistoryReport['metrics'],
+    searchZeroResultRate: null,
+  };
+}
+
+export function normalizeHistoryWireReply(
+  rawReply: unknown,
+  expected: Pick<HistoryCommand, 'partitionId' | 'authorityEpoch' | 'querySeq' | 'windowDays'>,
+): HistoryReply {
+  if (!rawReply || typeof rawReply !== 'object' || Array.isArray(rawReply)) {
+    return { ok: false, code: 'UNAVAILABLE' };
+  }
+  const candidate = rawReply as Record<string, unknown>;
+  if (candidate.ok === false) {
+    const code = isInsightsHistoryErrorCode(candidate.code) ? candidate.code : 'STORAGE_ERROR';
+    return { ok: false, code };
+  }
+  if (candidate.ok === true) {
+    const cleanReport = sanitizeHistoryReportPayload(candidate.report, expected);
+    if (!cleanReport) {
+      return { ok: false, code: 'UNAVAILABLE' };
+    }
+    return { ok: true, report: cleanReport };
+  }
+  return { ok: false, code: 'UNAVAILABLE' };
 }
 
 export const RECALL_WATCH_PORT_NAME = 'xh.recall.watch' as const;

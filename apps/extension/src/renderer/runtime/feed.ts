@@ -29,6 +29,9 @@ export function listenToFeed(
   receive: (message: unknown, reply: (value: unknown) => void) => void,
 ) {
   const onMessage = (message: unknown, sender: chrome.runtime.MessageSender, reply: (value: unknown) => void) => {
+    // Stable owner evidence is for the service worker only.
+    if (message && typeof message === 'object' && 'type' in message &&
+        message.type === 'insights.verifyOwner' && sender.tab) return;
     if (
       sender.id === chrome.runtime.id &&
       ((isTrustedExtensionPage(sender.url) && (sender.frameId ?? 0) === 0) ||

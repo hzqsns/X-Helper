@@ -2,6 +2,7 @@ import { downloadCache } from '../core/storage/download-cache';
 import {
   createExtensionInsightsService,
   type ExtensionInsightsService,
+  type RunInsightsHistoryFn,
 } from '../business/insights';
 import {
   createExtensionRecallService,
@@ -33,12 +34,12 @@ import {
 } from '../../messaging/registry';
 import { createExtensionStorageRouter } from './router';
 import { binding } from '../core/storage/bindings';
-import { createIndexedDbExtensionBackend } from '../core/storage/idb-backend';
+import { createIndexedDbExtensionBackend, isInsightsHistoryAcceptanceEnabled } from '../core/storage/idb-backend';
 import { getIdbRecallHost, runIdbRecall } from '../core/storage/recall';
 import { createExtensionIdbProvider, type ExtensionDbBackend } from '../core/storage/repositories';
 import { createSharedCoreRpcClient } from '../core/native-messaging/core-rpc-client';
 import { connectNative } from '../core/native-messaging/port';
-import { activePost, activeTab } from '../core/active-tab';
+import { activePost, activeTab, verifiedInsightsAccountId } from '../core/active-tab';
 import {
   createChromeRecallHostPlatform,
   createExtensionRecallDeliveryController,
@@ -71,6 +72,9 @@ export interface AssembleLibraryDeps {
     context: RecallContext,
   ) => Promise<RecallReply>;
   getIdbRecallHostFn?: (backend: ExtensionDbBackend) => Promise<RecallHostState | undefined>;
+  verifyInsightsOwner?: typeof verifiedInsightsAccountId;
+  runInsightsHistoryFn?: RunInsightsHistoryFn;
+  insightsHistoryExperimentEnabled?: boolean;
   recallPlatform?: RecallHostPlatform;
   recallDeliveryReleaseEnabled?: boolean;
   createRecallToken?: () => string;
@@ -199,12 +203,6 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         return '';
       }
     });
-  const insights = createExtensionInsightsService({
-    backend,
-    activeTabFn,
-    now,
-    timeZone,
-  });
   const insightsWatchPorts = new Set<InsightsWatchPortLike>();
   function notifyInsightsWatchers(): void {
     for (const port of [...insightsWatchPorts]) {
@@ -221,6 +219,19 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       insightsWatchPorts.delete(port);
     });
   }
+  const verifyOwner = deps.verifyInsightsOwner ?? verifiedInsightsAccountId;
+  const insights = createExtensionInsightsService({
+    verifyOwner,
+    backend,
+    activeTabFn,
+    now,
+    timeZone,
+    onHistoryMutated: () => notifyInsightsWatchers(),
+    ...(deps.runInsightsHistoryFn ? { runInsightsHistoryFn: deps.runInsightsHistoryFn } : {}),
+    ...(deps.insightsHistoryExperimentEnabled !== undefined
+      ? { historyExperimentEnabled: deps.insightsHistoryExperimentEnabled }
+      : {}),
+  });
   const delivery = createExtensionRecallDeliveryController({
     getLedger: partitionId => extIdb.getAuthorityState(partitionId),
     runLocalRecall: (request, context) => runLocalRecallWithBackend(backend, request, context),
@@ -241,8 +252,8 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     });
     void delivery.checkDueAndSync('wakeup');
   }
-  const router = createExtensionStorageRouter({
-    extIdb,
+  const createRouter = (provider = extIdb) => createExtensionStorageRouter({
+    extIdb: provider,
     sharedRpc,
     cache: deps.cache ?? downloadCache,
     loadPairingAuth: async partitionId => {
@@ -279,6 +290,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     now,
     timeZone,
   });
+  const router = createRouter();
   const busy = new Set<string>();
   const sendRefCard = createExtensionRefCardSender({
     extIdb,
@@ -290,7 +302,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   async function perform(input: LibraryRequest): Promise<LibraryReply> {
     const { action, viewer, partitionId } = input;
     if (!actions.includes(action) || !viewer || viewer !== handleOf(viewer)) return failure('请求无效');
-    await activeTabFn(viewer, input.sourceTabId);
+    const sourceTab = await activeTabFn(viewer, input.sourceTabId);
     if (action === 'create' || action === 'list') {
       let createdPartitionId: string | undefined;
       if (action === 'create') {
@@ -560,7 +572,16 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       linked.pendingMutation = mutationId;
       await bindingStore(partitionId, linked);
     }
-    const out = await router.bookmarkUpsert({ partitionId, post, mutationId, authorityEpoch: ledger.authorityEpoch,
+    let saveRouter = router;
+    if (ledger.mode === 'EXT_IDB' && ledger.stableAccountId &&
+        isInsightsHistoryAcceptanceEnabled({ acceptanceEnabled: deps.insightsHistoryExperimentEnabled })) {
+      // Scope the proof to this one operation; parallel tabs must not share it.
+      const verifiedAccountId = await verifyOwner(viewer, sourceTab).catch(() => null);
+      if (verifiedAccountId && verifiedAccountId === ledger.stableAccountId) {
+        saveRouter = createRouter(createExtensionIdbProvider(backend, { verifiedAccountId, timeZone }));
+      }
+    }
+    const out = await saveRouter.bookmarkUpsert({ partitionId, post, mutationId, authorityEpoch: ledger.authorityEpoch,
       trigger: 'manual', requestCreatedAtMs: now() });
     if (linked?.pendingMutation && (out.ok || out.code !== 'TIMEOUT_UNCONFIRMED')) {
       delete linked.pendingMutation;

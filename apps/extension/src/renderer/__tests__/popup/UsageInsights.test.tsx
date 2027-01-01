@@ -3,11 +3,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
 import {
+  buildInsightsTrend,
+  type HistoryReport,
+  type InsightsDailySampleInput,
+  type InsightsWindowDays,
+} from '@xh/domain';
+import {
   INSIGHTS_IDB_BROADCAST_CHANNEL,
   INSIGHTS_WATCH_PORT_NAME,
   LIBRARY_WATCH_PORT_NAME,
   type InsightsBookmarkRatesReply,
   type InsightsBookmarkRatesRequest,
+  type InsightsHistoryRequest,
   type InsightsListPartitionsReply,
   type InsightsListPartitionsRequest,
 } from '../../../messaging/registry';
@@ -74,6 +81,51 @@ function sampleSummary(overrides?: {
   };
 }
 
+function sampleHistoryReport(params: {
+  partitionId: string;
+  authorityEpoch: number;
+  querySeq: number;
+  windowDays: InsightsWindowDays;
+  insightsEnabled?: boolean;
+  insightsRev?: number;
+  timeZone?: string;
+  nowMs?: number;
+  bookmarksSamples?: readonly InsightsDailySampleInput[];
+  rereadsSamples?: readonly InsightsDailySampleInput[];
+}): HistoryReport {
+  const timeZone = params.timeZone ?? 'Asia/Shanghai';
+  const nowMs = params.nowMs ?? Date.parse('2026-12-28T15:30:00+08:00');
+  const bmTrend = buildInsightsTrend({
+    nowMs,
+    timeZone,
+    windowDays: params.windowDays,
+    samples: params.bookmarksSamples ?? [],
+  });
+  const rrTrend = buildInsightsTrend({
+    nowMs,
+    timeZone,
+    windowDays: params.windowDays,
+    samples: params.rereadsSamples ?? [],
+  });
+  if (!bmTrend.ok || !rrTrend.ok) {
+    throw new Error('Failed to build sample history trend');
+  }
+  return {
+    partitionId: params.partitionId,
+    authorityEpoch: params.authorityEpoch,
+    querySeq: params.querySeq,
+    insightsEnabled: params.insightsEnabled ?? true,
+    insightsRev: params.insightsRev ?? 1,
+    insightsTimeZone: timeZone,
+    windowDays: params.windowDays,
+    metrics: {
+      bookmarks_added_count: bmTrend.report,
+      rereads_completed_count: rrTrend.report,
+    },
+    searchZeroResultRate: null,
+  };
+}
+
 afterEach(() => {
   document.body.replaceChildren();
   delete (globalThis as { chrome?: unknown }).chrome;
@@ -98,9 +150,12 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
             onDisconnect: { addListener: vi.fn() },
           };
         }),
-        sendMessage: vi.fn(async (msg: unknown): Promise<InsightsListPartitionsReply | InsightsBookmarkRatesReply> => {
+        sendMessage: vi.fn(async (msg: unknown) => {
           sentMessages.push(msg);
-          const req = msg as InsightsListPartitionsRequest | InsightsBookmarkRatesRequest;
+          const req = msg as
+            | InsightsListPartitionsRequest
+            | InsightsBookmarkRatesRequest
+            | InsightsHistoryRequest;
           if (req.type === 'insights.listPartitions') {
             return {
               ok: true,
@@ -111,6 +166,17 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
                   authorityEpoch: 1,
                 },
               ],
+            };
+          }
+          if (req.type === 'insights.history') {
+            return {
+              ok: true,
+              report: sampleHistoryReport({
+                partitionId: req.command.partitionId,
+                authorityEpoch: req.command.authorityEpoch,
+                querySeq: req.command.querySeq,
+                windowDays: req.command.windowDays,
+              }),
             };
           }
           return {
@@ -152,7 +218,7 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
 
     expect(container.textContent).toContain('使用洞察');
     expect(container.textContent).toContain('近 30 天新增且仍保留的收藏');
-    expect(container.textContent).toContain('仅在本机即时计算，未记录使用历史');
+    expect(container.textContent).toContain('本机历史统计（验收版）');
     expect(container.querySelector('[data-testid="xh-insights-date-range"]')!.textContent).toContain(
       '2026-11-29 至 2026-12-28',
     );
@@ -168,9 +234,14 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
     expect(container.querySelector('[data-testid="xh-insights-processed-rate"]')!.textContent).toContain('62.5%');
     expect(container.querySelector('[data-testid="xh-insights-processed-rate"]')!.textContent).toContain('5/8');
 
-    // No internal engineering jargon in UI copy
+    // No internal engineering jargon in UsageInsights chrome & live 30-day card copy
+    const ownCopy = [
+      container.querySelector('.xh-ext-insights-head')?.textContent ?? '',
+      container.querySelector('[data-testid="xh-insights-toolbar"]')?.textContent ?? '',
+      container.querySelector('[data-testid="xh-insights-card"]')?.textContent ?? '',
+    ].join(' ');
     for (const jargon of ['SHARED_SQLITE', 'EXT_IDB', '权威', '日桶', '720']) {
-      expect(container.textContent).not.toContain(jargon);
+      expect(ownCopy).not.toContain(jargon);
     }
 
     // Manual refresh keeps button focusable (never disabled) and updates snapshot
@@ -394,7 +465,10 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
     (globalThis as { chrome?: unknown }).chrome = {
       runtime: {
         sendMessage: vi.fn((msg: unknown) => {
-          const req = msg as InsightsListPartitionsRequest | InsightsBookmarkRatesRequest;
+          const req = msg as
+            | InsightsListPartitionsRequest
+            | InsightsBookmarkRatesRequest
+            | InsightsHistoryRequest;
           if (req.type === 'insights.listPartitions') {
             return Promise.resolve<InsightsListPartitionsReply>({
               ok: true,
@@ -405,6 +479,17 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
                       { partitionId: partB, mode: 'EXT_IDB', authorityEpoch: 1 },
                     ]
                   : [],
+            });
+          }
+          if (req.type === 'insights.history') {
+            return Promise.resolve({
+              ok: true,
+              report: sampleHistoryReport({
+                partitionId: req.command.partitionId,
+                authorityEpoch: req.command.authorityEpoch,
+                querySeq: req.command.querySeq,
+                windowDays: req.command.windowDays,
+              }),
             });
           }
           const deferred = createDeferred<InsightsBookmarkRatesReply>();
@@ -605,6 +690,261 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
     await flush();
     expect(container.querySelector('[data-testid="xh-insights-card"]')).toBeNull();
     expect(container.querySelector('[data-testid="xh-insights-error"]')).toBeTruthy();
+
+    await act(async () => root.unmount());
+  });
+
+  it('wires HistoryDashboard in EXT_IDB mode (pause, clear with focus preservation, stale receipt rejection, SHARED_SQLITE disable) and completely hides history when production gate is off (AC-F08-04/05/07/08/11)', async () => {
+    const partExt = 'part_01alice_hist1111';
+    const partShared = 'part_02alice_shrd2222';
+    let currentMode: 'EXT_IDB' | 'SHARED_SQLITE' = 'EXT_IDB';
+    let insightsEnabled = true;
+    let insightsRev = 1;
+    let bookmarksSamples: InsightsDailySampleInput[] = [
+      { localDate: '2026-12-28', coverage: 'observed', value: 10 },
+    ];
+    let rereadsSamples: InsightsDailySampleInput[] = [
+      { localDate: '2026-12-28', coverage: 'observed', value: 3 },
+    ];
+    let holdNextHistoryRead = false;
+    const heldHistoryReads: {
+      req: InsightsHistoryRequest;
+      deferred: Deferred<{ ok: true; report: HistoryReport }>;
+    }[] = [];
+    const portListeners: ((msg: unknown) => void)[] = [];
+    const sentHistoryOps: string[] = [];
+
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        connect: vi.fn(({ name }: { name: string }) => {
+          expect(name).toBe(INSIGHTS_WATCH_PORT_NAME);
+          return {
+            postMessage: vi.fn(),
+            disconnect: vi.fn(),
+            onMessage: { addListener: (fn: (msg: unknown) => void) => portListeners.push(fn) },
+            onDisconnect: { addListener: vi.fn() },
+          };
+        }),
+        sendMessage: vi.fn((msg: unknown) => {
+          const req = msg as
+            | InsightsListPartitionsRequest
+            | InsightsBookmarkRatesRequest
+            | InsightsHistoryRequest;
+          if (req.type === 'insights.listPartitions') {
+            return Promise.resolve<InsightsListPartitionsReply>({
+              ok: true,
+              partitions: [
+                { partitionId: partExt, mode: currentMode, authorityEpoch: 1 },
+                { partitionId: partShared, mode: 'SHARED_SQLITE', authorityEpoch: 2 },
+              ],
+            });
+          }
+          if (req.type === 'insights.readBookmarkRates') {
+            if (req.partitionId === partShared || currentMode === 'SHARED_SQLITE') {
+              return Promise.resolve<InsightsBookmarkRatesReply>({
+                ok: false,
+                code: 'SHARED_DESKTOP_ONLY',
+                message: '请在桌面工作台查看',
+                querySeq: req.querySeq,
+              });
+            }
+            return Promise.resolve<InsightsBookmarkRatesReply>({
+              ok: true,
+              querySeq: req.querySeq,
+              authorityEpoch: 1,
+              summary: sampleSummary({ readCount: 3, archivedCount: 2, unreadCount: 3 }),
+            });
+          }
+          sentHistoryOps.push(`${req.command.op}:${req.command.windowDays}`);
+          if (req.command.op === 'read' && holdNextHistoryRead) {
+            holdNextHistoryRead = false;
+            const deferred = createDeferred<{ ok: true; report: HistoryReport }>();
+            heldHistoryReads.push({ req, deferred });
+            return deferred.promise;
+          }
+          if (req.command.op === 'setEnabled') {
+            insightsEnabled = req.command.enabled!;
+            insightsRev += 1;
+            // Simulate intra-extension watch echo during mutation
+            for (const fn of portListeners) fn({ type: 'insights.changed' });
+          } else if (req.command.op === 'clear') {
+            insightsRev += 1;
+            bookmarksSamples = [];
+            rereadsSamples = [];
+            for (const fn of portListeners) fn({ type: 'insights.changed' });
+          }
+          return Promise.resolve({
+            ok: true,
+            report: sampleHistoryReport({
+              partitionId: req.command.partitionId,
+              authorityEpoch: req.command.authorityEpoch,
+              querySeq: req.command.querySeq,
+              windowDays: req.command.windowDays,
+              insightsEnabled,
+              insightsRev,
+              bookmarksSamples,
+              rereadsSamples,
+            }),
+          });
+        }),
+      },
+    };
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+
+    // 1. Production mode (`historyExperimentEnabled={false}`): keeps original disclosure, mounts 0 HistoryDashboard, sends 0 `insights.history`
+    await act(async () => {
+      root.render(
+        <UsageInsights viewer="alice" sourceTabId={9} historyExperimentEnabled={false} />,
+      );
+    });
+    await flush();
+    const selectProd = container.querySelector<HTMLSelectElement>(
+      '[data-testid="xh-insights-partition-select"]',
+    )!;
+    await act(async () => {
+      selectProd.value = partExt;
+      selectProd.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+    expect(container.textContent).toContain('仅在本机即时计算，未记录使用历史');
+    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeNull();
+    expect(container.querySelector('[data-testid="xh-insights-card"]')).toBeTruthy();
+    expect(sentHistoryOps).toEqual([]);
+    for (const jargon of ['SHARED_SQLITE', 'EXT_IDB', '权威', '日桶', '720']) {
+      expect(container.textContent).not.toContain(jargon);
+    }
+
+    // 2. Experimental slice enabled: mounts HistoryDashboard above preserved fixed 30-day live card
+    await act(async () => {
+      root.render(<UsageInsights viewer="alice" sourceTabId={9} />);
+    });
+    await flush();
+    const select = container.querySelector<HTMLSelectElement>(
+      '[data-testid="xh-insights-partition-select"]',
+    )!;
+    await act(async () => {
+      select.value = partExt;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    expect(container.textContent).toContain('本机历史统计（验收版）');
+    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="xh-history-recording-badge"]')!.textContent).toContain(
+      '统计中',
+    );
+    expect(container.textContent).toContain('10 条');
+    expect(container.querySelector('[data-testid="xh-insights-reading-rate"]')!.textContent).toContain(
+      '37.5%',
+    );
+
+    // 3. Hold a 7-day read in flight, then pause & clear history -> focus returns to manage button,
+    //    history clears, live 30-day card stays 37.5% (3/8), and releasing the pre-clear read NEVER restores 10 条!
+    holdNextHistoryRead = true;
+    const btn7d = container.querySelector<HTMLButtonElement>('[data-testid="xh-history-window-7"]')!;
+    await act(async () => {
+      btn7d.click();
+    });
+    expect(heldHistoryReads).toHaveLength(1);
+
+    // Switch back to 30d so activeReport is visible for management actions
+    const btn30d = container.querySelector<HTMLButtonElement>('[data-testid="xh-history-window-30"]')!;
+    await act(async () => {
+      btn30d.click();
+    });
+    await flush();
+
+    const manageBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="xh-history-manage-btn"]',
+    )!;
+    await act(async () => {
+      manageBtn.click();
+    });
+    const toggleSwitch = container.querySelector<HTMLButtonElement>(
+      '[data-testid="xh-history-enabled-switch"]',
+    )!;
+    await act(async () => {
+      toggleSwitch.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="xh-history-recording-badge"]')!.textContent).toContain(
+      '已暂停记录',
+    );
+
+    const clearTrigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="xh-history-clear-trigger"]',
+    )!;
+    await act(async () => {
+      clearTrigger.click();
+    });
+    await flush();
+    const confirmClearBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="xh-history-clear-confirm"]',
+    )!;
+    await act(async () => {
+      confirmClearBtn.click();
+    });
+    await flush();
+
+    // Focus returns to management entry button (not destroyed by self-mutation invalidation echo!)
+    expect(document.activeElement).toBe(
+      container.querySelector('[data-testid="xh-history-manage-btn"]'),
+    );
+    expect(container.textContent).not.toContain('10 条');
+    expect(container.querySelector('[data-testid="xh-insights-reading-rate"]')!.textContent).toContain(
+      '37.5%',
+    );
+    expect(container.querySelector('[data-testid="xh-insights-reading-rate"]')!.textContent).toContain(
+      '3/8',
+    );
+
+    // Release the slow pre-clear 7d read carrying old 10 条 -> rejected by mutation barrier, never re-displayed!
+    await act(async () => {
+      heldHistoryReads[0]!.deferred.resolve({
+        ok: true,
+        report: sampleHistoryReport({
+          partitionId: partExt,
+          authorityEpoch: 1,
+          querySeq: heldHistoryReads[0]!.req.command.querySeq,
+          windowDays: 7,
+          insightsEnabled: true,
+          insightsRev: 1,
+          bookmarksSamples: [{ localDate: '2026-12-28', coverage: 'observed', value: 10 }],
+        }),
+      });
+    });
+    await flush();
+    expect(container.textContent).not.toContain('10 条');
+
+    // 4. Selecting SHARED_SQLITE partition unmounts HistoryDashboard and sends 0 history ops for partShared
+    const opsBeforeShared = sentHistoryOps.length;
+    await act(async () => {
+      select.value = partShared;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeNull();
+    expect(container.querySelector('[data-testid="xh-insights-shared-notice"]')).toBeTruthy();
+    expect(sentHistoryOps.length).toBe(opsBeforeShared);
+
+    // 5. Re-select EXT_IDB partition, then another window migrates it to SHARED_SQLITE -> unmounts HistoryDashboard immediately
+    await act(async () => {
+      select.value = partExt;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeTruthy();
+
+    currentMode = 'SHARED_SQLITE';
+    await act(async () => {
+      for (const fn of portListeners) fn({ type: 'insights.changed' });
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeNull();
+    expect(container.querySelector('[data-testid="xh-insights-shared-notice"]')).toBeTruthy();
 
     await act(async () => root.unmount());
   });

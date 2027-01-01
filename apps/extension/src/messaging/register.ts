@@ -6,6 +6,7 @@ import {
   RECALL_WATCH_PORT_NAME,
   isValidOptionalTabId,
   validInsightsBookmarkRatesMessage,
+  validInsightsHistoryMessage,
   validInsightsListPartitionsMessage,
   validLibraryMessage,
   validPassiveTimelineMessage,
@@ -23,6 +24,12 @@ import { assembleExtensionRuntime } from '../main/composition/library';
 import { activeTab } from '../main/core/active-tab';
 import { RECALL_ALARM_NAME } from '../main/core/recall-delivery';
 import { patchPersonalSettings, saveSettings } from '../main/business/filtering/settings';
+
+declare const __XH_TEST__: boolean;
+
+export interface RegisterMessagesOptions {
+  readonly historyExperimentEnabled?: boolean;
+}
 
 export function isTrustedExtensionUiUrl(
   rawUrl: string | undefined,
@@ -85,7 +92,9 @@ interface VerifiedPostContextReply {
 
 export function registerMessages(
   runtimeFactory: () => ReturnType<typeof assembleExtensionRuntime> = assembleExtensionRuntime,
+  options?: RegisterMessagesOptions,
 ) {
+  const isHistoryEnabled = typeof __XH_TEST__ !== 'undefined' && __XH_TEST__ && (options?.historyExperimentEnabled ?? true);
   let runtime: ReturnType<typeof assembleExtensionRuntime> | undefined;
   let notificationClickBound = false;
   let notificationLevelBound = false;
@@ -384,8 +393,12 @@ export function registerMessages(
       message &&
       typeof message === 'object' &&
       'type' in message &&
-      (message.type === 'insights.listPartitions' || message.type === 'insights.readBookmarkRates')
+      typeof message.type === 'string' &&
+      message.type.startsWith('insights.')
     ) {
+      const isLegacyPreviewOp =
+        message.type === 'insights.listPartitions' ||
+        message.type === 'insights.readBookmarkRates';
       const trustedWorkbenchTopFrame = isTrustedWorkbenchTopFrameSender(
         sender,
         chrome.runtime.id,
@@ -393,7 +406,11 @@ export function registerMessages(
       );
       if (!trustedWorkbenchTopFrame) {
         if (trustedUi) {
-          reply({ ok: false, code: 'FORBIDDEN', message: '仅扩展独立工作台可访问使用洞察' });
+          reply(
+            isLegacyPreviewOp
+              ? { ok: false, code: 'FORBIDDEN', message: '仅扩展独立工作台可访问使用洞察' }
+              : { ok: false, code: 'FORBIDDEN' },
+          );
         }
         return;
       }
@@ -405,12 +422,30 @@ export function registerMessages(
         void getRuntime().insights.listPartitions(message).then(reply);
         return true;
       }
-      if (!validInsightsBookmarkRatesMessage(message)) {
-        reply({ ok: false, code: 'INVALID_INPUT', message: '请求参数无效' });
-        return;
+      if (message.type === 'insights.readBookmarkRates') {
+        if (!validInsightsBookmarkRatesMessage(message)) {
+          reply({ ok: false, code: 'INVALID_INPUT', message: '请求参数无效' });
+          return;
+        }
+        void getRuntime().insights.readBookmarkRates(message).then(reply);
+        return true;
       }
-      void getRuntime().insights.readBookmarkRates(message).then(reply);
-      return true;
+      if (message.type === 'insights.history') {
+        if (!isHistoryEnabled) {
+          reply({ ok: false, code: 'UNAVAILABLE' });
+          return;
+        }
+        if (!validInsightsHistoryMessage(message)) {
+          reply({ ok: false, code: 'INVALID_INPUT' });
+          return;
+        }
+        void getRuntime()
+          .insights.runHistory(message)
+          .then(reply, () => reply({ ok: false, code: 'STORAGE_ERROR' }));
+        return true;
+      }
+      reply({ ok: false, code: 'INVALID_INPUT' });
+      return;
     }
 
     if (!trustedUi) {

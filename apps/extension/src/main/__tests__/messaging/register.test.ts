@@ -10,7 +10,11 @@ import {
   INSIGHTS_WATCH_PORT_NAME,
   LIBRARY_WATCH_PORT_NAME,
   RECALL_WATCH_PORT_NAME,
+  normalizeHistoryWireReply,
+  sanitizeHistoryReportPayload,
+  validHistoryCommand,
   validInsightsBookmarkRatesMessage,
+  validInsightsHistoryMessage,
   validInsightsListPartitionsMessage,
   validLibraryMessage,
   validPassiveTimelineMessage,
@@ -494,7 +498,7 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
 
     registerMessages(() => ({
       library: vi.fn(),
-      insights: { listPartitions: vi.fn(), readBookmarkRates: vi.fn() },
+      insights: { listPartitions: vi.fn(), readBookmarkRates: vi.fn(), runHistory: vi.fn() },
       recall: {
         listPartitions: vi.fn(async () => [
           {
@@ -626,5 +630,232 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
     await new Promise(r => setTimeout(r, 10));
     expect(passiveCalls).toEqual([{ tabId: 5, count: 1 }]);
     expect(xTopReply).toHaveBeenCalledWith({ ok: true });
+  });
+
+  it('enforces strict known-field contracts, blocks arbitrary count reporting, isolates insights.history to workbench top frame, and disables experimental path when gated off (F08 connect)', async () => {
+    const validReadCmd = {
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      querySeq: 1,
+      windowDays: 30 as const,
+      op: 'read' as const,
+    };
+    const validToggleCmd = {
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      querySeq: 2,
+      windowDays: 7 as const,
+      op: 'setEnabled' as const,
+      expectedRev: 1,
+      enabled: false,
+      mutationId: 'ihm-set-001',
+    };
+    const validClearCmd = {
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      querySeq: 3,
+      windowDays: 90 as const,
+      op: 'clear' as const,
+      expectedRev: 2,
+      mutationId: 'ihm-clr-001',
+    };
+
+    expect(validHistoryCommand(validReadCmd)).toBe(true);
+    expect(validHistoryCommand(validToggleCmd)).toBe(true);
+    expect(validHistoryCommand(validClearCmd)).toBe(true);
+
+    // Reject read carrying mutation fields, clear carrying enabled, or missing expectedRev / mutationId
+    expect(validHistoryCommand({ ...validReadCmd, expectedRev: 1 })).toBe(false);
+    expect(validHistoryCommand({ ...validReadCmd, enabled: true })).toBe(false);
+    expect(validHistoryCommand({ ...validReadCmd, mutationId: 'ihm-1' })).toBe(false);
+    expect(validHistoryCommand({ ...validClearCmd, enabled: false })).toBe(false);
+    expect(validHistoryCommand({ ...validClearCmd, expectedRev: undefined })).toBe(false);
+    expect(validHistoryCommand({ ...validClearCmd, mutationId: undefined })).toBe(false);
+    expect(validHistoryCommand({ ...validToggleCmd, enabled: undefined })).toBe(false);
+    expect(validHistoryCommand({ ...validToggleCmd, windowDays: 14 })).toBe(false);
+
+    // Reject arbitrary count reporting ops and any extra/content/clock keys
+    for (const forbiddenCmd of [
+      { ...validReadCmd, op: 'accumulate' },
+      { ...validReadCmd, op: 'write' },
+      { ...validReadCmd, deltas: { bookmarks_added_count: 5 } },
+      { ...validReadCmd, counts: { rereads_completed_count: 2 } },
+      { ...validReadCmd, localDate: '2026-12-28' },
+      { ...validReadCmd, nowMs: 12345 },
+      { ...validReadCmd, timeZone: 'UTC' },
+      { ...validReadCmd, postId: '999' },
+    ]) {
+      expect(validHistoryCommand(forbiddenCmd)).toBe(false);
+    }
+
+    const validWireMsg = {
+      type: 'insights.history' as const,
+      viewer: 'alice',
+      sourceTabId: 12,
+      command: validReadCmd,
+    };
+    expect(validInsightsHistoryMessage(validWireMsg)).toBe(true);
+    expect(validInsightsHistoryMessage({ ...validWireMsg, nowMs: 123 })).toBe(false);
+    expect(validInsightsHistoryMessage({ ...validWireMsg, timeZone: 'UTC' })).toBe(false);
+    expect(validInsightsHistoryMessage({ ...validWireMsg, viewer: 'ALICE' })).toBe(false);
+
+    // Report sanitizer strips internal retention fields and unhooked metrics, rejecting mismatched echo fields
+    const sampleTrend = { granularity: 'day', summary: { total: 1, coverage: 'observed' }, points: [] };
+    const cleaned = sanitizeHistoryReportPayload(
+      {
+        partitionId: 'part_01alice',
+        authorityEpoch: 1,
+        querySeq: 1,
+        insightsEnabled: true,
+        insightsRev: 2,
+        insightsTimeZone: 'Asia/Shanghai',
+        windowDays: 30,
+        metrics: {
+          bookmarks_added_count: sampleTrend,
+          rereads_completed_count: sampleTrend,
+          masked_posts_count: sampleTrend,
+          searches_count: sampleTrend,
+        },
+        searchZeroResultRate: { numerator: 1, denominator: 2, fractionText: '1/2', percentageText: '50.0%' },
+        prunedPartitionBuckets: [{ secret: true }],
+        liveBookmarks30d: { totalActiveCount: 8 },
+        expiredBucketCount: 3,
+      },
+      validReadCmd,
+    );
+    expect(cleaned).not.toBeNull();
+    expect(Object.keys(cleaned!).sort()).toEqual([
+      'authorityEpoch',
+      'insightsEnabled',
+      'insightsRev',
+      'insightsTimeZone',
+      'metrics',
+      'partitionId',
+      'querySeq',
+      'searchZeroResultRate',
+      'windowDays',
+    ]);
+    expect(Object.keys(cleaned!.metrics).sort()).toEqual([
+      'bookmarks_added_count',
+      'rereads_completed_count',
+    ]);
+    expect(cleaned!.searchZeroResultRate).toBeNull();
+
+    expect(
+      normalizeHistoryWireReply(
+        { ok: true, report: { ...cleaned, querySeq: 999 } },
+        validReadCmd,
+      ),
+    ).toEqual({ ok: false, code: 'UNAVAILABLE' });
+
+    // Verify registerMessages sender checks, arbitrary insights.* blocking, and production gate
+    type MsgListener = (
+      msg: unknown,
+      sender: { id?: string; frameId?: number; url?: string; tab?: { id?: number } },
+      reply: (res: unknown) => void,
+    ) => unknown;
+    let listener: MsgListener | undefined;
+    Reflect.set(globalThis, 'chrome', {
+      runtime: {
+        id: 'abcdefghijklmnop',
+        getURL: resolveUrl,
+        onConnect: { addListener: vi.fn() },
+        onMessage: {
+          addListener: (fn: MsgListener) => {
+            listener = fn;
+          },
+        },
+      },
+      tabs: { query: vi.fn(async () => []) },
+    });
+
+    const runHistorySpy = vi.fn(async () => ({ ok: true as const, report: cleaned! }));
+    const listSpy = vi.fn(async () => ({ ok: true as const, partitions: [] }));
+
+    const makeStubRuntime = (): ReturnType<
+      typeof import('../../composition/library').assembleExtensionRuntime
+    > => ({
+      library: vi.fn(),
+      insights: {
+        listPartitions: listSpy,
+        readBookmarkRates: vi.fn(),
+        runHistory: runHistorySpy,
+      },
+      recall: {
+        listPartitions: vi.fn(async () => []),
+        runWorkbenchCommand: vi.fn(),
+        grantRecallManagement: vi.fn(async () => false),
+        ingestPassiveTimeline: vi.fn(async () => ({ ok: true, accepted: 0 })),
+        reconcilePendingSharedRecall: vi.fn(async () => ({ ok: true as const })),
+      },
+      delivery: {
+        isReleaseEnabled: () => false,
+        hasEffectiveNotificationPermission: async () => false,
+        applyLocalReplySideEffects: vi.fn(async () => {}),
+        checkDueAndSync: vi.fn(async () => {}),
+        handleNotificationClick: vi.fn(async () => ({ ok: true as const })),
+        pauseForMigration: vi.fn(async () => {}),
+        settleMigration: vi.fn(async () => {}),
+      },
+      notifyRecallChanged: vi.fn(),
+      sendRefCard: vi.fn(),
+      attachWatchPort: vi.fn(),
+      attachInsightsWatchPort: vi.fn(),
+      attachRecallWatchPort: vi.fn(),
+    });
+
+    // 1. Production-disabled mode (`historyExperimentEnabled: false`): `insights.history` returns UNAVAILABLE, 0 runtime calls, while `listPartitions` continues working
+    registerMessages(makeStubRuntime, { historyExperimentEnabled: false });
+
+    const wbSender = {
+      id: 'abcdefghijklmnop',
+      frameId: 0,
+      url: 'chrome-extension://abcdefghijklmnop/workbench.html?section=insights',
+    };
+    const disabledReply = vi.fn();
+    listener!(validWireMsg, wbSender, disabledReply);
+    expect(disabledReply).toHaveBeenCalledWith({ ok: false, code: 'UNAVAILABLE' });
+    expect(runHistorySpy).not.toHaveBeenCalled();
+
+    const listReply = vi.fn();
+    expect(
+      listener!({ type: 'insights.listPartitions', viewer: 'alice' }, wbSender, listReply),
+    ).toBe(true);
+    await new Promise(r => setTimeout(r, 10));
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Experimental slice enabled: blocks popup, iframe, content script, and arbitrary `insights.accumulate`
+    registerMessages(makeStubRuntime);
+
+    const popupHistReply = vi.fn();
+    listener!(
+      validWireMsg,
+      { id: 'abcdefghijklmnop', frameId: 0, url: 'chrome-extension://abcdefghijklmnop/popup.html' },
+      popupHistReply,
+    );
+    expect(popupHistReply).toHaveBeenCalledWith({ ok: false, code: 'FORBIDDEN' });
+
+    const contentHistReply = vi.fn();
+    listener!(
+      validWireMsg,
+      { id: 'abcdefghijklmnop', frameId: 0, url: 'https://x.com/home', tab: { id: 3 } },
+      contentHistReply,
+    );
+    expect(contentHistReply).not.toHaveBeenCalled();
+
+    const accumulateReply = vi.fn();
+    listener!(
+      { type: 'insights.accumulate', viewer: 'alice', deltas: { masked_posts_count: 1 } },
+      wbSender,
+      accumulateReply,
+    );
+    expect(accumulateReply).toHaveBeenCalledWith({ ok: false, code: 'INVALID_INPUT' });
+    expect(runHistorySpy).not.toHaveBeenCalled();
+
+    const okHistReply = vi.fn();
+    expect(listener!(validWireMsg, wbSender, okHistReply)).toBe(true);
+    await new Promise(r => setTimeout(r, 10));
+    expect(runHistorySpy).toHaveBeenCalledWith(validWireMsg);
+    expect(okHistReply).toHaveBeenCalledWith({ ok: true, report: cleaned });
   });
 });

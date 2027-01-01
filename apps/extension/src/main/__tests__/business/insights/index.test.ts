@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AuthorityMode } from '@xh/contracts';
+import {
+  applyInsightsClear,
+  applyInsightsSetEnabled,
+  createInsightsPartitionState,
+  queryPartitionInsightsHistory,
+  type InsightsPartitionDailyBucket,
+  type InsightsPartitionState,
+} from '@xh/domain';
 import { createMemoryExtensionDbBackend } from '../../../../../../../tests/fixtures/memory';
 import {
   createExtensionIdbProvider,
@@ -11,7 +19,10 @@ import type {
   InsightsBookmarkRatesRequest,
   InsightsListPartitionsRequest,
 } from '../../../../messaging/registry';
-import { createExtensionInsightsService } from '../../../business/insights';
+import {
+  createExtensionInsightsService,
+  type RunInsightsHistoryFn,
+} from '../../../business/insights';
 
 function createScopedSpyBackend(options?: {
   onAfterRead?: (scope: Scope | undefined, callIndex: number) => Promise<void> | void;
@@ -583,5 +594,757 @@ describe('extension usage insights single-snapshot service (F08 · AC-F08-04/07/
       querySeq: 3,
     });
     expect(readScopes).toEqual([{ partitionId: aliceShared, tables: ['ledgers'] }]);
+  });
+
+  it('runs F08 EXT_IDB history commands with pre/post tab & ledger checks, disables SHARED_SQLITE & production mode, normalizes error codes, and keeps fixed 30-day live card intact on clear (AC-F08-01/04/05/07/11)', async () => {
+    let afterHistoryRunHook: (() => Promise<void>) | null = null;
+    const { backend } = createScopedSpyBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const fixedNowMs = Date.parse('2026-12-28T15:30:00+08:00');
+    const partAlice = 'part_alice_hist_01';
+    const partShared = 'part_alice_hist_sh';
+    const partMori = 'part_mori_hist_99';
+
+    await extIdb.ensurePartition({ partitionId: partAlice, displayHandle: 'alice', stableAccountId: '10001', nowMs: fixedNowMs });
+    await extIdb.ensurePartition({ partitionId: partShared, displayHandle: 'alice', nowMs: fixedNowMs });
+    await extIdb.ensurePartition({ partitionId: partMori, displayHandle: 'mori', nowMs: fixedNowMs });
+
+    await extIdb.freezeForForwardMigration({
+      partitionId: partShared,
+      migrationId: 'mig_sh_1',
+      nowMs: fixedNowMs + 1,
+    });
+    await extIdb.confirmForwardMigrationCommitted({
+      partitionId: partShared,
+      migrationId: 'mig_sh_1',
+      newAuthorityEpoch: 2,
+      nowMs: fixedNowMs + 2,
+    });
+
+    // Seed 2 bookmarks (1 read, 1 unread) in partAlice for fixed 30-day live card preservation check
+    const bm1 = await extIdb.bookmarkUpsert({
+      partitionId: partAlice,
+      authorityEpoch: 1,
+      mutationId: 'mut_bm_h1',
+      trigger: 'manual',
+      requestCreatedAtMs: fixedNowMs - 10_000,
+      nowMs: fixedNowMs - 10_000,
+      post: {
+        postId: '8101',
+        authorHandle: 'mori',
+        authorName: '@mori',
+        publishedDate: '2026-12-28',
+        text: 'Bookmark 1',
+        isExcerpt: false,
+        externalLinks: [],
+      },
+    });
+    expect(bm1.ok).toBe(true);
+    if (bm1.ok) {
+      await extIdb.bookmarkUpdateState({
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        mutationId: 'mut_bm_h1_read',
+        postId: '8101',
+        saveId: bm1.saveId,
+        status: 'read',
+        requestCreatedAtMs: fixedNowMs - 5_000,
+        nowMs: fixedNowMs - 5_000,
+      });
+    }
+    await extIdb.bookmarkUpsert({
+      partitionId: partAlice,
+      authorityEpoch: 1,
+      mutationId: 'mut_bm_h2',
+      trigger: 'manual',
+      requestCreatedAtMs: fixedNowMs - 8_000,
+      nowMs: fixedNowMs - 8_000,
+      post: {
+        postId: '8102',
+        authorHandle: 'mori',
+        authorName: '@mori',
+        publishedDate: '2026-12-28',
+        text: 'Bookmark 2',
+        isExcerpt: false,
+        externalLinks: [],
+      },
+    });
+
+    // Deterministic domain-backed in-memory insights store to verify `connect` wiring
+    const initRes = createInsightsPartitionState({
+      partitionId: partAlice,
+      timeZone: 'Asia/Shanghai',
+      enabled: true,
+    });
+    if (!initRes.ok) throw new Error('Expected valid initial state');
+    let partitionState: InsightsPartitionState = initRes.state;
+    let buckets: readonly InsightsPartitionDailyBucket[] = [
+      {
+        partitionId: partAlice,
+        localDate: '2026-12-28',
+        groupCoverage: { bookmarks: 'observed' },
+        counts: {
+          'bookmarks_added_count.manual_only': 2,
+          rereads_completed_count: 1,
+        },
+      },
+    ];
+
+    let storageCalls = 0;
+    let forceDomainErrorCode: string | null = null;
+    const mutatedNotifications: string[] = [];
+
+    const runInsightsHistoryFn: RunInsightsHistoryFn = async (db, command, ctx) => {
+      storageCalls += 1;
+      expect(ctx).toEqual({
+        viewer: 'alice', verifiedAccountId: '10001',
+        nowMs: fixedNowMs,
+        timeZone: 'Asia/Shanghai',
+      });
+      if (forceDomainErrorCode) {
+        const code = forceDomainErrorCode;
+        forceDomainErrorCode = null;
+        return { ok: false, code };
+      }
+      const ledger = await db.read(s => s.ledgers.get(command.partitionId) ?? null, {
+        partitionId: command.partitionId,
+        tables: ['ledgers'],
+      });
+      const actor = { kind: 'local_trusted' as const, hostRole: 'workbench' as const };
+
+      if (command.op === 'setEnabled') {
+        const setRes = applyInsightsSetEnabled({
+          ledger,
+          expectedMode: 'EXT_IDB',
+          state: partitionState,
+          buckets,
+          actor,
+          partitionId: command.partitionId,
+          authorityEpoch: command.authorityEpoch,
+          expectedInsightsRev: command.expectedRev!,
+          enabled: command.enabled!,
+          mutationId: command.mutationId!,
+          nowMs: ctx.nowMs,
+        });
+        if (!setRes.ok) return { ok: false, code: setRes.code };
+        partitionState = setRes.state;
+        buckets = setRes.buckets;
+      } else if (command.op === 'clear') {
+        const clrRes = applyInsightsClear({
+          ledger,
+          expectedMode: 'EXT_IDB',
+          state: partitionState,
+          buckets,
+          actor,
+          partitionId: command.partitionId,
+          authorityEpoch: command.authorityEpoch,
+          expectedInsightsRev: command.expectedRev!,
+          mutationId: command.mutationId!,
+          userConfirmed: true,
+        });
+        if (!clrRes.ok) return { ok: false, code: clrRes.code };
+        partitionState = clrRes.state;
+        buckets = clrRes.buckets;
+      }
+
+      // Deliberately query without `metrics` restriction so `queryPartitionInsightsHistory` produces all 17 metrics + internal fields,
+      // verifying `connect` strictly strips unhooked metrics & internal retention fields!
+      const q = queryPartitionInsightsHistory({
+        ledger,
+        expectedMode: 'EXT_IDB',
+        state: partitionState,
+        buckets,
+        actor,
+        partitionId: command.partitionId,
+        authorityEpoch: command.authorityEpoch,
+        querySeq: command.querySeq,
+        windowDays: command.windowDays,
+        nowMs: ctx.nowMs,
+      });
+      if (!q.ok) return { ok: false, code: q.code };
+      if (afterHistoryRunHook) {
+        const fn = afterHistoryRunHook;
+        afterHistoryRunHook = null;
+        await fn();
+      }
+      return { ok: true, report: q.report };
+    };
+
+    const liveViewer = 'alice';
+    let currentTz = 'Asia/Shanghai';
+    let failOnTabCallNumber: number | null = null;
+    let tabCallCount = 0;
+
+    const service = createExtensionInsightsService({
+      backend,
+      verifyOwner: async () => '10001',
+      activeTabFn: async (viewer, explicitTabId) => {
+        tabCallCount += 1;
+        if (viewer !== liveViewer) throw new Error('STALE_CONTEXT');
+        if (failOnTabCallNumber !== null && tabCallCount === failOnTabCallNumber) {
+          throw new Error('STALE_CONTEXT');
+        }
+        return explicitTabId ?? 15;
+      },
+      now: () => fixedNowMs,
+      timeZone: () => currentTz,
+      runInsightsHistoryFn,
+      onHistoryMutated: pid => mutatedNotifications.push(pid),
+    });
+
+    // 1. Read 30d history: returns ONLY allowlisted HistoryReport fields and ONLY bookmarks_added_count & rereads_completed_count
+    const readRes = await service.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 15,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 1,
+        windowDays: 30,
+        op: 'read',
+      },
+    });
+    expect(readRes.ok).toBe(true);
+    if (readRes.ok) {
+      expect(Object.keys(readRes.report).sort()).toEqual([
+        'authorityEpoch',
+        'insightsEnabled',
+        'insightsRev',
+        'insightsTimeZone',
+        'metrics',
+        'partitionId',
+        'querySeq',
+        'searchZeroResultRate',
+        'windowDays',
+      ]);
+      expect(Object.keys(readRes.report.metrics).sort()).toEqual([
+        'bookmarks_added_count',
+        'rereads_completed_count',
+      ]);
+      expect(readRes.report.metrics.bookmarks_added_count?.summary.total).toBe(2);
+      expect(readRes.report.metrics.rereads_completed_count?.summary.total).toBe(1);
+      expect(readRes.report.searchZeroResultRate).toBeNull();
+    }
+    expect(mutatedNotifications).toEqual([]);
+
+    // 2. Pause recording (`setEnabled: false`) -> increments insightsRev to 2, keeps existing counts (marked partial), broadcasts invalidation
+    const pauseRes = await service.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 15,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 2,
+        windowDays: 30,
+        op: 'setEnabled',
+        expectedRev: 1,
+        enabled: false,
+        mutationId: 'ihm-pause-1',
+      },
+    });
+    expect(pauseRes.ok).toBe(true);
+    if (pauseRes.ok) {
+      expect(pauseRes.report.insightsEnabled).toBe(false);
+      expect(pauseRes.report.insightsRev).toBe(2);
+      expect(pauseRes.report.metrics.bookmarks_added_count?.summary.total).toBe(2);
+    }
+    expect(mutatedNotifications).toEqual([partAlice]);
+
+    // 3. Stale expectedRev on clear -> normalized from domain `INSIGHTS_REV_CONFLICT` to `REV_CONFLICT`
+    const staleRevRes = await service.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 15,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 3,
+        windowDays: 30,
+        op: 'clear',
+        expectedRev: 1,
+        mutationId: 'ihm-clear-stale',
+      },
+    });
+    expect(staleRevRes).toEqual({ ok: false, code: 'REV_CONFLICT' });
+
+    // 4. Valid clear at expectedRev: 2 -> wipes history counts to unobserved (null), preserves insightsEnabled: false,
+    //    increments insightsRev to 3, broadcasts invalidation, AND leaves fixed 30-day live bookmark rates 1/2 (50.0%) intact!
+    const clearRes = await service.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 15,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 4,
+        windowDays: 30,
+        op: 'clear',
+        expectedRev: 2,
+        mutationId: 'ihm-clear-ok',
+      },
+    });
+    expect(clearRes.ok).toBe(true);
+    if (clearRes.ok) {
+      expect(clearRes.report.insightsEnabled).toBe(false);
+      expect(clearRes.report.insightsRev).toBe(3);
+      expect(clearRes.report.metrics.bookmarks_added_count?.summary.total).toBeNull();
+      expect(clearRes.report.metrics.rereads_completed_count?.summary.total).toBeNull();
+    }
+    expect(mutatedNotifications).toEqual([partAlice, partAlice]);
+
+    const liveAfterClear = await service.readBookmarkRates({
+      type: 'insights.readBookmarkRates',
+      viewer: 'alice',
+      partitionId: partAlice,
+      querySeq: 5,
+      sourceTabId: 15,
+    });
+    expect(liveAfterClear.ok).toBe(true);
+    if (liveAfterClear.ok) {
+      expect(liveAfterClear.summary.totalActiveCount).toBe(2);
+      expect(liveAfterClear.summary.readingCompletionRate).toEqual({
+        fractionText: '1/2',
+        percentageText: '50.0%',
+      });
+    }
+
+    // 5. Gate checks: SHARED_SQLITE, cross-account, empty/bad partition, stale epoch, invalid timezone, and extra fields
+    const beforeGateCalls = storageCalls;
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 15,
+        command: {
+          partitionId: partShared,
+          authorityEpoch: 2,
+          querySeq: 6,
+          windowDays: 30,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'SHARED_DESKTOP_ONLY' });
+
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 15,
+        command: {
+          partitionId: partMori,
+          authorityEpoch: 1,
+          querySeq: 7,
+          windowDays: 30,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'FORBIDDEN' });
+
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 15,
+        command: {
+          partitionId: '   ',
+          authorityEpoch: 1,
+          querySeq: 8,
+          windowDays: 30,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'PARTITION_REQUIRED' });
+
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 15,
+        command: {
+          partitionId: 'bad id',
+          authorityEpoch: 1,
+          querySeq: 9,
+          windowDays: 30,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'INVALID_PARTITION' });
+
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 15,
+        command: {
+          partitionId: partAlice,
+          authorityEpoch: 99,
+          querySeq: 10,
+          windowDays: 30,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'EPOCH_MISMATCH' });
+
+    currentTz = '+08:00';
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 15,
+        command: {
+          partitionId: partAlice,
+          authorityEpoch: 1,
+          querySeq: 11,
+          windowDays: 30,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'INVALID_TIME_ZONE' });
+    currentTz = 'Asia/Shanghai';
+
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 15,
+        command: {
+          partitionId: partAlice,
+          authorityEpoch: 1,
+          querySeq: 12,
+          windowDays: 30,
+          op: 'accumulate',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'INVALID_INPUT' });
+    expect(storageCalls).toBe(beforeGateCalls);
+
+    // 6. Mid-flight account switch BEFORE mutation (`tabCallCount === 2`) prevents storage write;
+    //    mid-flight account switch AFTER read (`tabCallCount === 2`) or mid-flight SHARED_SQLITE switch prevents report leak
+    tabCallCount = 0;
+    failOnTabCallNumber = 2;
+    const preMutStale = await service.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 15,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 13,
+        windowDays: 30,
+        op: 'setEnabled',
+        expectedRev: 3,
+        enabled: true,
+        mutationId: 'ihm-aborted-switch',
+      },
+    });
+    expect(preMutStale).toEqual({ ok: false, code: 'STALE_CONTEXT' });
+    expect(storageCalls).toBe(beforeGateCalls);
+
+    tabCallCount = 0;
+    failOnTabCallNumber = 2;
+    const postReadStale = await service.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 15,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 14,
+        windowDays: 30,
+        op: 'read',
+      },
+    });
+    expect(postReadStale).toEqual({ ok: false, code: 'STALE_CONTEXT' });
+    failOnTabCallNumber = null;
+
+    afterHistoryRunHook = async () => {
+      await backend.transact(
+        s => {
+          const cur = s.ledgers.get(partAlice)!;
+          s.ledgers.set(partAlice, { ...cur, mode: 'SHARED_SQLITE', authorityEpoch: 2 });
+        },
+        { partitionId: partAlice, tables: ['ledgers'] },
+      );
+    };
+    const midMigrated = await service.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 15,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 15,
+        windowDays: 30,
+        op: 'read',
+      },
+    });
+    expect(midMigrated).toEqual({ ok: false, code: 'SHARED_DESKTOP_ONLY' });
+
+    // Restore EXT_IDB and verify domain error mapping (`FROZEN_SEALED_BACKUP` -> `SHARED_DESKTOP_ONLY`, `CORE_UNAVAILABLE` -> `UNAVAILABLE`)
+    await backend.transact(
+      s => {
+        const cur = s.ledgers.get(partAlice)!;
+        s.ledgers.set(partAlice, { ...cur, mode: 'EXT_IDB', authorityEpoch: 1 });
+      },
+      { partitionId: partAlice, tables: ['ledgers'] },
+    );
+    forceDomainErrorCode = 'FROZEN_SEALED_BACKUP';
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 15,
+        command: {
+          partitionId: partAlice,
+          authorityEpoch: 1,
+          querySeq: 16,
+          windowDays: 30,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'SHARED_DESKTOP_ONLY' });
+
+    forceDomainErrorCode = 'CORE_UNAVAILABLE';
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 15,
+        command: {
+          partitionId: partAlice,
+          authorityEpoch: 1,
+          querySeq: 17,
+          windowDays: 30,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'UNAVAILABLE' });
+
+    // 7. Production gate (`historyExperimentEnabled: false`) disables `runHistory` with 0 tab/DB touches while preserving live 30-day card
+    let prodTabCalls = 0;
+    const prodService = createExtensionInsightsService({
+      backend,
+      activeTabFn: async () => {
+        prodTabCalls += 1;
+        return 15;
+      },
+      now: () => fixedNowMs,
+      timeZone: () => 'Asia/Shanghai',
+      runInsightsHistoryFn,
+      historyExperimentEnabled: false,
+    });
+    const prodHistory = await prodService.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 15,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 18,
+        windowDays: 30,
+        op: 'read',
+      },
+    });
+    expect(prodHistory).toEqual({ ok: false, code: 'UNAVAILABLE' });
+    expect(prodTabCalls).toBe(0);
+
+    const prodLive = await prodService.readBookmarkRates({
+      type: 'insights.readBookmarkRates',
+      viewer: 'alice',
+      partitionId: partAlice,
+      querySeq: 19,
+      sourceTabId: 15,
+    });
+    expect(prodLive.ok).toBe(true);
+  });
+
+  it('withholds a result when the stable owner changes under the same handle and rejects stale management', async () => {
+    const { backend } = createScopedSpyBackend();
+    const partitionId = 'part_same_handle_late';
+    const nowMs = Date.parse('2026-12-28T12:00:00Z');
+    await createExtensionIdbProvider(backend).ensurePartition({
+      partitionId, displayHandle: 'alice', stableAccountId: '10001', nowMs,
+    });
+    let checks = 0;
+    const service = createExtensionInsightsService({
+      backend, activeTabFn: async () => 21, now: () => nowMs, timeZone: () => 'UTC',
+      verifyOwner: async () => ++checks === 1 ? '10001' : '20002',
+    });
+    const query = {
+      type: 'insights.history' as const, viewer: 'alice', sourceTabId: 21,
+      command: { partitionId, authorityEpoch: 1, querySeq: 1, windowDays: 7 as const, op: 'read' as const },
+    };
+    expect(await service.runHistory(query)).toEqual({ ok: false, code: 'STALE_CONTEXT' });
+    expect(checks).toBe(2);
+    expect(await service.runHistory({
+      ...query,
+      command: { ...query.command, op: 'clear', mutationId: 'untrusted_clear', expectedRev: 1 },
+    })).toEqual({ ok: false, code: 'FORBIDDEN' });
+    expect(await backend.read(s => s.insightsAcceptance?.size ?? 0)).toBe(0);
+  });
+
+  it('integrates directly with real storage runInsightsHistory across bookmark create, mark-read, pause, clear, and post-migration seal without mocks (F08 vertical slice)', async () => {
+    const { backend } = createScopedSpyBackend();
+    const extIdb = createExtensionIdbProvider(backend, { verifiedAccountId: '10001', timeZone: () => 'Asia/Shanghai' });
+    const nowMs = Date.parse('2026-12-28T15:30:00+08:00');
+    const partAlice = 'part_alice_real_slice';
+
+    await extIdb.ensurePartition({
+      partitionId: partAlice,
+      displayHandle: 'alice', stableAccountId: '10001',
+      nowMs,
+    });
+
+    const service = createExtensionInsightsService({
+      backend,
+      activeTabFn: async (_viewer, tabId) => tabId ?? 21,
+      verifyOwner: async () => '10001',
+      now: () => nowMs,
+      timeZone: () => 'Asia/Shanghai',
+    });
+
+    // Initialize partition insights settings in Asia/Shanghai via initial workbench read
+    const initRead = await service.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 21,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 1,
+        windowDays: 7,
+        op: 'read',
+      },
+    });
+    expect(initRead.ok).toBe(true);
+    if (initRead.ok) {
+      expect(initRead.report.insightsTimeZone).toBe('Asia/Shanghai');
+      expect(initRead.report.metrics.bookmarks_added_count?.summary.total).toBeNull();
+    }
+
+    // Save 2 bookmarks and mark 1 as read via real EXT_IDB provider
+    const b1 = await extIdb.bookmarkUpsert({
+      partitionId: partAlice,
+      authorityEpoch: 1,
+      mutationId: 'mut_real_b1',
+      trigger: 'manual',
+      requestCreatedAtMs: nowMs,
+      nowMs,
+      post: {
+        postId: '9101',
+        authorHandle: 'mori',
+        authorName: '@mori',
+        publishedDate: '2026-12-28',
+        text: 'Real slice post 1',
+        isExcerpt: false,
+        externalLinks: [],
+      },
+    });
+    const b2 = await extIdb.bookmarkUpsert({
+      partitionId: partAlice,
+      authorityEpoch: 1,
+      mutationId: 'mut_real_b2',
+      trigger: 'manual',
+      requestCreatedAtMs: nowMs,
+      nowMs,
+      post: {
+        postId: '9102',
+        authorHandle: 'mori',
+        authorName: '@mori',
+        publishedDate: '2026-12-28',
+        text: 'Real slice post 2',
+        isExcerpt: false,
+        externalLinks: [],
+      },
+    });
+    expect(b1.ok && b2.ok).toBe(true);
+    if (b1.ok) {
+      await extIdb.bookmarkUpdateState({
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        mutationId: 'mut_real_r1',
+        postId: '9101',
+        saveId: b1.saveId,
+        status: 'read',
+        requestCreatedAtMs: nowMs,
+        nowMs,
+      });
+    }
+
+    const afterWrites = await service.runHistory({
+      type: 'insights.history',
+      viewer: 'alice',
+      sourceTabId: 21,
+      command: {
+        partitionId: partAlice,
+        authorityEpoch: 1,
+        querySeq: 2,
+        windowDays: 7,
+        op: 'read',
+      },
+    });
+    expect(afterWrites.ok).toBe(true);
+    if (afterWrites.ok) {
+      expect(afterWrites.report.metrics.bookmarks_added_count?.summary.total).toBe(2);
+      expect(afterWrites.report.metrics.rereads_completed_count?.summary.total).toBe(1);
+    }
+
+    // Forward migration -> SHARED_SQLITE returns SHARED_DESKTOP_ONLY
+    const frozen = await extIdb.freezeForForwardMigration({
+      partitionId: partAlice,
+      migrationId: 'mig_real_1',
+      nowMs: nowMs + 1,
+    });
+    expect(frozen.ok).toBe(true);
+    await extIdb.confirmForwardMigrationCommitted({
+      partitionId: partAlice,
+      migrationId: 'mig_real_1',
+      newAuthorityEpoch: 2,
+      nowMs: nowMs + 2,
+    });
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 21,
+        command: {
+          partitionId: partAlice,
+          authorityEpoch: 2,
+          querySeq: 3,
+          windowDays: 7,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'SHARED_DESKTOP_ONLY' });
+
+    // Reverse migration back to EXT_IDB (epoch 3): acceptance history remains sealed (`UNAVAILABLE`), never re-enabled after migration!
+    if (frozen.ok) {
+      await extIdb.stageReverseMigrationBundle({
+        bundle: { ...frozen.bundle, migrationId: 'mig_real_rev_1' },
+        nowMs: nowMs + 3,
+      });
+      await extIdb.commitReverseMigration({
+        partitionId: partAlice,
+        migrationId: 'mig_real_rev_1',
+        newAuthorityEpoch: 3,
+        nowMs: nowMs + 4,
+      });
+    }
+    expect(
+      await service.runHistory({
+        type: 'insights.history',
+        viewer: 'alice',
+        sourceTabId: 21,
+        command: {
+          partitionId: partAlice,
+          authorityEpoch: 3,
+          querySeq: 4,
+          windowDays: 7,
+          op: 'read',
+        },
+      }),
+    ).toEqual({ ok: false, code: 'UNAVAILABLE' });
   });
 });

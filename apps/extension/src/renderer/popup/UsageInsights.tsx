@@ -1,20 +1,33 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { formatPartitionShortCode } from '@xh/domain';
-import type {
-  InsightsErrorCode,
-  InsightsFixed30DaySummaryPayload,
-  InsightsPartitionOption,
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  formatPartitionShortCode,
+  type HistoryCommand,
+  type HistoryReply,
+} from '@xh/domain';
+import { HistoryDashboard } from '@xh/ui/insights';
+import {
+  validHistoryCommand,
+  type InsightsErrorCode,
+  type InsightsFixed30DaySummaryPayload,
+  type InsightsPartitionOption,
 } from '../../messaging/registry';
 import {
   listInsightsPartitions,
   readBookmarkInsights,
+  runInsightsHistoryRequest,
   subscribeInsightsLocalChanges,
 } from '../runtime/popup';
+
+declare const __XH_TEST__: boolean;
+
+const STALE_CONTEXT_UI_MESSAGE =
+  '来源 X 标签页已关闭或已切换账号，请从已登录的 X 页面重新打开工作台';
 
 export interface UsageInsightsProps {
   readonly viewer: string;
   readonly sourceTabId?: number;
   readonly onContextInvalidated?: () => void;
+  readonly historyExperimentEnabled?: boolean;
 }
 
 interface ScopedSummaryRecord {
@@ -35,7 +48,9 @@ export function UsageInsights({
   viewer,
   sourceTabId,
   onContextInvalidated,
+  historyExperimentEnabled,
 }: UsageInsightsProps) {
+  const isHistoryEnabled = typeof __XH_TEST__ !== 'undefined' && __XH_TEST__ && (historyExperimentEnabled ?? true);
   const contextKey = `${viewer}:${sourceTabId ?? 'none'}`;
   const [boundContextKey, setBoundContextKey] = useState(contextKey);
   const [partitions, setPartitions] = useState<readonly InsightsPartitionOption[]>([]);
@@ -45,10 +60,13 @@ export function UsageInsights({
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryRecord, setSummaryRecord] = useState<ScopedSummaryRecord | null>(null);
   const [errorRecord, setErrorRecord] = useState<ScopedErrorRecord | null>(null);
+  const [historySessionGen, setHistorySessionGen] = useState(0);
 
   const listSeqRef = useRef(0);
   const querySeqRef = useRef(0);
   const recheckSeqRef = useRef(0);
+  const historySessionRef = useRef(0);
+  const selfHistorySettlingCountRef = useRef(0);
   const mountedRef = useRef(true);
   const liveViewerRef = useRef(viewer);
   liveViewerRef.current = viewer;
@@ -58,6 +76,10 @@ export function UsageInsights({
   liveContextKeyRef.current = contextKey;
   const livePartitionIdRef = useRef(selectedPartitionId);
   livePartitionIdRef.current = selectedPartitionId;
+  const livePartitionsRef = useRef(partitions);
+  livePartitionsRef.current = partitions;
+  const liveSummaryRecordRef = useRef(summaryRecord);
+  liveSummaryRecordRef.current = summaryRecord;
   const onContextInvalidatedRef = useRef(onContextInvalidated);
   onContextInvalidatedRef.current = onContextInvalidated;
 
@@ -70,6 +92,8 @@ export function UsageInsights({
     setSummaryLoading(false);
     setSummaryRecord(null);
     setErrorRecord(null);
+    historySessionRef.current += 1;
+    setHistorySessionGen(historySessionRef.current);
   }
 
   useEffect(() => {
@@ -79,6 +103,7 @@ export function UsageInsights({
       listSeqRef.current += 1;
       querySeqRef.current += 1;
       recheckSeqRef.current += 1;
+      historySessionRef.current += 1;
     };
   }, []);
 
@@ -115,7 +140,10 @@ export function UsageInsights({
         if (!reply || !reply.ok) {
           const code = reply?.code ?? 'STORAGE_ERROR';
           const msg = reply?.message ?? '无法读取当前账号资料库列表，请稍后重试';
+          historySessionRef.current += 1;
+          setHistorySessionGen(historySessionRef.current);
           setPartitions([]);
+          livePartitionsRef.current = [];
           setSelectedPartitionId('');
           livePartitionIdRef.current = '';
           setSummaryRecord(null);
@@ -126,6 +154,7 @@ export function UsageInsights({
           }
           return null;
         }
+        livePartitionsRef.current = reply.partitions;
         setPartitions(reply.partitions);
         if (!options?.preserveSelection) {
           setSelectedPartitionId('');
@@ -134,6 +163,8 @@ export function UsageInsights({
           const currentSelected = livePartitionIdRef.current;
           if (currentSelected && !reply.partitions.some(p => p.partitionId === currentSelected)) {
             querySeqRef.current += 1;
+            historySessionRef.current += 1;
+            setHistorySessionGen(historySessionRef.current);
             livePartitionIdRef.current = '';
             setSelectedPartitionId('');
             setSummaryRecord(null);
@@ -148,7 +179,10 @@ export function UsageInsights({
           myListSeq === listSeqRef.current &&
           liveContextKeyRef.current === reqContextKey
         ) {
+          historySessionRef.current += 1;
+          setHistorySessionGen(historySessionRef.current);
           setPartitions([]);
+          livePartitionsRef.current = [];
           setSelectedPartitionId('');
           livePartitionIdRef.current = '';
           setSummaryRecord(null);
@@ -174,6 +208,7 @@ export function UsageInsights({
       targetPartitionId: string,
       expectedAuthorityEpoch?: number,
       allowEpochRetry = true,
+      preserveExistingSummaryDuringCheck = false,
     ): Promise<void> => {
       const reqViewer = liveViewerRef.current;
       const reqTabId = liveSourceTabIdRef.current;
@@ -183,9 +218,11 @@ export function UsageInsights({
       }
 
       const myQuerySeq = ++querySeqRef.current;
-      setSummaryLoading(true);
-      setSummaryRecord(null);
-      setErrorRecord(null);
+      if (!preserveExistingSummaryDuringCheck) {
+        setSummaryLoading(true);
+        setSummaryRecord(null);
+        setErrorRecord(null);
+      }
 
       let retryingSamePartition = false;
       try {
@@ -209,9 +246,12 @@ export function UsageInsights({
           return;
         }
         if (!reply.ok) {
+          historySessionRef.current += 1;
+          setHistorySessionGen(historySessionRef.current);
           setSummaryRecord(null);
           if (reply.code === 'STALE_CONTEXT') {
             setPartitions([]);
+            livePartitionsRef.current = [];
             setSelectedPartitionId('');
             livePartitionIdRef.current = '';
             setErrorRecord(null);
@@ -221,6 +261,7 @@ export function UsageInsights({
           }
           if (reply.code === 'EPOCH_MISMATCH' && allowEpochRetry) {
             retryingSamePartition = true;
+            setSummaryLoading(true);
             const latestPartitions = await loadPartitions({ preserveSelection: true });
             if (
               !mountedRef.current ||
@@ -241,6 +282,7 @@ export function UsageInsights({
               targetPartitionId,
               refreshedTarget.authorityEpoch,
               false,
+              false,
             );
             return;
           }
@@ -256,6 +298,16 @@ export function UsageInsights({
           return;
         }
 
+        const prevSummary = liveSummaryRecordRef.current;
+        if (
+          preserveExistingSummaryDuringCheck &&
+          prevSummary &&
+          prevSummary.partitionId === targetPartitionId &&
+          prevSummary.authorityEpoch !== reply.authorityEpoch
+        ) {
+          historySessionRef.current += 1;
+          setHistorySessionGen(historySessionRef.current);
+        }
         setErrorRecord(null);
         setSummaryRecord({
           contextKey: reqContextKey,
@@ -270,6 +322,8 @@ export function UsageInsights({
           liveContextKeyRef.current === reqContextKey &&
           livePartitionIdRef.current === targetPartitionId
         ) {
+          historySessionRef.current += 1;
+          setHistorySessionGen(historySessionRef.current);
           setSummaryRecord(null);
           setErrorRecord({
             contextKey: reqContextKey,
@@ -293,14 +347,39 @@ export function UsageInsights({
     [loadPartitions],
   );
 
+  const quietVerifyActiveSelection = useCallback(async () => {
+    const reqContextKey = liveContextKeyRef.current;
+    const currentSelected = livePartitionIdRef.current;
+    if (!liveViewerRef.current || !currentSelected) return;
+
+    const myRecheckSeq = ++recheckSeqRef.current;
+    const latestPartitions = await loadPartitions({ preserveSelection: true });
+    if (
+      !mountedRef.current ||
+      myRecheckSeq !== recheckSeqRef.current ||
+      liveContextKeyRef.current !== reqContextKey ||
+      livePartitionIdRef.current !== currentSelected
+    ) {
+      return;
+    }
+    const matched = latestPartitions?.find(p => p.partitionId === currentSelected);
+    if (!matched) {
+      setSummaryLoading(false);
+      return;
+    }
+    await fetchPartitionInsights(currentSelected, matched.authorityEpoch, true, true);
+  }, [fetchPartitionInsights, loadPartitions]);
+
   const recheckActiveSelection = useCallback(async () => {
     const reqContextKey = liveContextKeyRef.current;
     const currentSelected = livePartitionIdRef.current;
     if (!liveViewerRef.current) return;
 
     const myRecheckSeq = ++recheckSeqRef.current;
-    // Synchronously clear any displayed stats before re-verifying the selected partition.
+    // Synchronously clear any displayed stats & history dashboard before re-verifying the selected partition.
     querySeqRef.current += 1;
+    historySessionRef.current += 1;
+    setHistorySessionGen(historySessionRef.current);
     setSummaryRecord(null);
     setErrorRecord(null);
 
@@ -324,14 +403,17 @@ export function UsageInsights({
       setSummaryLoading(false);
       return;
     }
-    await fetchPartitionInsights(currentSelected, matched.authorityEpoch, true);
+    await fetchPartitionInsights(currentSelected, matched.authorityEpoch, true, false);
   }, [fetchPartitionInsights, loadPartitions]);
 
   useEffect(() => {
     listSeqRef.current += 1;
     querySeqRef.current += 1;
     recheckSeqRef.current += 1;
+    historySessionRef.current += 1;
+    setHistorySessionGen(historySessionRef.current);
     livePartitionIdRef.current = '';
+    livePartitionsRef.current = [];
     setPartitions([]);
     setSelectedPartitionId('');
     setSummaryRecord(null);
@@ -348,6 +430,10 @@ export function UsageInsights({
   useEffect(() => {
     if (!viewer) return;
     const unsubscribeLocal = subscribeInsightsLocalChanges(() => {
+      if (selfHistorySettlingCountRef.current > 0) {
+        void quietVerifyActiveSelection();
+        return;
+      }
       void recheckActiveSelection();
     });
     const onFocus = () => {
@@ -375,11 +461,13 @@ export function UsageInsights({
         document.removeEventListener('visibilitychange', onVisibility);
       }
     };
-  }, [viewer, sourceTabId, recheckActiveSelection]);
+  }, [viewer, sourceTabId, quietVerifyActiveSelection, recheckActiveSelection]);
 
   function handlePartitionChange(nextPartitionId: string) {
     recheckSeqRef.current += 1;
     querySeqRef.current += 1;
+    historySessionRef.current += 1;
+    setHistorySessionGen(historySessionRef.current);
     livePartitionIdRef.current = nextPartitionId;
     setSelectedPartitionId(nextPartitionId);
     setSummaryRecord(null);
@@ -389,7 +477,7 @@ export function UsageInsights({
       return;
     }
     const matched = partitions.find(p => p.partitionId === nextPartitionId);
-    void fetchPartitionInsights(nextPartitionId, matched?.authorityEpoch, true);
+    void fetchPartitionInsights(nextPartitionId, matched?.authorityEpoch, true, false);
   }
 
   function handleManualRefresh() {
@@ -397,12 +485,205 @@ export function UsageInsights({
   }
 
   const allPartitionIds = partitions.map(p => p.partitionId);
-  const activeSummary =
+  const activeSummaryRecord =
     summaryRecord &&
     summaryRecord.contextKey === contextKey &&
     summaryRecord.partitionId === selectedPartitionId
-      ? summaryRecord.summary
+      ? summaryRecord
       : null;
+  const activeSummary = activeSummaryRecord ? activeSummaryRecord.summary : null;
+  const activePartitionId = activeSummaryRecord?.partitionId ?? '';
+  const activeAuthorityEpoch = activeSummaryRecord?.authorityEpoch ?? 0;
+
+  const boundRunHistory = useMemo(() => {
+    if (!isHistoryEnabled || !activePartitionId || activeAuthorityEpoch < 1) {
+      return null;
+    }
+    const boundContextKey = contextKey;
+    const boundViewer = viewer;
+    const boundTabId = sourceTabId;
+    const boundPartitionId = activePartitionId;
+    const boundEpoch = activeAuthorityEpoch;
+    const boundSession = historySessionGen;
+
+    let sessionCallOrder = 0;
+    let latestReadOrder = 0;
+    let latestMutationOrder = 0;
+    let highestReadQuerySeq = 0;
+
+    return async (command: HistoryCommand): Promise<HistoryReply> => {
+      if (!isHistoryEnabled) {
+        return { ok: false, code: 'UNAVAILABLE' };
+      }
+      if (
+        !mountedRef.current ||
+        liveContextKeyRef.current !== boundContextKey ||
+        liveViewerRef.current !== boundViewer ||
+        liveSourceTabIdRef.current !== boundTabId ||
+        livePartitionIdRef.current !== boundPartitionId ||
+        historySessionRef.current !== boundSession
+      ) {
+        return { ok: false, code: 'STALE_CONTEXT' };
+      }
+      if (!command || typeof command !== 'object') {
+        return { ok: false, code: 'INVALID_INPUT' };
+      }
+      if (typeof command.partitionId === 'string' && command.partitionId.trim().length === 0) {
+        return { ok: false, code: 'PARTITION_REQUIRED' };
+      }
+      if (!validHistoryCommand(command)) {
+        return { ok: false, code: 'INVALID_INPUT' };
+      }
+      if (command.partitionId !== boundPartitionId) {
+        return { ok: false, code: 'FORBIDDEN' };
+      }
+      if (command.authorityEpoch !== boundEpoch) {
+        return { ok: false, code: 'EPOCH_MISMATCH' };
+      }
+      const partOpt = livePartitionsRef.current.find(p => p.partitionId === boundPartitionId);
+      if (!partOpt) {
+        return { ok: false, code: 'FORBIDDEN' };
+      }
+      if (partOpt.mode === 'SHARED_SQLITE') {
+        return { ok: false, code: 'SHARED_DESKTOP_ONLY' };
+      }
+      if (partOpt.mode !== 'EXT_IDB') {
+        return { ok: false, code: 'STORAGE_ERROR' };
+      }
+      if (partOpt.authorityEpoch !== boundEpoch) {
+        return { ok: false, code: 'EPOCH_MISMATCH' };
+      }
+
+      if (command.op === 'read') {
+        if (command.querySeq <= highestReadQuerySeq) {
+          return { ok: false, code: 'STALE_CONTEXT' };
+        }
+        highestReadQuerySeq = command.querySeq;
+      }
+
+      const myOrder = ++sessionCallOrder;
+      if (command.op === 'read') {
+        latestReadOrder = myOrder;
+      } else {
+        latestMutationOrder = myOrder;
+        selfHistorySettlingCountRef.current += 1;
+      }
+
+      let reply: HistoryReply;
+      try {
+        reply = await runInsightsHistoryRequest(
+          {
+            type: 'insights.history',
+            viewer: boundViewer,
+            ...(boundTabId !== undefined ? { sourceTabId: boundTabId } : {}),
+            command,
+          },
+          { historyExperimentEnabled: isHistoryEnabled },
+        );
+      } finally {
+        if (command.op !== 'read') {
+          setTimeout(() => {
+            selfHistorySettlingCountRef.current = Math.max(
+              0,
+              selfHistorySettlingCountRef.current - 1,
+            );
+          }, 0);
+        }
+      }
+
+      if (
+        !mountedRef.current ||
+        liveContextKeyRef.current !== boundContextKey ||
+        liveViewerRef.current !== boundViewer ||
+        liveSourceTabIdRef.current !== boundTabId ||
+        livePartitionIdRef.current !== boundPartitionId ||
+        historySessionRef.current !== boundSession
+      ) {
+        return { ok: false, code: 'STALE_CONTEXT' };
+      }
+      if (command.op === 'read' && (myOrder < latestReadOrder || myOrder < latestMutationOrder)) {
+        return { ok: false, code: 'STALE_CONTEXT' };
+      }
+      if (command.op !== 'read' && myOrder < latestMutationOrder) {
+        return { ok: false, code: 'REV_CONFLICT' };
+      }
+
+      if (!reply.ok) {
+        if (reply.code === 'STALE_CONTEXT') {
+          historySessionRef.current += 1;
+          setHistorySessionGen(historySessionRef.current);
+          setPartitions([]);
+          livePartitionsRef.current = [];
+          setSelectedPartitionId('');
+          livePartitionIdRef.current = '';
+          setSummaryRecord(null);
+          setErrorRecord(null);
+          setListError(STALE_CONTEXT_UI_MESSAGE);
+          onContextInvalidatedRef.current?.();
+        } else if (reply.code === 'SHARED_DESKTOP_ONLY') {
+          historySessionRef.current += 1;
+          setHistorySessionGen(historySessionRef.current);
+          setSummaryRecord(null);
+          setErrorRecord({
+            contextKey: boundContextKey,
+            partitionId: boundPartitionId,
+            code: 'SHARED_DESKTOP_ONLY',
+            message: '请在桌面工作台查看',
+          });
+          void loadPartitions({ preserveSelection: true });
+        } else if (reply.code === 'MIGRATION_FROZEN') {
+          historySessionRef.current += 1;
+          setHistorySessionGen(historySessionRef.current);
+          setSummaryRecord(null);
+          setErrorRecord({
+            contextKey: boundContextKey,
+            partitionId: boundPartitionId,
+            code: 'MIGRATION_FROZEN',
+            message: '该资料库正在切换存储位置，请完成后再查看',
+          });
+        } else if (reply.code === 'FORBIDDEN') {
+          historySessionRef.current += 1;
+          setHistorySessionGen(historySessionRef.current);
+          setSummaryRecord(null);
+          setErrorRecord({
+            contextKey: boundContextKey,
+            partitionId: boundPartitionId,
+            code: 'FORBIDDEN',
+            message: '无法核实当前账号与资料库的绑定，已停止显示统计。请核对 X 账号或重新选择资料库。',
+          });
+          void loadPartitions({ preserveSelection: true });
+        } else if (reply.code === 'EPOCH_MISMATCH') {
+          void recheckActiveSelection();
+        }
+        return reply;
+      }
+
+      const latestPartOpt = livePartitionsRef.current.find(
+        p => p.partitionId === boundPartitionId,
+      );
+      if (!latestPartOpt || latestPartOpt.mode !== 'EXT_IDB') {
+        return {
+          ok: false,
+          code: latestPartOpt?.mode === 'SHARED_SQLITE' ? 'SHARED_DESKTOP_ONLY' : 'FORBIDDEN',
+        };
+      }
+      if (latestPartOpt.authorityEpoch !== boundEpoch) {
+        return { ok: false, code: 'EPOCH_MISMATCH' };
+      }
+
+      return reply;
+    };
+  }, [
+    activeAuthorityEpoch,
+    activePartitionId,
+    contextKey,
+    historySessionGen,
+    isHistoryEnabled,
+    loadPartitions,
+    recheckActiveSelection,
+    sourceTabId,
+    viewer,
+  ]);
   const activeError =
     errorRecord &&
     errorRecord.contextKey === contextKey &&
@@ -430,8 +711,19 @@ export function UsageInsights({
         <div>
           <h1 className="xh-ext-insights-title">使用洞察</h1>
           <p className="xh-ext-insights-disclosure" data-testid="xh-insights-local-disclosure">
-            <strong>仅在本机即时计算，未记录使用历史</strong>
-            <span>，不采集浏览行为或联网上报。</span>
+            {isHistoryEnabled ? (
+              <>
+                <strong>本机历史统计（验收版）</strong>
+                <span>
+                  。仅在核实当前账号后记录每日新增收藏与已读次数。历史不回填，数据不上传。
+                </span>
+              </>
+            ) : (
+              <>
+                <strong>仅在本机即时计算，未记录使用历史</strong>
+                <span>，不采集浏览行为或联网上报。</span>
+              </>
+            )}
           </p>
         </div>
       </header>
@@ -526,12 +818,22 @@ export function UsageInsights({
         >
           {activeError.message}
         </div>
-      ) : activeSummary ? (
-        <section
-          aria-labelledby="xh-insights-card-title"
-          data-testid="xh-insights-card"
-          className="xh-ext-insights-card"
-        >
+      ) : activeSummary && activeSummaryRecord ? (
+        <>
+          {isHistoryEnabled && boundRunHistory ? (
+            <HistoryDashboard
+              key={`${contextKey}:${activeSummaryRecord.partitionId}:${activeSummaryRecord.authorityEpoch}:${historySessionGen}`}
+              partitionId={activeSummaryRecord.partitionId}
+              authorityEpoch={activeSummaryRecord.authorityEpoch}
+              canManage={true}
+              run={boundRunHistory}
+            />
+          ) : null}
+          <section
+            aria-labelledby="xh-insights-card-title"
+            data-testid="xh-insights-card"
+            className="xh-ext-insights-card"
+          >
           <div className="xh-ext-insights-card-head">
             <div>
               <h2 id="xh-insights-card-title" className="xh-ext-insights-card-title">
@@ -649,6 +951,7 @@ export function UsageInsights({
             分母为含今日在内的近 30 个本地自然日内新增、且当前未删除的收藏总数；已删除的收藏不计入。
           </p>
         </section>
+        </>
       ) : null}
     </div>
   );
