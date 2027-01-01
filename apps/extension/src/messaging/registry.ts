@@ -2,6 +2,7 @@ import {
   isValidDisplayedRefCardPost,
   isValidPartitionId,
   isValidRefCardReqId,
+  type AuthorityMode,
   type DisplayedRefCardPost,
 } from '@xh/contracts';
 import type { Settings } from '@xh/domain/filtering';
@@ -274,6 +275,146 @@ export function validLibraryWatchMessage(value: unknown): value is LibraryWatchC
     typeof p.viewer === 'string' &&
     /^[a-z0-9_]{1,15}$/.test(p.viewer) &&
     isValidPartitionId(p.partitionId) &&
+    isValidOptionalTabId(p.sourceTabId)
+  );
+}
+
+export const INSIGHTS_WATCH_PORT_NAME = 'xh.insights.watch' as const;
+export const INSIGHTS_IDB_BROADCAST_CHANNEL = 'xh.ext.idb.v1' as const;
+
+export interface InsightsLocalInvalidationEvent {
+  readonly type: 'insights.changed';
+}
+
+export interface InsightsPartitionOption {
+  readonly partitionId: string;
+  readonly mode: AuthorityMode;
+  readonly authorityEpoch: number;
+}
+
+export type InsightsErrorCode =
+  | 'INVALID_INPUT'
+  | 'PARTITION_REQUIRED'
+  | 'INVALID_PARTITION'
+  | 'STALE_CONTEXT'
+  | 'FORBIDDEN'
+  | 'EPOCH_MISMATCH'
+  | 'MIGRATION_FROZEN'
+  | 'SHARED_DESKTOP_ONLY'
+  | 'INVALID_TIME_ZONE'
+  | 'STORAGE_ERROR';
+
+export interface InsightsListPartitionsRequest {
+  readonly type: 'insights.listPartitions';
+  readonly viewer: string;
+  readonly sourceTabId?: number;
+}
+
+export type InsightsListPartitionsReply =
+  | {
+      readonly ok: true;
+      readonly partitions: readonly InsightsPartitionOption[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: InsightsErrorCode;
+      readonly message: string;
+    };
+
+export interface InsightsBookmarkRatesRequest {
+  readonly type: 'insights.readBookmarkRates';
+  readonly viewer: string;
+  readonly partitionId: string;
+  readonly querySeq: number;
+  readonly expectedAuthorityEpoch?: number;
+  readonly sourceTabId?: number;
+}
+
+export interface InsightsRatePayload {
+  readonly fractionText: string;
+  readonly percentageText: string | null;
+}
+
+export interface InsightsFixed30DaySummaryPayload {
+  readonly timeZone: string;
+  readonly startDate: string;
+  readonly endDate: string;
+  readonly totalActiveCount: number;
+  readonly readCount: number;
+  readonly archivedCount: number;
+  readonly unreadCount: number;
+  readonly processedCount: number;
+  readonly readingCompletionRate: InsightsRatePayload;
+  readonly processedRate: InsightsRatePayload;
+}
+
+export type InsightsBookmarkRatesReply =
+  | {
+      readonly ok: true;
+      readonly querySeq: number;
+      readonly authorityEpoch: number;
+      readonly summary: InsightsFixed30DaySummaryPayload;
+    }
+  | {
+      readonly ok: false;
+      readonly code: InsightsErrorCode;
+      readonly message: string;
+      readonly querySeq?: number;
+    };
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+const ALLOWED_LIST_PARTITIONS_KEYS = new Set(['type', 'viewer', 'sourceTabId']);
+const ALLOWED_READ_RATES_KEYS = new Set([
+  'type',
+  'viewer',
+  'partitionId',
+  'querySeq',
+  'expectedAuthorityEpoch',
+  'sourceTabId',
+]);
+
+function hasOnlyAllowedPlainKeys(
+  value: unknown,
+  allowedKeys: ReadonlySet<string>,
+): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
+  return Object.keys(value).every(key => allowedKeys.has(key));
+}
+
+export function validInsightsListPartitionsMessage(
+  value: unknown,
+): value is InsightsListPartitionsRequest {
+  if (!hasOnlyAllowedPlainKeys(value, ALLOWED_LIST_PARTITIONS_KEYS)) return false;
+  const p = value as Partial<InsightsListPartitionsRequest>;
+  return (
+    p.type === 'insights.listPartitions' &&
+    typeof p.viewer === 'string' &&
+    /^[a-z0-9_]{1,15}$/.test(p.viewer) &&
+    isValidOptionalTabId(p.sourceTabId)
+  );
+}
+
+export function validInsightsBookmarkRatesMessage(
+  value: unknown,
+): value is InsightsBookmarkRatesRequest {
+  if (!hasOnlyAllowedPlainKeys(value, ALLOWED_READ_RATES_KEYS)) return false;
+  const p = value as Partial<InsightsBookmarkRatesRequest>;
+  return (
+    p.type === 'insights.readBookmarkRates' &&
+    typeof p.viewer === 'string' &&
+    /^[a-z0-9_]{1,15}$/.test(p.viewer) &&
+    (p.partitionId === undefined || (typeof p.partitionId === 'string' && p.partitionId.length <= 64)) &&
+    isPositiveSafeInteger(p.querySeq) &&
+    (p.expectedAuthorityEpoch === undefined || isPositiveSafeInteger(p.expectedAuthorityEpoch)) &&
     isValidOptionalTabId(p.sourceTabId)
   );
 }

@@ -1,4 +1,5 @@
 import { isValidPartitionId } from '@xh/contracts';
+import { INSIGHTS_IDB_BROADCAST_CHANNEL } from '../../../messaging/registry';
 import type { ExtensionDbBackend, ExtensionStoreSnapshot, Scope } from './repositories';
 
 const tables = ['ledgers', 'bookmarks', 'tombstones', 'reminders', 'footprints', 'timelines',
@@ -96,7 +97,18 @@ export function createIndexedDbExtensionBackend(name = 'xhelper_ext_v1'): Extens
         };
         let result: T;
         let pending = names.length;
-        tx.oncomplete = () => resolve(result);
+        tx.oncomplete = () => {
+          if (mode === 'readwrite' && typeof BroadcastChannel !== 'undefined') {
+            try {
+              const ch = new BroadcastChannel(INSIGHTS_IDB_BROADCAST_CHANNEL);
+              ch.postMessage({ type: 'insights.changed' });
+              ch.close();
+            } catch {
+              /* Ignore in environments without BroadcastChannel support */
+            }
+          }
+          resolve(result);
+        };
         tx.onabort = () => reject(tx.error ?? new Error('IDB_ABORTED'));
         const changes: (() => void)[] = [];
         for (const table of names) {

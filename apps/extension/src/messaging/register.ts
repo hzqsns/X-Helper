@@ -1,8 +1,11 @@
 import { filterKey, handleOf } from '@xh/domain/filtering';
 import { isBound, loadFilter, projectFilter, storeFilter } from '../main/core/filter-storage';
 import {
+  INSIGHTS_WATCH_PORT_NAME,
   LIBRARY_WATCH_PORT_NAME,
   isValidOptionalTabId,
+  validInsightsBookmarkRatesMessage,
+  validInsightsListPartitionsMessage,
   validLibraryMessage,
   validPatchPersonalMessage,
   validSendRefCardMessage,
@@ -25,6 +28,29 @@ export function isTrustedExtensionUiUrl(
     }
   }
   return false;
+}
+
+export function isTrustedWorkbenchUrl(
+  rawUrl: string | undefined,
+  resolvePageUrl: (page: string) => string,
+): boolean {
+  if (!rawUrl) return false;
+  const exact = resolvePageUrl('workbench.html');
+  return rawUrl === exact || rawUrl.startsWith(exact + '?') || rawUrl.startsWith(exact + '#');
+}
+
+export function isTrustedWorkbenchTopFrameSender(
+  sender: { id?: string; frameId?: number; url?: string } | undefined,
+  expectedExtensionId: string | undefined,
+  resolvePageUrl: (page: string) => string,
+): boolean {
+  if (!sender || !expectedExtensionId || sender.id !== expectedExtensionId) {
+    return false;
+  }
+  if (typeof sender.frameId !== 'number' || sender.frameId !== 0) {
+    return false;
+  }
+  return isTrustedWorkbenchUrl(sender.url, resolvePageUrl);
 }
 
 export function isTrustedXTopFrameSender(sender: {
@@ -53,6 +79,21 @@ export function registerMessages() {
   let runtime: ReturnType<typeof assembleExtensionRuntime> | undefined;
 
   chrome.runtime.onConnect?.addListener(port => {
+    if (port.name === INSIGHTS_WATCH_PORT_NAME) {
+      if (
+        !isTrustedWorkbenchTopFrameSender(
+          port.sender,
+          chrome.runtime.id,
+          page => chrome.runtime.getURL(page),
+        )
+      ) {
+        port.disconnect();
+        return;
+      }
+      runtime ??= assembleExtensionRuntime();
+      runtime.attachInsightsWatchPort(port);
+      return;
+    }
     if (
       port.name !== LIBRARY_WATCH_PORT_NAME ||
       port.sender?.id !== chrome.runtime.id ||
@@ -143,6 +184,41 @@ export function registerMessages() {
           });
         }
       })();
+      return true;
+    }
+
+    if (
+      message &&
+      typeof message === 'object' &&
+      'type' in message &&
+      (message.type === 'insights.listPartitions' || message.type === 'insights.readBookmarkRates')
+    ) {
+      const trustedWorkbenchTopFrame = isTrustedWorkbenchTopFrameSender(
+        sender,
+        chrome.runtime.id,
+        page => chrome.runtime.getURL(page),
+      );
+      if (!trustedWorkbenchTopFrame) {
+        if (trustedUi) {
+          reply({ ok: false, code: 'FORBIDDEN', message: '仅扩展独立工作台可访问使用洞察' });
+        }
+        return;
+      }
+      if (message.type === 'insights.listPartitions') {
+        if (!validInsightsListPartitionsMessage(message)) {
+          reply({ ok: false, code: 'INVALID_INPUT', message: '请求参数无效' });
+          return;
+        }
+        runtime ??= assembleExtensionRuntime();
+        void runtime.insights.listPartitions(message).then(reply);
+        return true;
+      }
+      if (!validInsightsBookmarkRatesMessage(message)) {
+        reply({ ok: false, code: 'INVALID_INPUT', message: '请求参数无效' });
+        return;
+      }
+      runtime ??= assembleExtensionRuntime();
+      void runtime.insights.readBookmarkRates(message).then(reply);
       return true;
     }
 

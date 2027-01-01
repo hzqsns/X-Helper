@@ -803,4 +803,94 @@ describe('extension library composition (P1-01 & P1-02)', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('exposes runtime.insights without ever connecting Native Messaging or touching bindingStore on SHARED_SQLITE partitions (F08)', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const partLocal = 'part_alice_local_f08';
+    const partShared = 'part_alice_shared_f08';
+    const fixedNow = Date.parse('2026-12-28T12:00:00+08:00');
+
+    await extIdb.ensurePartition({ partitionId: partLocal, displayHandle: 'alice', nowMs: fixedNow });
+    await extIdb.ensurePartition({ partitionId: partShared, displayHandle: 'alice', nowMs: fixedNow });
+    await extIdb.freezeForForwardMigration({ partitionId: partShared, migrationId: 'mig_f08', nowMs: fixedNow });
+    await extIdb.confirmForwardMigrationCommitted({
+      partitionId: partShared,
+      migrationId: 'mig_f08',
+      newAuthorityEpoch: 2,
+      nowMs: fixedNow,
+    });
+
+    let rpcCalls = 0;
+    let bindingCalls = 0;
+    const runtime = assembleExtensionRuntime({
+      backend,
+      now: () => fixedNow,
+      timeZone: () => 'Asia/Shanghai',
+      activeTabFn: async () => 11,
+      bindingStore: async () => {
+        bindingCalls += 1;
+        return undefined;
+      },
+      sharedRpc: createStubSharedRpc({
+        async invokeRaw() {
+          rpcCalls += 1;
+          return { ok: false, code: 'CORE_UNAVAILABLE', error: 'must not be called' };
+        },
+        async searchPartition() {
+          rpcCalls += 1;
+          return { ok: false, code: 'CORE_UNAVAILABLE', error: 'must not be called' };
+        },
+      }),
+    });
+
+    const localRes = await runtime.insights.readBookmarkRates({
+      type: 'insights.readBookmarkRates',
+      viewer: 'alice',
+      partitionId: partLocal,
+      querySeq: 1,
+      sourceTabId: 11,
+    });
+    expect(localRes.ok).toBe(true);
+    if (localRes.ok) {
+      expect(localRes.summary.totalActiveCount).toBe(0);
+      expect(localRes.summary.readingCompletionRate.fractionText).toBe('0/0');
+      expect(localRes.summary.readingCompletionRate.percentageText).toBeNull();
+    }
+
+    const sharedRes = await runtime.insights.readBookmarkRates({
+      type: 'insights.readBookmarkRates',
+      viewer: 'alice',
+      partitionId: partShared,
+      querySeq: 2,
+      sourceTabId: 11,
+    });
+    expect(sharedRes).toEqual({
+      ok: false,
+      code: 'SHARED_DESKTOP_ONLY',
+      message: '请在桌面工作台查看',
+      querySeq: 2,
+    });
+    expect(rpcCalls).toBe(0);
+    expect(bindingCalls).toBe(0);
+
+    // Local insights watch port receives intra-extension invalidation on library create without touching sharedRpc
+    const pushedEvents: unknown[] = [];
+    const discListeners: (() => void)[] = [];
+    runtime.attachInsightsWatchPort({
+      postMessage(msg) {
+        pushedEvents.push(msg);
+      },
+      disconnect() {},
+      onDisconnect: {
+        addListener(fn) {
+          discListeners.push(fn);
+        },
+      },
+    });
+    await runtime.library({ type: 'library', action: 'create', viewer: 'alice', sourceTabId: 11 });
+    expect(pushedEvents).toEqual([{ type: 'insights.changed' }]);
+    expect(rpcCalls).toBe(0);
+    discListeners.forEach(fn => fn());
+  });
 });

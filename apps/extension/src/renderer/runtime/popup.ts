@@ -1,7 +1,13 @@
 import type { DiagnosticSummary } from '../content/diagnostics';
 import { handleOf } from '@xh/domain';
 import {
+  INSIGHTS_IDB_BROADCAST_CHANNEL,
+  INSIGHTS_WATCH_PORT_NAME,
   LIBRARY_WATCH_PORT_NAME,
+  type InsightsBookmarkRatesReply,
+  type InsightsBookmarkRatesRequest,
+  type InsightsListPartitionsReply,
+  type InsightsListPartitionsRequest,
   type LibraryReply,
   type LibraryRequest,
   type LibraryWatchClientMessage,
@@ -186,7 +192,7 @@ export async function controlDiagnostics(
 export async function openExtensionWorkbench(params: {
   tabId?: number;
   viewer?: string;
-  section?: 'library' | 'rules' | 'allowed' | 'settings';
+  section?: 'library' | 'insights' | 'rules' | 'allowed' | 'settings';
 }): Promise<void> {
   const qs = new URLSearchParams();
   if (params.tabId !== undefined) qs.set('tabId', String(params.tabId));
@@ -203,6 +209,80 @@ export function saveRules(request: SaveRequest): Promise<SaveResult> {
 
 export function libraryRequest(input: LibraryRequest): Promise<LibraryReply> {
   return chrome.runtime.sendMessage(input);
+}
+
+export function listInsightsPartitions(
+  input: InsightsListPartitionsRequest,
+): Promise<InsightsListPartitionsReply> {
+  return chrome.runtime.sendMessage(input);
+}
+
+export function readBookmarkInsights(
+  input: InsightsBookmarkRatesRequest,
+): Promise<InsightsBookmarkRatesReply> {
+  return chrome.runtime.sendMessage(input);
+}
+
+/**
+ * Subscribes strictly to intra-extension local changes (BroadcastChannel on IDB writes + local
+ * background port) so cross-window migrations immediately clear & recheck without polling Native Host.
+ */
+export function subscribeInsightsLocalChanges(onChanged: () => void): () => void {
+  let closed = false;
+  let channel: BroadcastChannel | null = null;
+  let port: chrome.runtime.Port | null = null;
+
+  const emit = () => {
+    if (!closed) {
+      onChanged();
+    }
+  };
+
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      channel = new BroadcastChannel(INSIGHTS_IDB_BROADCAST_CHANNEL);
+      channel.onmessage = () => emit();
+    } catch {
+      channel = null;
+    }
+  }
+
+  if (typeof chrome !== 'undefined' && typeof chrome.runtime?.connect === 'function') {
+    try {
+      port = chrome.runtime.connect({ name: INSIGHTS_WATCH_PORT_NAME });
+      port.onMessage.addListener((raw: unknown) => {
+        if (raw && typeof raw === 'object' && 'type' in raw && raw.type === 'insights.changed') {
+          emit();
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        port = null;
+      });
+    } catch {
+      port = null;
+    }
+  }
+
+  return () => {
+    if (closed) return;
+    closed = true;
+    if (channel) {
+      try {
+        channel.close();
+      } catch {
+        /* ignore */
+      }
+      channel = null;
+    }
+    if (port) {
+      try {
+        port.disconnect();
+      } catch {
+        /* ignore */
+      }
+      port = null;
+    }
+  };
 }
 
 export function subscribeLibraryPartitionWatch(

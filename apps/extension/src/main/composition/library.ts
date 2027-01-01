@@ -1,4 +1,8 @@
 import { downloadCache } from '../core/storage/download-cache';
+import {
+  createExtensionInsightsService,
+  type ExtensionInsightsService,
+} from '../business/insights';
 import { nextMedia, finishSwitched } from '../business/migration/media';
 import {
   createExtensionRefCardSender,
@@ -9,6 +13,7 @@ import { isValidPartitionId } from '@xh/contracts';
 import {
   actions,
   validLibraryWatchMessage,
+  type InsightsLocalInvalidationEvent,
   type LibraryRequest,
   type LibraryReply,
   type LibraryWatchServerEvent,
@@ -44,6 +49,7 @@ export interface AssembleLibraryDeps {
   createPartitionId?: () => string;
   createMutationId?: () => string;
   now?: () => number;
+  timeZone?: () => string;
 }
 
 async function defaultVerifyTabPost(params: {
@@ -80,10 +86,18 @@ export interface LibraryWatchPortLike {
   onDisconnect: { addListener(fn: () => void): void };
 }
 
+export interface InsightsWatchPortLike {
+  postMessage(msg: InsightsLocalInvalidationEvent): void;
+  disconnect(): void;
+  onDisconnect: { addListener(fn: () => void): void };
+}
+
 export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   library: (input: LibraryRequest) => Promise<LibraryReply>;
+  insights: ExtensionInsightsService;
   sendRefCard: (tabId: number, input: Omit<SendRefCardRequest, 'type'>) => Promise<SendRefCardResult>;
   attachWatchPort: (port: LibraryWatchPortLike) => void;
+  attachInsightsWatchPort: (port: InsightsWatchPortLike) => void;
 } {
   const backend = deps.backend ?? createIndexedDbExtensionBackend();
   const extIdb = createExtensionIdbProvider(backend);
@@ -95,6 +109,37 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   const createPartitionId = deps.createPartitionId ?? (() => 'part_' + crypto.randomUUID().replaceAll('-', ''));
   const createMutationId = deps.createMutationId ?? (() => crypto.randomUUID());
   const now = deps.now ?? (() => Date.now());
+  const timeZone =
+    deps.timeZone ??
+    (() => {
+      try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';
+      } catch {
+        return '';
+      }
+    });
+  const insights = createExtensionInsightsService({
+    backend,
+    activeTabFn,
+    now,
+    timeZone,
+  });
+  const insightsWatchPorts = new Set<InsightsWatchPortLike>();
+  function notifyInsightsWatchers(): void {
+    for (const port of [...insightsWatchPorts]) {
+      try {
+        port.postMessage({ type: 'insights.changed' });
+      } catch {
+        insightsWatchPorts.delete(port);
+      }
+    }
+  }
+  function attachInsightsWatchPort(port: InsightsWatchPortLike): void {
+    insightsWatchPorts.add(port);
+    port.onDisconnect.addListener(() => {
+      insightsWatchPorts.delete(port);
+    });
+  }
   const router = createExtensionStorageRouter({ extIdb, sharedRpc, cache: deps.cache ?? downloadCache });
   const busy = new Set<string>();
   const sendRefCard = createExtensionRefCardSender({
@@ -341,10 +386,23 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     const key = input.partitionId ?? input.viewer;
     if (busy.has(key)) return failure('当前分区正在处理上一项操作');
     busy.add(key);
+    const shouldBroadcastLocalChange =
+      input.action === 'create' ||
+      input.action === 'migrate' ||
+      input.action === 'reverse' ||
+      input.action === 'cancelMigration' ||
+      input.action === 'save' ||
+      input.action === 'reconcile';
+    if (input.action === 'migrate' || input.action === 'reverse') {
+      notifyInsightsWatchers();
+    }
     try {
       return await runPerformSafely(input);
     } finally {
       busy.delete(key);
+      if (shouldBroadcastLocalChange) {
+        notifyInsightsWatchers();
+      }
     }
   };
 
@@ -459,7 +517,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     });
   }
 
-  return { library, sendRefCard, attachWatchPort };
+  return { library, insights, sendRefCard, attachWatchPort, attachInsightsWatchPort };
 }
 
 export function assembleLibrary(deps: AssembleLibraryDeps = {}) {

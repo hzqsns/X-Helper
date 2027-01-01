@@ -1,4 +1,5 @@
 import { Library } from './Library';
+import { UsageInsights } from './UsageInsights';
 import { controlDiagnostics, controlVisibility, resolveXContext, saveRules } from '../runtime/popup';
 import type { FeedVisibility } from '../runtime/popup';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -11,7 +12,7 @@ import './popup.css';
 
 const lines = (list: string[]) => list.map(name => '@' + name).join('\n');
 
-type Section = 'library' | 'rules' | 'allowed' | 'settings';
+type Section = 'library' | 'insights' | 'rules' | 'allowed' | 'settings';
 
 interface InitialParamsHint {
   tabId?: number;
@@ -30,7 +31,12 @@ function parseInitialParams(): InitialParamsHint {
   const hasInvalidViewer = rawViewer !== null && rawViewer.length > 0 && cleanViewer !== rawViewer;
   const rawSec = params.get('section');
   const section: Section =
-    rawSec === 'library' || rawSec === 'allowed' || rawSec === 'settings' ? rawSec : 'rules';
+    rawSec === 'library' ||
+    rawSec === 'insights' ||
+    rawSec === 'allowed' ||
+    rawSec === 'settings'
+      ? rawSec
+      : 'rules';
   return {
     tabId: parsedTab,
     viewer: cleanViewer ?? undefined,
@@ -241,6 +247,32 @@ export function ExtensionWorkbench() {
         >
           <span className="xh-ext-wb-label">我的收藏</span>
         </button>
+        <button
+          type="button"
+          className="xh-ext-wb-nav"
+          data-testid="xh-wb-nav-insights"
+          aria-label="使用洞察"
+          title="使用洞察"
+          aria-current={section === 'insights' ? 'page' : undefined}
+          onClick={() => handleSelectSection('insights')}
+        >
+          <span className="xh-ext-wb-label">使用洞察</span>
+          <svg
+            className="xh-ext-wb-compact-icon"
+            aria-hidden="true"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+          >
+            <path
+              d="M3.25 12.75V8.5M8 12.75V4.25M12.75 12.75V6.5"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+            />
+          </svg>
+        </button>
 
         <div className="xh-ext-wb-group xh-ext-wb-label">首页过滤</div>
         <button
@@ -294,6 +326,28 @@ export function ExtensionWorkbench() {
                 <h1 style={{ fontSize: 18, fontWeight: 600, margin: '0 0 4px' }}>我的收藏</h1>
                 <p role="status" style={{ margin: 0, fontSize: 13, color: 'var(--xh-text-muted)' }}>
                   {status || '请保持一个已登录的 X 标签页处于打开状态以访问当前账号收藏。'}
+                </p>
+              </div>
+            </div>
+          )
+        ) : section === 'insights' ? (
+          viewer && sourceTabId !== undefined ? (
+            <UsageInsights
+              key={`${viewer}:${sourceTabId}`}
+              viewer={viewer}
+              sourceTabId={sourceTabId}
+              onContextInvalidated={() => void revalidateContext(false)}
+            />
+          ) : (
+            <div className="xh-ext-wb-pane xh-ext-insights-pane">
+              <div>
+                <h1 className="xh-ext-insights-title">使用洞察</h1>
+                <p
+                  role="status"
+                  data-testid="xh-insights-unconnected"
+                  style={{ margin: 0, fontSize: 13, color: 'var(--xh-text-muted)' }}
+                >
+                  {status || '请保持一个已登录的 X 标签页处于打开状态以查看当前账号使用洞察。'}
                 </p>
               </div>
             </div>
