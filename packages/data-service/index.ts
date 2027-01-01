@@ -5,3 +5,4 @@ export type {
   PairingProposal,
   VerifiedOpenRefCardContext,
 } from './server/service';
+export type { BookmarkLiveInsightsSnapshotResult } from './engine/models';

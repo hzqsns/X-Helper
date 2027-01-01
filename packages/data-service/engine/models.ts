@@ -1,11 +1,54 @@
 import { createHash } from 'node:crypto';
 import { canonicalizeMigrationBundle } from '@xh/domain';
+import type { InsightsFixed30DayBookmarkSummary, InsightsTrendErrorCode } from '@xh/domain';
 import type { PartitionMigrationBundle } from '@xh/contracts';
 
 export interface WorkerInitConfig {
   dbPath: string;
   mediaDir: string;
 }
+
+export interface QueryBookmarkLiveInsightsInput {
+  readonly partitionId: string;
+  readonly nowMs: number;
+  readonly timeZone: string;
+  readonly expectedAuthorityEpoch?: number;
+}
+
+export type BookmarkLiveInsightsErrorCode =
+  | 'PARTITION_REQUIRED'
+  | 'INVALID_PARTITION'
+  | 'UNMIGRATED_PARTITION'
+  | 'MIGRATION_FROZEN'
+  | 'EPOCH_MISMATCH'
+  | InsightsTrendErrorCode;
+
+export type BookmarkLiveInsightsWorkerResult =
+  | {
+      readonly ok: true;
+      readonly partitionId: string;
+      readonly authorityEpoch: number;
+      readonly summary: InsightsFixed30DayBookmarkSummary;
+    }
+  | {
+      readonly ok: false;
+      readonly code: BookmarkLiveInsightsErrorCode;
+      readonly error: string;
+    };
+
+export type BookmarkLiveInsightsSnapshotResult =
+  | {
+      readonly ok: true;
+      readonly partitionId: string;
+      readonly authorityEpoch: number;
+      readonly partitionRevision: number;
+      readonly summary: InsightsFixed30DayBookmarkSummary;
+    }
+  | {
+      readonly ok: false;
+      readonly code: BookmarkLiveInsightsErrorCode | 'CORE_UNAVAILABLE';
+      readonly error: string;
+    };
 
 export interface MediaStoreInput {
   saveId: string;

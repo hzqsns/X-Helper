@@ -5,6 +5,7 @@ import type { DesktopBootstrapState, XHelperDesktopBridge } from '../ipc/registr
 
 const bridge: XHelperDesktopBridge = {
   searchPartition: input => ipcRenderer.invoke('xh:searchPartition', input),
+  getBookmarkLiveInsights: input => ipcRenderer.invoke('xh:getBookmarkLiveInsights', input),
   getBootstrapState: () => ipcRenderer.invoke('xh:getBootstrapState'),
   selectPartition: (partitionId: string | null) =>
     ipcRenderer.invoke('xh:selectPartition', partitionId),

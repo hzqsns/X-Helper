@@ -6,6 +6,7 @@ import { createDesktopWindows } from '../core/windows/factory';
 import { createShortcuts } from '../core/shortcuts/binding';
 import { registerLifecycle } from './lifecycle';
 import { pairingDetail } from '../business/pairing';
+import { queryDesktopBookmarkInsights } from '../business/insights';
 import { searchLibrary } from '../business/search';
 import { createRegistrar } from '../../ipc/register';
 import { Menu, Tray, app, dialog } from 'electron';
@@ -23,7 +24,11 @@ import type {
   SyntheticKnowledgeRecord,
 } from '@xh/contracts';
 import { LocalCoreService } from '@xh/data-service';
-import type { DesktopBootstrapState, ShortcutUpdateResult } from '../../ipc/registry';
+import type {
+  DesktopInsightsQueryInput,
+  DesktopBootstrapState,
+  ShortcutUpdateResult,
+} from '../../ipc/registry';
 import { DEFAULT_DESKTOP_PREFERENCES, loadDesktopPreferences, preferenceWriter } from '../core/preferences/index';
 import type { StoredDesktopPreferences } from '../core/preferences/index';
 import { DEFAULT_IDLE_DESTROY_DELAY_MS, waitUntilReferenceWindowLoaded } from '../core/windows/coordinator';
@@ -329,6 +334,41 @@ export function startDesktop() {
       const core = localCore;
       return searchLibrary({ partitionId, querySeq, query, scope, bookmarkFilter, nowMs: testClockNowMs },
         () => getEffectiveSelectedPartitionId(), input => core.searchPartition(input));
+    });
+
+    handle('xh:getBookmarkLiveInsights', (_event, raw) => {
+      const { partitionId, querySeq } = raw as DesktopInsightsQueryInput;
+      return queryDesktopBookmarkInsights(
+        { partitionId, querySeq },
+        {
+          isCoreAvailable: () => Boolean(localCore?.isReady() && !coreUnavailable),
+          getSelectedPartitionId: () => getEffectiveSelectedPartitionId(),
+          getPartitionRevision: id =>
+            localCore?.isReady() && !coreUnavailable ? localCore.getPartitionRevision(id) : -1,
+          getDesktopRevision: () => revision,
+          getNowMs: () => testClockNowMs ?? (localCore ? localCore.now() : Date.now()),
+          getTimeZone: () =>
+            isTestMode && process.env.XHELPER_TEST_TZ
+              ? process.env.XHELPER_TEST_TZ
+              : Intl.DateTimeFormat().resolvedOptions().timeZone,
+          getAuthorityState: id => {
+            if (!localCore?.isReady() || coreUnavailable) {
+              return Promise.reject(new Error('CORE_UNAVAILABLE'));
+            }
+            return localCore.getAuthorityState(id);
+          },
+          queryCoreInsights: req => {
+            if (!localCore?.isReady() || coreUnavailable) {
+              return Promise.resolve({
+                ok: false,
+                code: 'CORE_UNAVAILABLE',
+                error: '本地数据服务不可用，暂时无法读取或修改统计',
+              });
+            }
+            return localCore.queryBookmarkLiveInsights(req);
+          },
+        },
+      );
     });
 
     handle('xh:getBootstrapState', event => {

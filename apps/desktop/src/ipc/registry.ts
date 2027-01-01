@@ -6,6 +6,40 @@ import type {
   SearchScope,
   SyntheticKnowledgeRecord,
 } from '@xh/contracts';
+import type { InsightsFixed30DayBookmarkSummary } from '@xh/domain';
+
+export interface DesktopInsightsQueryInput {
+  readonly partitionId: string;
+  readonly querySeq: number;
+}
+
+export type DesktopBookmarkLiveInsightsErrorCode =
+  | 'PARTITION_REQUIRED'
+  | 'INVALID_PARTITION'
+  | 'STALE_CONTEXT'
+  | 'UNMIGRATED_PARTITION'
+  | 'MIGRATION_FROZEN'
+  | 'EPOCH_MISMATCH'
+  | 'CORE_UNAVAILABLE'
+  | 'INVALID_TIME_ZONE'
+  | 'INSIGHTS_ERROR';
+
+export type DesktopBookmarkLiveInsightsOutput =
+  | {
+      readonly ok: true;
+      readonly partitionId: string;
+      readonly querySeq: number;
+      readonly authorityEpoch: number;
+      readonly partitionRevision: number;
+      readonly summary: InsightsFixed30DayBookmarkSummary;
+    }
+  | {
+      readonly ok: false;
+      readonly partitionId: string;
+      readonly querySeq: number;
+      readonly code: DesktopBookmarkLiveInsightsErrorCode;
+      readonly error: string;
+    };
 
 export type WakeupTriggerSource =
   | 'global_shortcut'
@@ -117,6 +151,9 @@ export interface XHelperDesktopBridge {
     scope?: SearchScope;
     bookmarkFilter?: SearchBookmarkFilter;
   }) => Promise<PartitionSearchOutput>;
+  getBookmarkLiveInsights: (
+    input: DesktopInsightsQueryInput,
+  ) => Promise<DesktopBookmarkLiveInsightsOutput>;
   getBootstrapState: () => Promise<DesktopBootstrapState>;
   selectPartition: (partitionId: string | null) => Promise<DesktopBootstrapState>;
   setTheme: (theme: 'light' | 'dark') => Promise<DesktopBootstrapState>;

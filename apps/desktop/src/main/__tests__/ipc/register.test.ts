@@ -26,5 +26,30 @@ it('authorizes the actual WebContents and main frame regardless of the claimed U
     expect(() => invoke(event, 'dark', 1)).toThrow('INVALID_ARGUMENT');
     invoke(event, 'light');
     expect(listener).toHaveBeenCalledExactlyOnceWith(event, 'light');
+
+    // Least-privilege check: only workbench role may invoke xh:getBookmarkLiveInsights
+    const insightsListener = vi.fn();
+    const palette = { id: 3, mainFrame: { url: pathToFileURL(html).href + '?window=palette' } };
+    const registerWithPalette = createRegistrar(html, () => ({
+      reference: { isDestroyed: () => false, webContents: reference },
+      workbench: { isDestroyed: () => false, webContents: workbench },
+      palette: { isDestroyed: () => false, webContents: palette },
+    }));
+    registerWithPalette('xh:getBookmarkLiveInsights', insightsListener);
+    const invokeInsights = handle.mock.calls[1]![1];
+    const validInput = { partitionId: 'part_01mori', querySeq: 1 };
+
+    expect(() =>
+      invokeInsights({ sender: palette, senderFrame: palette.mainFrame }, validInput),
+    ).toThrow('FORBIDDEN_IPC_SENDER');
+    expect(() =>
+      invokeInsights({ sender: reference, senderFrame: frame }, validInput),
+    ).toThrow('FORBIDDEN_IPC_SENDER');
+    expect(() =>
+      invokeInsights(event, { ...validInput, timeZone: 'UTC' }),
+    ).toThrow('INVALID_ARGUMENT');
+
+    invokeInsights(event, validInput);
+    expect(insightsListener).toHaveBeenCalledExactlyOnceWith(event, validInput);
   } finally { vi.doUnmock('electron'); }
 });

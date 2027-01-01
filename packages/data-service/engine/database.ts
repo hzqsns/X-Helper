@@ -34,6 +34,7 @@ import {
 import { mediaBatch } from './media/transfer';
 import { recoverMedia, storeMediaAsset } from './media/assets';
 import { footprintRecord, footprintControl, timelineImportBatch } from './repositories/activity';
+import { queryBookmarkLiveInsights } from './queries/insights';
 import { searchPartition } from './queries/search';
 import {
   stageForwardMigration,
@@ -123,6 +124,28 @@ export class SqliteCoreEngine {
     }
   }
 
+  inReadSnapshot<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn();
+    }
+    this.db.exec('BEGIN;');
+    this.txDepth = 1;
+    try {
+      const out = fn();
+      this.db.exec('COMMIT;');
+      return out;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        /* ignore rollback error */
+      }
+      throw err;
+    } finally {
+      this.txDepth = 0;
+    }
+  }
+
   getRuntimeInfo() {
     return {
       nodeVersion: process.versions.node,
@@ -162,6 +185,7 @@ export class SqliteCoreEngine {
   readonly footprintRecord = footprintRecord;
   readonly footprintControl = footprintControl;
   readonly timelineImportBatch = timelineImportBatch;
+  readonly queryBookmarkLiveInsights = queryBookmarkLiveInsights;
   readonly searchPartition = searchPartition;
   claimMigration(partitionId: string, migrationId: string, pairingId: string, direction: string, create: boolean) {
     if (!this.db.prepare('SELECT 1 FROM pairings WHERE pairing_id=? AND partition_id=? AND revoked_at_ms IS NULL')

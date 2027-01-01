@@ -18,6 +18,15 @@ export function validArgument(name: string, v: unknown): boolean {
         Number.isSafeInteger(obj.querySeq) &&
         isValidSearchScope(obj.scope) &&
         isValidSearchBookmarkFilter(obj.bookmarkFilter);
+    case 'getBookmarkLiveInsights':
+      return v !== null &&
+        typeof v === 'object' &&
+        !Array.isArray(v) &&
+        Object.keys(obj!).every(k => k === 'partitionId' || k === 'querySeq') &&
+        isValidPartitionId(obj?.partitionId) &&
+        typeof obj?.querySeq === 'number' &&
+        Number.isSafeInteger(obj.querySeq) &&
+        obj.querySeq >= 0;
     case 'setTheme': return v === 'light' || v === 'dark';
     case 'setShortcut': return typeof v === 'string' && v.length <= 64;
     case 'selectPartition': return v === null || isValidPartitionId(v);

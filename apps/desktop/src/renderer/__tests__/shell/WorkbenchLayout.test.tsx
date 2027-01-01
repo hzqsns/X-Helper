@@ -49,4 +49,54 @@ describe('single-partition search, repo recall & UI-02 shared components (F04/DT
 
     await act(async () => root.unmount());
   });
+
+  it('navigates to 使用洞察 from the workbench sidebar in light and dark themes without demo fabricated numbers', async () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <DesktopWorkbenchView
+          prefs={{
+            theme: 'light',
+            shortcut: 'Alt+Shift+Space',
+            shortcutRegistered: true,
+            shortcutError: null,
+            launchAtLogin: false,
+            simulatedPairingState: 'unpaired_sample',
+          }}
+          partitions={PHASE1_SYNTHETIC_PARTITIONS}
+          records={PHASE1_SYNTHETIC_RECORDS}
+          selectedPartitionId="part_01mori"
+          storageStatus="unmigrated_sample"
+          onSelectPartition={async () => {}}
+          onChangeTheme={async () => {}}
+          onChangeShortcut={async () => ({ ok: true })}
+          onToggleSimulatedPairing={async () => {}}
+          onSummonPalette={async () => {}}
+          onPinReferenceCard={async () => {}}
+        />,
+      );
+    });
+
+    const navBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="workbench-nav-insights"]',
+    )!;
+    expect(navBtn.textContent).toContain('使用洞察');
+    expect(navBtn.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      navBtn.click();
+    });
+
+    expect(navBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('[data-testid="desktop-insights-page"]')).not.toBeNull();
+    const unmigratedText =
+      container.querySelector('[data-testid="insights-state-unmigrated"]')?.textContent ?? '';
+    expect(unmigratedText).toContain('尚无已迁移的桌面资料库');
+    expect(unmigratedText).not.toMatch(/权威|720|伪数|模拟/);
+
+    await act(async () => root.unmount());
+  });
 });

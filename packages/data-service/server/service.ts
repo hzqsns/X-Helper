@@ -32,7 +32,12 @@ import type {
   StoredReminderRecord,
   TimelineImportBatchInput,
 } from '@xh/contracts';
-import type { MediaStoreInput, WorkerResponseEnvelope } from '../engine/models';
+import type {
+  BookmarkLiveInsightsSnapshotResult,
+  BookmarkLiveInsightsWorkerResult,
+  MediaStoreInput,
+  WorkerResponseEnvelope,
+} from '../engine/models';
 
 import { writeNativeFrame } from '../protocol';
 import { dispatchSocketRpc } from './dispatcher';
@@ -603,6 +608,55 @@ export class LocalCoreService {
     return this.callWorker<StorageResult<SearchPartitionResult>>('searchPartition', [input]);
   }
 
+  async queryBookmarkLiveInsights(input: {
+    partitionId: string;
+    timeZone: string;
+    nowMs?: number;
+    expectedAuthorityEpoch?: number;
+  }): Promise<BookmarkLiveInsightsSnapshotResult> {
+    if (!this.isReady()) {
+      return {
+        ok: false,
+        code: 'CORE_UNAVAILABLE',
+        error: '本地数据服务不可用，暂时无法读取或修改统计',
+      };
+    }
+    const nowMs = input.nowMs ?? this.now();
+    try {
+      const res = await this.callWorker<BookmarkLiveInsightsWorkerResult>(
+        'queryBookmarkLiveInsights',
+        [
+          {
+            partitionId: input.partitionId,
+            nowMs,
+            timeZone: input.timeZone,
+            expectedAuthorityEpoch: input.expectedAuthorityEpoch,
+          },
+        ],
+      );
+      if (!res.ok) {
+        return res;
+      }
+      return {
+        ok: true,
+        partitionId: res.partitionId,
+        authorityEpoch: res.authorityEpoch,
+        partitionRevision: this.getPartitionRevision(res.partitionId),
+        summary: res.summary,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'CORE_UNAVAILABLE' || msg === 'TIMEOUT_UNCONFIRMED') {
+        return {
+          ok: false,
+          code: 'CORE_UNAVAILABLE',
+          error: '本地数据服务不可用，暂时无法读取或修改统计',
+        };
+      }
+      throw err;
+    }
+  }
+
   listReminders(partitionId: string) {
     return this.callWorker<StoredReminderRecord[]>('listReminders', [partitionId]);
   }
@@ -648,25 +702,33 @@ export class LocalCoreService {
     return res;
   }
 
-  freezeAndExportForReverseMigration(input: {
+  async freezeAndExportForReverseMigration(input: {
     partitionId: string;
     migrationId: string;
     nowMs?: number;
   }) {
-    return this.callWorker<
+    const res = await this.callWorker<
       StorageResult<{
         ledger: AuthorityLedgerRecord;
         bundle: PartitionMigrationBundle;
         bundleSha256: string;
       }>
     >('freezeAndExportForReverseMigration', [input]);
+    if (res.ok) {
+      this.onDataChanged?.();
+    }
+    return res;
   }
 
-  abortReverseMigration(partitionId: string, migrationId: string, nowMs?: number) {
-    return this.callWorker<StorageResult<{ ledger: AuthorityLedgerRecord }>>(
+  async abortReverseMigration(partitionId: string, migrationId: string, nowMs?: number) {
+    const res = await this.callWorker<StorageResult<{ ledger: AuthorityLedgerRecord }>>(
       'abortReverseMigration',
       [partitionId, migrationId, nowMs],
     );
+    if (res.ok) {
+      this.onDataChanged?.();
+    }
+    return res;
   }
 
   async commitReverseMigration(partitionId: string, migrationId: string, nowMs?: number) {
@@ -739,8 +801,12 @@ export class LocalCoreService {
     return this.callWorker<StorageResult<Record<string, unknown>>>('mediaBatch', [pairingId, input]);
   }
 
-  transfer(op: string, input: unknown) {
-    return this.callWorker<StorageResult<Record<string, unknown>>>('transfer', [op, input]);
+  async transfer(op: string, input: unknown) {
+    const res = await this.callWorker<StorageResult<Record<string, unknown>>>('transfer', [op, input]);
+    if (res.ok && op === 'core.reverseMigrateFreezeAndExport') {
+      this.onDataChanged?.();
+    }
+    return res;
   }
 
   claimMigration(token: AuthRequestToken, id: string, direction: string, create: boolean) {

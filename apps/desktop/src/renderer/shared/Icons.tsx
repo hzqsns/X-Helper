@@ -87,6 +87,26 @@ export function CalendarIcon(props: IconProps) {
   );
 }
 
+export function ChartIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M4 19.5h16" />
+      <path d="M7.5 16v-5M12 16V7.5M16.5 16v-3.5" />
+    </BaseSvg>
+  );
+}
+
+export function RefreshIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M20 11a8 8 0 0 0-14.5-4.6L4 8" />
+      <path d="M4 4v4h4" />
+      <path d="M4 13a8 8 0 0 0 14.5 4.6L20 16" />
+      <path d="M20 20v-4h-4" />
+    </BaseSvg>
+  );
+}
+
 export function PinIcon(props: IconProps) {
   return (
     <BaseSvg {...props}>

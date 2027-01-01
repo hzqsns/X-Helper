@@ -156,6 +156,7 @@ export function DesktopRoot() {
       records={state.records}
       revision={state.revision}
       search={state.storageStatus === 'ready' ? bridge.searchPartition : undefined}
+      queryInsights={state.storageStatus === 'ready' ? bridge.getBookmarkLiveInsights : undefined}
       selectedPartitionId={state.selectedPartitionId}
       storageStatus={state.storageStatus}
       nowMs={state.clockNowMs}

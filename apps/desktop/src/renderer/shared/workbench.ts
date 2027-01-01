@@ -1,5 +1,9 @@
 import { type LibrarySearchProps } from './useLibrarySearch';
-import type { DesktopPreferencesState } from '../../ipc/registry';
+import type {
+  DesktopBookmarkLiveInsightsOutput,
+  DesktopInsightsQueryInput,
+  DesktopPreferencesState,
+} from '../../ipc/registry';
 import type { PartitionSummary, SearchResultRow, SyntheticKnowledgeRecord } from '@xh/contracts';
 
 export type LibraryCategory = 'bookmarks' | 'footprints' | 'timeline';
@@ -21,6 +25,7 @@ export interface DesktopWorkbenchViewProps extends LibrarySearchProps {
   records: readonly SyntheticKnowledgeRecord[];
   selectedPartitionId: string | null;
   storageStatus?: 'ready' | 'unmigrated_sample' | 'core_unavailable';
+  queryInsights?: (input: DesktopInsightsQueryInput) => Promise<DesktopBookmarkLiveInsightsOutput>;
   nowMs?: number;
   metrics?: WorkbenchDiagnosticsSnapshot;
   activeReferenceSummary?: { cardId: string; sourceDisplayHandle: string } | null;

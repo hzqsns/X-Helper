@@ -37,6 +37,7 @@ if (parentPort && workerData && typeof workerData === 'object' && 'dbPath' in wo
     footprintRecord: engine.footprintRecord,
     footprintControl: engine.footprintControl,
     timelineImportBatch: engine.timelineImportBatch,
+    queryBookmarkLiveInsights: engine.queryBookmarkLiveInsights,
     searchPartition: engine.searchPartition,
     stageForwardMigration: engine.stageForwardMigration,
     abortForwardMigration: engine.abortForwardMigration,

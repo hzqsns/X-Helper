@@ -3,6 +3,7 @@ import {
   BookIcon,
   BrandLogo,
   CalendarIcon,
+  ChartIcon,
   ClockIcon,
   MoonIcon,
   SearchIcon,
@@ -11,6 +12,7 @@ import {
   SunIcon,
 } from '../shared/Icons';
 
+import { InsightsPage } from '../pages/insights/InsightsPage';
 import { SettingsPage } from '../pages/settings/SettingsPage';
 import { LibraryPage } from '../pages/library/LibraryPage';
 import type { DesktopWorkbenchViewProps, LibraryCategory } from '../shared/workbench';
@@ -27,7 +29,7 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
     onSummonPalette,
     activeSection: initialSection = 'library',
   } = props;
-  const [section, setSection] = useState<'library' | 'settings'>(initialSection);
+  const [section, setSection] = useState<'library' | 'insights' | 'settings'>(initialSection);
   const [category, setCategory] = useState<LibraryCategory>('bookmarks');
 
   return (
@@ -92,6 +94,20 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
           <span className="xh-nav-left">
             <CalendarIcon size={15} />
             <span className="xh-nav-label">个人时间轴</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          className="xh-nav-btn"
+          data-testid="workbench-nav-insights"
+          title="使用洞察"
+          aria-label="使用洞察"
+          aria-pressed={section === 'insights'}
+          onClick={() => setSection('insights')}
+        >
+          <span className="xh-nav-left">
+            <ChartIcon size={15} />
+            <span className="xh-nav-label">使用洞察</span>
           </span>
         </button>
 
@@ -188,6 +204,17 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
 
       {section === 'library' ? (
         <LibraryPage {...props} category={category} onOpenSettings={() => setSection('settings')} />
+      ) : section === 'insights' ? (
+        <main className="xh-wb-full-pane">
+          <InsightsPage
+            partitions={partitions}
+            selectedPartitionId={selectedPartitionId}
+            storageStatus={props.storageStatus}
+            revision={props.revision}
+            queryInsights={props.queryInsights}
+            onSelectPartition={onSelectPartition}
+          />
+        </main>
       ) : (
         <main className="xh-wb-full-pane">
           <SettingsPage {...props} />
