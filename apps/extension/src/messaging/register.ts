@@ -22,7 +22,7 @@ import {
 } from './registry';
 import { assembleExtensionRuntime } from '../main/composition/library';
 import { activeTab } from '../main/core/active-tab';
-import { RECALL_ALARM_NAME } from '../main/core/recall-delivery';
+import { RECALL_ALARM_NAME, isRecallNotificationId } from '../main/core/recall-delivery';
 import { patchPersonalSettings, saveSettings } from '../main/business/filtering/settings';
 
 declare const __XH_TEST__: boolean;
@@ -112,7 +112,9 @@ export function registerMessages(
     ) {
       notificationClickBound = true;
       chrome.notifications.onClicked.addListener(notificationId => {
-        void getRuntime().delivery.handleNotificationClick(notificationId);
+        if (isRecallNotificationId(notificationId)) {
+          void getRuntime().delivery.handleNotificationClick(notificationId);
+        }
       });
     }
     if (

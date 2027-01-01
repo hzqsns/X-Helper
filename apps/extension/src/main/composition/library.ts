@@ -287,6 +287,8 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     },
     hasNotificationPermission: () => delivery.hasEffectiveNotificationPermission(),
     isDeliveryReleaseEnabled: () => delivery.isReleaseEnabled(),
+    getLocalRecallHost: () => getLocalHostWithBackend(backend),
+    syncBeforePlan: partitionId => delivery.syncForPlanQuery(partitionId),
     queryTabViewer,
     onLocalReply: reply => delivery.applyLocalReplySideEffects(reply),
     onStateMutated: () => notifyRecallChanged(),

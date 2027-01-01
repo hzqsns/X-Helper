@@ -143,4 +143,98 @@ describe('createExtensionRecallPort (renderer runtime adapter)', () => {
     unsub();
     expect(disconnectCount).toBe(1);
   });
+
+  it('invokes chrome.permissions.request synchronously during active user gesture before any IPC sendMessage, handles denial, and fails closed on SW error', async () => {
+    let userGestureActive = false;
+    let extPermissionGranted = false;
+    let osPermissionGranted = true;
+    let failPermissionStateReply = false;
+    const gestureObservedOnRequest: boolean[] = [];
+
+    Reflect.set(globalThis, 'chrome', {
+      runtime: {
+        sendMessage: vi.fn(async (msg: { type: string }) => {
+          // Simulate real Chrome MV3: crossing an async IPC round-trip leaves the synchronous user gesture stack
+          userGestureActive = false;
+          if (msg.type === 'recall.partitions') {
+            return {
+              ok: true,
+              partitions: [
+                {
+                  partitionId: 'part_01mori',
+                  authorityEpoch: 1,
+                  displayHandle: 'mori',
+                  stableAccountId: '88001',
+                  mode: 'EXT_IDB',
+                  canManage: true,
+                  canImport: true,
+                  canNotify: true,
+                },
+              ],
+            };
+          }
+          if (msg.type === 'recall.permissionState') {
+            if (failPermissionStateReply) {
+              return { ok: false, deliveryEnabled: false, granted: false };
+            }
+            return {
+              ok: true,
+              deliveryEnabled: true,
+              granted: extPermissionGranted && osPermissionGranted,
+            };
+          }
+          return { ok: true };
+        }),
+        connect: vi.fn(() => ({
+          onMessage: { addListener() {} },
+          onDisconnect: { addListener() {} },
+          disconnect() {},
+        })),
+      },
+      notifications: {
+        // Even if local notifications.getPermissionLevel says 'granted', SW failure MUST fail closed!
+        getPermissionLevel: vi.fn((cb: (level: 'granted' | 'denied') => void) => cb('granted')),
+      },
+      permissions: {
+        contains: vi.fn(async () => extPermissionGranted),
+        request: vi.fn(async () => {
+          gestureObservedOnRequest.push(userGestureActive);
+          if (!userGestureActive) {
+            throw new Error('This function must be called during a user gesture.');
+          }
+          return extPermissionGranted;
+        }),
+      },
+    });
+
+    const port = createExtensionRecallPort({ rolloverPollMs: 0 });
+    const parts = await port.partitions();
+    expect(parts[0]?.canNotify).toBe(true);
+    await new Promise(r => setTimeout(r, 10));
+
+    // 1. User clicks notification toggle and DENIES Chrome extension prompt -> gesture was active, returns false
+    extPermissionGranted = false;
+    userGestureActive = true;
+    expect(await port.requestPermission()).toBe(false);
+    expect(gestureObservedOnRequest).toEqual([true]);
+
+    // 2. User clicks again and ALLOWS prompt, but SW permissionState fails -> fails closed (never falls back open!)
+    extPermissionGranted = true;
+    failPermissionStateReply = true;
+    userGestureActive = true;
+    expect(await port.requestPermission()).toBe(false);
+    expect(gestureObservedOnRequest).toEqual([true, true]);
+
+    // 3. Extension permission revoked via Chrome settings, user clicks again and ALLOWS with healthy SW -> succeeds synchronously on gesture!
+    extPermissionGranted = false;
+    failPermissionStateReply = false;
+    await port.partitions();
+    await new Promise(r => setTimeout(r, 10));
+
+    extPermissionGranted = true;
+    osPermissionGranted = true;
+    userGestureActive = true;
+    expect(await port.requestPermission()).toBe(true);
+    expect(gestureObservedOnRequest).toEqual([true, true, true]);
+  });
 });

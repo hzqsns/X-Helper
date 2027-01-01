@@ -8,13 +8,22 @@ import {
   isValidSafeHttpsUrl,
   type AuthorityLedgerRecord,
   type RecallContext,
+  type RecallDeliveryStatus,
+  type RecallHostState,
   type RecallPartition,
+  type RecallPlan,
   type RecallReply,
   type RecallRequest,
   type StoredTimelineRecord,
 } from '@xh/contracts';
 import { handleOf } from '@xh/domain';
 import { classifySelfOriginalPost } from '@xh/domain/timeline';
+
+export interface ExtensionRecallPlanItem extends RecallPlan {
+  readonly unconfirmed?: boolean;
+  readonly deliveryUnconfirmed?: boolean;
+  readonly deliveryState?: RecallDeliveryStatus | null;
+}
 
 export interface RecallSharedAccessSummary {
   readonly paired: boolean;
@@ -64,6 +73,8 @@ export interface ExtensionRecallServiceDeps {
   ) => Promise<SharedRecallReconcileResult>;
   readonly hasNotificationPermission: () => Promise<boolean>;
   readonly isDeliveryReleaseEnabled?: () => boolean;
+  readonly getLocalRecallHost?: () => Promise<RecallHostState | undefined>;
+  readonly syncBeforePlan?: (partitionId: string) => Promise<void>;
   readonly queryTabViewer: (tabId: number) => Promise<string | null>;
   readonly onLocalReply?: (reply: RecallReply) => Promise<void>;
   readonly onStateMutated?: (partitionId: string) => void;
@@ -271,7 +282,7 @@ export function createExtensionRecallService(
     if (INTERNAL_HOST_ONLY_OPS.has(rawRequest.op)) {
       return { ok: false, error: 'FORBIDDEN', code: 'FORBIDDEN' };
     }
-    // Strip any untrusted `token` supplied by the renderer (`BASE.md`: token is host-injected only).
+    // Only the host may supply a notification token.
     const { token: _untrustedToken, ...request } = rawRequest;
     void _untrustedToken;
 
@@ -296,7 +307,33 @@ export function createExtensionRecallService(
         return { ok: false, error: 'FORBIDDEN', code: 'FORBIDDEN' };
       }
       const needsPerm = request.op === 'plan' || request.op === 'schedule';
-      const permissionGranted = needsPerm ? await deps.hasNotificationPermission() : undefined;
+      let permissionGranted = needsPerm ? await deps.hasNotificationPermission() : undefined;
+      if (request.op === 'plan') {
+        if (deps.syncBeforePlan) {
+          await deps.syncBeforePlan(request.partitionId);
+          permissionGranted = await deps.hasNotificationPermission();
+        } else if (permissionGranted === false) {
+          const retireReply = await deps.runLocalRecall(
+            {
+              partitionId: ledger.partitionId,
+              authorityEpoch: ledger.authorityEpoch,
+              querySeq: request.querySeq,
+              op: 'tick',
+            },
+            {
+              nowMs: deps.now(),
+              timeZone: tz,
+              canManage: true,
+              canImport: true,
+              canNotify: deliveryEnabled,
+              permissionGranted: false,
+              actorId: 'ext-plan-sync',
+              authRev: ledger.authorityEpoch,
+            },
+          );
+          await deps.onLocalReply?.(retireReply);
+        }
+      }
       const context: RecallContext = {
         nowMs: deps.now(),
         timeZone: tz,
@@ -307,13 +344,57 @@ export function createExtensionRecallService(
         actorId: 'ext-workbench',
         authRev: ledger.authorityEpoch,
       };
-      const reply = await deps.runLocalRecall(request, context);
-      await deps.onLocalReply?.(reply);
+      let reply = await deps.runLocalRecall(request, context);
+      if (
+        request.op === 'plan' &&
+        !reply.ok &&
+        reply.error === 'IDB_READONLY_MUTATION' &&
+        deps.syncBeforePlan
+      ) {
+        await deps.syncBeforePlan(request.partitionId);
+        const retryPerm = await deps.hasNotificationPermission();
+        reply = await deps.runLocalRecall(request, {
+          ...context,
+          nowMs: deps.now(),
+          permissionGranted: retryPerm,
+        });
+      }
+      if (
+        request.op === 'plan' ||
+        request.op === 'schedule' ||
+        request.op === 'update' ||
+        request.op === 'import'
+      ) {
+        await deps.onLocalReply?.(reply);
+      }
       if (
         reply.ok &&
         (request.op === 'update' || request.op === 'import' || request.op === 'schedule')
       ) {
         deps.onStateMutated?.(request.partitionId);
+      }
+      if (reply.ok && reply.plan && deps.getLocalRecallHost) {
+        const host = await deps.getLocalRecallHost().catch(() => undefined);
+        const activeDelivery =
+          host?.delivery &&
+          host.delivery.partitionId === ledger.partitionId &&
+          host.delivery.authorityEpoch === ledger.authorityEpoch &&
+          host.delivery.localDate === reply.localDate
+            ? host.delivery
+            : null;
+        if (activeDelivery) {
+          const enrichedPlan: ExtensionRecallPlanItem = {
+            ...reply.plan,
+            deliveryState: activeDelivery.state,
+            ...(activeDelivery.state === 'delivering'
+              ? { unconfirmed: true, deliveryUnconfirmed: true }
+              : {}),
+          };
+          return {
+            ...reply,
+            plan: enrichedPlan,
+          };
+        }
       }
       return reply;
     }

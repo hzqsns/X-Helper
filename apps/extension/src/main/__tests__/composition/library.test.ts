@@ -5,8 +5,10 @@ import type { Binding } from '../../core/storage/bindings';
 import type { SharedCoreRpcClient } from '../../core/ports';
 import { createSharedCoreRpcClient } from '../../core/native-messaging/core-rpc-client';
 import { createMemoryExtensionDbBackend } from '../../../../../../tests/fixtures/memory';
+import { createIndexedDbExtensionBackend } from '../../core/storage/idb-backend';
 import { createExtensionIdbProvider } from '../../core/storage/repositories';
-import type { AuthRequestToken } from '@xh/contracts';
+import { installIdbHarness } from '../core/storage/idb-harness';
+import type { AuthRequestToken, PartitionMigrationBundle } from '@xh/contracts';
 
 function createStubSharedRpc(overrides: Partial<SharedCoreRpcClient> = {}): SharedCoreRpcClient {
   const base = createSharedCoreRpcClient({
@@ -1758,5 +1760,475 @@ describe('extension library composition (P1-01 & P1-02)', () => {
     expect(blockedReverse.ok).toBe(false);
     expect(blockedReverse.requiresRecallGrant).toBe(true);
     expect(reverseFreezeCalls).toBe(0);
+  });
+
+  it('coordinates Native IDB recall schedule across timezone/day rollover, aborted migration, lost-receipt frozen_unknown SW restart, forward handoff, and reverse migration without reviving old schedule (F05 notify)', async () => {
+    const idbHarness = installIdbHarness();
+    try {
+      const backend = createIndexedDbExtensionBackend('xh_comp_recall_migration_idb');
+      const extIdb = createExtensionIdbProvider(backend);
+      const partMori = 'part_mori_notify_mig_01';
+      let nowMs = Date.UTC(2026, 11, 31, 0, 30, 0); // 2026-12-31 08:30 Asia/Shanghai
+      let currentTz = 'Asia/Shanghai';
+      const notifGranted = true;
+      let scheduledAlarmMs: number | null = null;
+      const shownTokens: string[] = [];
+      const withdrawnTokens: string[] = [];
+      const navigations: string[] = [];
+
+      await extIdb.ensurePartition({
+        partitionId: partMori,
+        displayHandle: 'mori',
+        stableAccountId: '88001',
+        nowMs: 100,
+      });
+
+      const bindings = new Map<string, Binding>();
+      let stagedBundle: PartitionMigrationBundle | null = null;
+      let stagedSha = '';
+      let coreMode: 'EXT_IDB' | 'SHARED_SQLITE' = 'EXT_IDB';
+      let coreEpoch = 1;
+      let corePhase: 'IDLE' | 'FWD_COPY_VERIFY' | 'REV_FREEZING' = 'IDLE';
+      let coreActiveMigId: string | null = null;
+      let failUploadTransiently = false;
+      let dropForwardCommitReceipt = false;
+      let lastCommittedMig: { id: string; epoch: number; direction: 'forward' | 'reverse' } | null = null;
+
+      const makeRuntime = () =>
+        assembleExtensionRuntime({
+          backend,
+          cache: {
+            async load() {
+              return undefined;
+            },
+            async save() {},
+            async clear() {},
+          },
+          now: () => nowMs,
+          timeZone: () => currentTz,
+          recallDeliveryReleaseEnabled: true,
+          recallPlatform: {
+            permissions: {
+              async hasNotificationPermission() {
+                return notifGranted;
+              },
+            },
+            alarms: {
+              async scheduleAt(whenMs) {
+                scheduledAlarmMs = whenMs;
+              },
+              async clear() {
+                scheduledAlarmMs = null;
+              },
+            },
+            notifications: {
+              async show(token) {
+                shownTokens.push(token);
+                return { accepted: true };
+              },
+              async withdraw(token) {
+                withdrawnTokens.push(token);
+              },
+            },
+            navigation: {
+              async openWorkbenchRecall(notice) {
+                navigations.push(notice ?? 'blank');
+              },
+            },
+          },
+          bindingStore: async (id, next) => {
+            if (next) bindings.set(id, next);
+            return bindings.get(id);
+          },
+          activeTabFn: async () => 7,
+          sharedRpc: createStubSharedRpc({
+            async getAuthorityState(partitionId) {
+              return {
+                partitionId,
+                displayHandle: 'mori',
+                stableAccountId: '88001',
+                displayName: 'Mori',
+                dailyDigestEnabled: false,
+                footprintMutationRev: 0,
+                mode: coreMode,
+                authorityEpoch: coreEpoch,
+                activeMigrationId: coreActiveMigId,
+                migrationPhase: corePhase,
+                footprintState: 'off',
+                clearEpoch: 1,
+                updatedAtMs: nowMs,
+              };
+            },
+            async invokeRaw(op, payload) {
+              const p = payload as Record<string, unknown>;
+              if (op === 'core.pairProfile') {
+                return {
+                  reqId: 'r_pair',
+                  ok: true,
+                  data: {
+                    grant: {
+                      pairingId: 'pair_mori_notify',
+                      partitionId: partMori,
+                      profileLabel: 'Chrome Notify',
+                      stableAccountId: '88001',
+                      displayHandle: 'mori',
+                      sessionEpoch: 1,
+                      authRev: 2,
+                      capabilities: [
+                        'send_ref_card',
+                        'read_search',
+                        'write_bookmarks',
+                        'manage_settings',
+                        'import_delete',
+                      ],
+                      recallManagementGranted: true,
+                      createdAtMs: 100,
+                      revokedAtMs: null,
+                    },
+                    ledger: (await extIdb.getAuthorityState(partMori))!,
+                  },
+                };
+              }
+              if (op === 'core.getAuthorityState') {
+                return {
+                  reqId: 'r_state',
+                  ok: true,
+                  data: {
+                    ledger: {
+                      partitionId: partMori,
+                      displayHandle: 'mori',
+                      stableAccountId: '88001',
+                      mode: coreMode,
+                      authorityEpoch: coreEpoch,
+                      activeMigrationId: coreActiveMigId,
+                      migrationPhase: corePhase,
+                      footprintState: 'off',
+                      clearEpoch: 1,
+                      updatedAtMs: nowMs,
+                    },
+                    recallSupported: true,
+                    hasRecallState: true,
+                    grant: {
+                      capabilities: [
+                        'send_ref_card',
+                        'read_search',
+                        'write_bookmarks',
+                        'manage_settings',
+                        'import_delete',
+                      ],
+                      recallManagementGranted: true,
+                      authRev: 2,
+                    },
+                  },
+                };
+              }
+              if (op === 'core.migrationStatus') {
+                const migId = String(p.migrationId ?? '');
+                if (lastCommittedMig && lastCommittedMig.id === migId) {
+                  return {
+                    reqId: 'r_ms',
+                    ok: true,
+                    data: {
+                      epoch: lastCommittedMig.epoch,
+                      direction: lastCommittedMig.direction,
+                    },
+                  };
+                }
+                return { reqId: 'r_ms', ok: true, data: { sha: '', received: 0 } };
+              }
+              if (op === 'core.migrateBatch') {
+                if (failUploadTransiently) {
+                  return { reqId: 'r_mb', ok: false, code: 'CORE_UNAVAILABLE', error: 'offline' };
+                }
+                const decoded = new TextDecoder().decode(
+                  Uint8Array.from(atob(String(p.data ?? '')), c => c.charCodeAt(0)),
+                );
+                stagedBundle = JSON.parse(decoded) as PartitionMigrationBundle;
+                return { reqId: 'r_mb', ok: true, data: { received: 1 } };
+              }
+              if (op === 'core.migrateStageForward') {
+                if (failUploadTransiently) {
+                  return { reqId: 'r_msf', ok: false, code: 'CORE_UNAVAILABLE', error: 'offline' };
+                }
+                corePhase = 'FWD_COPY_VERIFY';
+                coreActiveMigId = String(p.migrationId ?? '');
+                stagedBundle = (p.bundle as PartitionMigrationBundle | undefined) ?? stagedBundle;
+                stagedSha = String(p.expectedSha256 ?? '');
+                return { reqId: 'r_msf', ok: true, data: { staged: true } };
+              }
+              if (op === 'core.migrateAbortForward') {
+                corePhase = 'IDLE';
+                coreActiveMigId = null;
+                return { reqId: 'r_maf', ok: true, data: { aborted: true } };
+              }
+              if (op === 'core.migrateCommitForward') {
+                const migId = String(p.migrationId ?? '');
+                coreMode = 'SHARED_SQLITE';
+                coreEpoch += 1;
+                corePhase = 'IDLE';
+                coreActiveMigId = null;
+                lastCommittedMig = { id: migId, epoch: coreEpoch, direction: 'forward' };
+                if (dropForwardCommitReceipt) {
+                  return { reqId: 'r_mcf', ok: false, code: 'TIMEOUT_UNCONFIRMED', error: 'lost receipt' };
+                }
+                return {
+                  reqId: 'r_mcf',
+                  ok: true,
+                  data: {
+                    ledger: {
+                      partitionId: partMori,
+                      displayHandle: 'mori',
+                      stableAccountId: '88001',
+                      mode: 'SHARED_SQLITE',
+                      authorityEpoch: coreEpoch,
+                      activeMigrationId: null,
+                      migrationPhase: 'IDLE',
+                      footprintState: 'off',
+                      clearEpoch: 1,
+                      updatedAtMs: nowMs,
+                    },
+                    mergedStats: { bookmarks: 0, validFootprints: 0, activeReminders: 0 },
+                  },
+                };
+              }
+              if (op === 'core.reverseMigrateFreezeAndExport') {
+                const migId = String(p.migrationId ?? '');
+                corePhase = 'REV_FREEZING';
+                coreActiveMigId = migId;
+                const localSnapshot = await extIdb.getAuthorityState(partMori);
+                const baseSettings = stagedBundle?.settings ?? {
+                  footprintState: 'off' as const,
+                  clearEpoch: 1,
+                  dailyDigestEnabled: false,
+                  footprintMutationRev: 0,
+                };
+                const revBundle: PartitionMigrationBundle = {
+                  partitionId: partMori,
+                  migrationId: migId,
+                  fromEpoch: coreEpoch,
+                  settings: {
+                    ...baseSettings,
+                    ...(localSnapshot?.recall ? { recall: localSnapshot.recall } : {}),
+                  },
+                  receipts: [],
+                  bookmarks: [],
+                  footprints: [],
+                  timelines: stagedBundle?.timelines ?? [],
+                  reminders: [],
+                  tombstones: [],
+                };
+                const { sha256 } = await import('../../core/storage/digest');
+                const { encode } = await import('../../business/migration/transfer');
+                const rawBytes = new TextEncoder().encode(JSON.stringify(revBundle));
+                stagedBundle = revBundle;
+                stagedSha = await sha256(rawBytes);
+                return {
+                  reqId: 'r_rev_exp',
+                  ok: true,
+                  data: {
+                    total: 1,
+                    sha256: stagedSha,
+                    encoded: encode(rawBytes),
+                  },
+                };
+              }
+              if (op === 'core.reverseMigrateBatch') {
+                const { sha256 } = await import('../../core/storage/digest');
+                const { encode } = await import('../../business/migration/transfer');
+                const rawBytes = new TextEncoder().encode(JSON.stringify(stagedBundle));
+                return {
+                  reqId: 'r_rev_batch',
+                  ok: true,
+                  data: {
+                    data: encode(rawBytes),
+                    digest: await sha256(rawBytes),
+                  },
+                };
+              }
+              if (op === 'core.reverseMigrateCommit') {
+                const migId = String(p.migrationId ?? '');
+                coreMode = 'EXT_IDB';
+                coreEpoch += 1;
+                corePhase = 'IDLE';
+                coreActiveMigId = null;
+                lastCommittedMig = { id: migId, epoch: coreEpoch, direction: 'reverse' };
+                return {
+                  reqId: 'r_rev_commit',
+                  ok: true,
+                  data: {
+                    ledger: {
+                      partitionId: partMori,
+                      displayHandle: 'mori',
+                      stableAccountId: '88001',
+                      mode: 'EXT_IDB',
+                      authorityEpoch: coreEpoch,
+                      activeMigrationId: null,
+                      migrationPhase: 'IDLE',
+                      footprintState: 'off',
+                      clearEpoch: 1,
+                      updatedAtMs: nowMs,
+                    },
+                  },
+                };
+              }
+              return { reqId: 'r_unknown', ok: false, code: 'CORE_UNAVAILABLE', error: 'unsupported' };
+            },
+          }),
+        });
+
+      const rt1 = makeRuntime();
+      await rt1.recall.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 1,
+        op: 'import',
+        ownerAccountId: '88001',
+        confirmOwner: true,
+        posts: [
+          {
+            partitionId: partMori,
+            postId: '1001',
+            authorHandle: 'mori',
+            authorName: 'Mori',
+            authorAccountId: '88001',
+            publishedDate: '2025-12-31',
+            publishedMonth: '2025-12',
+            publishedAtMs: Date.UTC(2025, 11, 31, 1, 0, 0),
+            text: '合成回顾正文',
+            isExcerpt: false,
+            externalLinks: [],
+            source: 'official_archive',
+            updatedAtMs: 100,
+          },
+        ],
+      });
+
+      const sched = await rt1.recall.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 2,
+        op: 'schedule',
+        enabled: true,
+        time: '09:00',
+        planVersion: 0,
+      });
+      expect(sched.ok).toBe(true);
+      expect(scheduledAlarmMs).toBe(Date.UTC(2026, 11, 31, 1, 0, 0));
+
+      // 1. Deliver at 09:00 Asia/Shanghai (2026-12-31T01:00:05Z), then query `op: 'plan'` on Native IDB across timezone shift to Europe/London (still 2026-12-31, zero IDB_READONLY_MUTATION!)
+      nowMs = Date.UTC(2026, 11, 31, 1, 0, 5);
+      await rt1.delivery.checkDueAndSync('alarm');
+      expect(shownTokens).toHaveLength(1);
+      const deliveredToken = shownTokens[0]!;
+
+      currentTz = 'Europe/London';
+      const planAfterTzShift = await rt1.recall.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 3,
+        op: 'plan',
+      });
+      expect(planAfterTzShift.ok).toBe(true);
+      currentTz = 'Asia/Shanghai';
+      expect(withdrawnTokens).not.toContain(deliveredToken);
+
+      // 2. Pair -> start migration that stalls in copy phase (`FWD_COPY_VERIFY`): `pauseForMigration` immediately withdraws active OS notification & clears alarm;
+      //    cancelling (`cancelMigration`) restores schedule cleanly
+      await rt1.library({
+        type: 'library',
+        action: 'pair',
+        viewer: 'mori',
+        partitionId: partMori,
+        profileLabel: 'Chrome Notify',
+        sourceTabId: 7,
+      });
+      failUploadTransiently = true;
+      const stalledMig = await rt1.library({
+        type: 'library',
+        action: 'migrate',
+        viewer: 'mori',
+        partitionId: partMori,
+        confirmMigration: true,
+        sourceTabId: 7,
+      });
+      expect(stalledMig.ok).toBe(false);
+      expect(withdrawnTokens).toContain(deliveredToken);
+      expect(scheduledAlarmMs).toBeNull();
+
+      // Clicking the pre-freeze token while frozen returns expired notice
+      expect(await rt1.delivery.handleNotificationClick(deliveredToken)).toEqual({
+        ok: false,
+        notice: 'expired',
+      });
+
+      const cancelled = await rt1.library({
+        type: 'library',
+        action: 'cancelMigration',
+        viewer: 'mori',
+        partitionId: partMori,
+        sourceTabId: 7,
+      });
+      expect(cancelled.ok).toBe(true);
+      expect(scheduledAlarmMs).not.toBeNull();
+
+      // 3. Forward migrate with dropped commit receipt -> SW restarts (`rt2`) -> stays paused & alarm cleared until reconciled to SHARED_SQLITE
+      failUploadTransiently = false;
+      dropForwardCommitReceipt = true;
+      const droppedCommit = await rt1.library({
+        type: 'library',
+        action: 'migrate',
+        viewer: 'mori',
+        partitionId: partMori,
+        confirmMigration: true,
+        sourceTabId: 7,
+      });
+      expect(droppedCommit.ok).toBe(false);
+      expect(scheduledAlarmMs).toBeNull();
+
+      const rt2 = makeRuntime();
+      await rt2.delivery.checkDueAndSync('startup');
+      expect(scheduledAlarmMs).toBeNull();
+
+      dropForwardCommitReceipt = false;
+      const reconciledForward = await rt2.library({
+        type: 'library',
+        action: 'migrate',
+        viewer: 'mori',
+        partitionId: partMori,
+        confirmMigration: true,
+        sourceTabId: 7,
+      });
+      expect(reconciledForward.ok).toBe(true);
+      expect((await extIdb.getAuthorityState(partMori))?.mode).toBe('SHARED_SQLITE');
+      expect(scheduledAlarmMs).toBeNull();
+
+      // 4. Reverse migrate back to EXT_IDB (`authorityEpoch = 3`): old epoch-1 schedule MUST stay disabled (`DATA-AND-CONTRACTS.md §4.2.1 #3`)
+      const reversed = await rt2.library({
+        type: 'library',
+        action: 'reverse',
+        viewer: 'mori',
+        partitionId: partMori,
+        sourceTabId: 7,
+      });
+      expect(reversed.ok).toBe(true);
+      const ledgerAfterReverse = await extIdb.getAuthorityState(partMori);
+      expect(ledgerAfterReverse?.mode).toBe('EXT_IDB');
+      expect(ledgerAfterReverse?.authorityEpoch).toBe(3);
+      expect(scheduledAlarmMs).toBeNull();
+
+      const planAfterReverse = await rt2.recall.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 3,
+        querySeq: 4,
+        op: 'plan',
+      });
+      expect(planAfterReverse.ok).toBe(true);
+      if (planAfterReverse.ok) {
+        expect(planAfterReverse.plan?.enabled).toBe(false);
+      }
+      expect(navigations).toContain('expired');
+    } finally {
+      idbHarness.uninstall();
+    }
   });
 });

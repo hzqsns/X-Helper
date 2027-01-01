@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { createExtensionRecallService } from '../../../business/recall';
+import {
+  createExtensionRecallService,
+  type ExtensionRecallPlanItem,
+} from '../../../business/recall';
 import { createMemoryExtensionDbBackend } from '../../../../../../../tests/fixtures/memory';
+import { createIndexedDbExtensionBackend } from '../../../core/storage/idb-backend';
 import { createExtensionIdbProvider } from '../../../core/storage/repositories';
-import { runIdbRecall } from '../../../core/storage/recall';
+import { getIdbRecallHost, runIdbRecall } from '../../../core/storage/recall';
+import { installIdbHarness } from '../../core/storage/idb-harness';
 import type { RecallReply, RecallRequest, StoredTimelineRecord } from '@xh/contracts';
 
 function makeArchivePost(overrides: Partial<StoredTimelineRecord> = {}): StoredTimelineRecord {
@@ -725,5 +730,170 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
       recallManagementGranted: false,
       canRequestRecallGrant: true,
     });
+  });
+
+  it('prevents IDB_READONLY_MUTATION on Native IDB plan queries after silent permission revocation and surfaces AC-F05-16 unconfirmed delivery state until seen', async () => {
+    const idbHarness = installIdbHarness();
+    try {
+      const backend = createIndexedDbExtensionBackend('xh_recall_service_native_idb_test');
+      const extIdb = createExtensionIdbProvider(backend);
+      const partMori = 'part_01mori';
+      await extIdb.ensurePartition({
+        partitionId: partMori,
+        displayHandle: 'mori',
+        stableAccountId: '88001',
+        nowMs: 100,
+      });
+
+      let nowMs = Date.UTC(2026, 11, 31, 0, 30, 0); // 08:30 Asia/Shanghai
+      const tz = 'Asia/Shanghai';
+      let notificationPerm = true;
+
+      const svc = createExtensionRecallService({
+        listLocalPartitions: () => extIdb.listPartitions(),
+        getLocalLedger: id => extIdb.getAuthorityState(id),
+        runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
+        getLocalRecallHost: () => getIdbRecallHost(backend),
+        runSharedRecall: async () => ({ ok: false, error: 'UNEXPECTED' }),
+        inspectPairingAccess: async () => ({
+          paired: false,
+          reachable: false,
+          recallSupported: false,
+          canRead: false,
+          canImport: false,
+          hasManageSettings: false,
+          recallManagementGranted: false,
+          authRev: 0,
+        }),
+        requestPairingRecallGrant: async () => ({ ok: false, code: 'UNPAIRED', error: 'unpaired' }),
+        reconcileSharedRecallMutation: async () => ({ ok: true, recall: null }),
+        hasNotificationPermission: async () => notificationPerm,
+        isDeliveryReleaseEnabled: () => true,
+        queryTabViewer: async () => 'mori',
+        now: () => nowMs,
+        timeZone: () => tz,
+      });
+
+      await svc.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 1,
+        op: 'import',
+        ownerAccountId: '88001',
+        confirmOwner: true,
+        posts: [makeArchivePost()],
+      });
+
+      const sched = await svc.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 2,
+        op: 'schedule',
+        enabled: true,
+        time: '09:00',
+        planVersion: 0,
+      });
+      expect(sched.ok).toBe(true);
+
+      // 1. Simulate silent OS notification revocation (`notificationPerm = false`) and query `op: 'plan'` on Native IDB:
+      //    Must NOT fail with `IDB_READONLY_MUTATION` and must durably retire `recallHost.enabled = false` in Native IDB!
+      notificationPerm = false;
+      const revokedPlan = await svc.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 3,
+        op: 'plan',
+      });
+      expect(revokedPlan.ok).toBe(true);
+      if (revokedPlan.ok) {
+        expect(revokedPlan.plan?.enabled).toBe(false);
+      }
+      expect((await getIdbRecallHost(backend))?.enabled).toBe(false);
+
+      // Re-granting OS permission later (e.g. for F06) MUST NOT resurrect the retired F05 schedule!
+      notificationPerm = true;
+      const afterRegrantPlan = await svc.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 4,
+        op: 'plan',
+      });
+      expect(afterRegrantPlan.ok && afterRegrantPlan.plan?.enabled).toBe(false);
+
+      // 2. Re-enable schedule, then simulate SW crash after `tick` occupies quota (`delivering`) before `settle` (`AC-F05-16`)
+      const currentPlanVer = afterRegrantPlan.ok ? (afterRegrantPlan.plan?.version ?? 2) : 2;
+      const resched = await svc.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 5,
+        op: 'schedule',
+        enabled: true,
+        time: '09:00',
+        planVersion: currentPlanVer,
+      });
+      expect(resched.ok).toBe(true);
+
+      nowMs = Date.UTC(2026, 11, 31, 1, 0, 5); // 09:00:05 Asia/Shanghai
+      const tickOnly = await runIdbRecall(
+        backend,
+        { partitionId: partMori, authorityEpoch: 1, querySeq: 6, op: 'tick' },
+        {
+          nowMs,
+          timeZone: tz,
+          canManage: true,
+          canImport: true,
+          canNotify: true,
+          permissionGranted: true,
+          actorId: 'ext-scheduler',
+          authRev: 1,
+          token: 'rcn_crash_in_flight',
+        },
+      );
+      expect(tickOnly.ok && tickOnly.notifyToken).toBe('rcn_crash_in_flight');
+
+      // Querying `op: 'plan'` in workbench exposes `deliveryState: 'delivering'` & `deliveryUnconfirmed: true`
+      const unconfirmedPlanReply = await svc.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 7,
+        op: 'plan',
+      });
+      expect(unconfirmedPlanReply.ok).toBe(true);
+      if (unconfirmedPlanReply.ok) {
+        const planItem = unconfirmedPlanReply.plan as ExtensionRecallPlanItem | undefined;
+        expect(planItem?.deliveryState).toBe('delivering');
+        expect(planItem?.deliveryUnconfirmed).toBe(true);
+        expect(planItem?.unconfirmed).toBe(true);
+      }
+
+      // User manually views recall list in workbench (`action: 'seen'`) -> drains in-flight delivery token & clears unconfirmed banner
+      const currentRev = unconfirmedPlanReply.ok ? unconfirmedPlanReply.recallRev : 0;
+      const seenReply = await svc.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 8,
+        op: 'update',
+        action: 'seen',
+        localDate: '2026-12-31',
+        expectedRev: currentRev,
+        mutationId: 'mut_seen_after_crash',
+      });
+      expect(seenReply.ok).toBe(true);
+
+      const clearedPlanReply = await svc.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 9,
+        op: 'plan',
+      });
+      expect(clearedPlanReply.ok).toBe(true);
+      if (clearedPlanReply.ok) {
+        const planItem = clearedPlanReply.plan as ExtensionRecallPlanItem | undefined;
+        expect(planItem?.deliveryUnconfirmed).toBeUndefined();
+        expect(planItem?.deliveryState).toBeUndefined();
+      }
+    } finally {
+      idbHarness.uninstall();
+    }
   });
 });

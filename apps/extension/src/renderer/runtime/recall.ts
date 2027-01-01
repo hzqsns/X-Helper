@@ -62,35 +62,6 @@ function notifyBackgroundWakeBestEffort(): void {
   }
 }
 
-function queryLocalNotificationPermissionLevel(): Promise<'granted' | 'denied'> {
-  if (
-    typeof chrome === 'undefined' ||
-    typeof chrome.notifications?.getPermissionLevel !== 'function'
-  ) {
-    return Promise.resolve('denied');
-  }
-  return new Promise<'granted' | 'denied'>(resolve => {
-    let settled = false;
-    const finish = (level: unknown) => {
-      if (settled) return;
-      settled = true;
-      resolve(level === 'granted' ? 'granted' : 'denied');
-    };
-    try {
-      const maybePromise: unknown = chrome.notifications.getPermissionLevel((level: string) => {
-        finish(level);
-      });
-      if (
-        maybePromise &&
-        typeof (maybePromise as { then?: unknown }).then === 'function'
-      ) {
-        void (maybePromise as Promise<unknown>).then(finish, () => finish('denied'));
-      }
-    } catch {
-      finish('denied');
-    }
-  });
-}
 export interface CreateExtensionRecallPortOptions {
   readonly now?: () => number;
   readonly rolloverPollMs?: number;
@@ -101,6 +72,51 @@ export function createExtensionRecallPort(
 ): RecallPort {
   const now = options.now ?? (() => Date.now());
   const rolloverPollMs = options.rolloverPollMs ?? 30_000;
+  let cachedDeliveryEnabled = false;
+  let cachedExtPermissionGranted = false;
+
+  async function syncLocalExtPermission(): Promise<void> {
+    if (typeof chrome === 'undefined' || typeof chrome.permissions?.contains !== 'function') {
+      return;
+    }
+    try {
+      cachedExtPermissionGranted = Boolean(
+        await chrome.permissions.contains({ permissions: ['notifications'] }),
+      );
+    } catch {
+      cachedExtPermissionGranted = false;
+    }
+  }
+
+  async function querySwPermissionState(): Promise<RecallPermissionStateReply | null> {
+    if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') {
+      cachedDeliveryEnabled = false;
+      return null;
+    }
+    try {
+      const raw = (await chrome.runtime.sendMessage({
+        type: 'recall.permissionState',
+      })) as Partial<RecallPermissionStateReply> | null;
+      if (!raw || raw.ok !== true) {
+        cachedDeliveryEnabled = false;
+        return null;
+      }
+      const deliveryEnabled = raw.deliveryEnabled === true;
+      const granted = deliveryEnabled && raw.granted === true;
+      cachedDeliveryEnabled = deliveryEnabled;
+      if (granted) {
+        cachedExtPermissionGranted = true;
+      }
+      return {
+        ok: true,
+        deliveryEnabled,
+        granted,
+      };
+    } catch {
+      cachedDeliveryEnabled = false;
+      return null;
+    }
+  }
 
   return {
     async partitions(): Promise<RecallPartition[]> {
@@ -113,6 +129,13 @@ export function createExtensionRecallPort(
       if (!reply || !reply.ok || !Array.isArray(reply.partitions)) {
         throw new Error(reply && !reply.ok ? reply.error : '读取本机账号分区失败');
       }
+      if (reply.partitions.some(p => p.canNotify === true)) {
+        cachedDeliveryEnabled = true;
+      } else if (reply.partitions.some(p => p.mode === 'EXT_IDB')) {
+        cachedDeliveryEnabled = false;
+      }
+      void syncLocalExtPermission();
+      void querySwPermissionState();
       return reply.partitions;
     },
 
@@ -158,45 +181,59 @@ export function createExtensionRecallPort(
         return false;
       }
       try {
-        // 1. Check SW release gate first (`QUALITY-AND-RELEASE.md §5.2`):
-        //    never prompt Chrome permission or claim enabled when platform delivery gate is closed.
-        const pre = (await chrome.runtime
-          .sendMessage({ type: 'recall.permissionState' })
-          .catch(() => null)) as Partial<RecallPermissionStateReply> | null;
-        if (!pre || pre.ok !== true || pre.deliveryEnabled !== true) {
-          return false;
-        }
-        if (pre.granted === true) {
-          return true;
-        }
-
-        // 2. Request optional MV3 `notifications` extension permission from user gesture
-        const extGranted = await chrome.permissions.request({
-          permissions: ['notifications'],
-        });
-        if (!extGranted) {
-          return false;
-        }
-
-        // 3. Re-verify effective permission including Chrome/OS `notifications.getPermissionLevel === 'granted'`
-        const post = (await chrome.runtime
-          .sendMessage({ type: 'recall.permissionState' })
-          .catch(() => null)) as Partial<RecallPermissionStateReply> | null;
-        if (post && post.ok === true) {
-          if (!post.deliveryEnabled || !post.granted) {
+        // When workbench already confirmed the SW delivery release gate is open and optional
+        // extension `notifications` permission is not yet granted, invoke `chrome.permissions.request`
+        // SYNCHRONOUSLY before any `await` so Chrome MV3 transient user gesture is never lost across IPC.
+        if (cachedDeliveryEnabled && !cachedExtPermissionGranted) {
+          const requestPromise = chrome.permissions.request({
+            permissions: ['notifications'],
+          });
+          const extGranted = await requestPromise;
+          cachedExtPermissionGranted = Boolean(extGranted);
+          if (!extGranted) {
+            return false;
+          }
+          const post = await querySwPermissionState();
+          if (!post || !post.deliveryEnabled || !post.granted) {
             return false;
           }
           notifyBackgroundWakeBestEffort();
           return true;
         }
 
-        const localLevel = await queryLocalNotificationPermissionLevel();
-        if (localLevel !== 'granted') {
+        // Re-verify live SW release gate & effective permission (avoids prompting when production
+        // gate is closed or when already granted, and detects silent OS-level revocation without re-prompting).
+        const pre = await querySwPermissionState();
+        if (!pre || !pre.deliveryEnabled) {
+          return false;
+        }
+        if (pre.granted) {
+          return true;
+        }
+        if (cachedExtPermissionGranted) {
+          await syncLocalExtPermission();
+          if (cachedExtPermissionGranted) {
+            // Extension optional permission is already held, while Chrome/OS notification level is denied.
+            return false;
+          }
+        }
+
+        const extGranted = await chrome.permissions.request({
+          permissions: ['notifications'],
+        });
+        cachedExtPermissionGranted = Boolean(extGranted);
+        if (!extGranted) {
+          return false;
+        }
+
+        const post = await querySwPermissionState();
+        if (!post || !post.deliveryEnabled || !post.granted) {
           return false;
         }
         notifyBackgroundWakeBestEffort();
         return true;
       } catch {
+        cachedExtPermissionGranted = false;
         return false;
       }
     },
@@ -251,11 +288,16 @@ export function createExtensionRecallPort(
         }
       }
 
+      void syncLocalExtPermission();
+      void querySwPermissionState();
+
       if (typeof chrome !== 'undefined' && typeof chrome.runtime?.connect === 'function') {
         try {
           port = chrome.runtime.connect({ name: RECALL_WATCH_PORT_NAME });
           port.onMessage.addListener((raw: unknown) => {
             if (raw && typeof raw === 'object' && 'type' in raw && raw.type === 'recall.changed') {
+              void syncLocalExtPermission();
+              void querySwPermissionState();
               emit();
             }
           });

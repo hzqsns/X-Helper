@@ -1,18 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   EXTENSION_RECALL_DELIVERY_RELEASE_ENABLED,
+  RECALL_ALARM_NAME,
+  RECALL_NOTIFICATION_ID_PREFIX,
   RECALL_NOTIFICATION_MESSAGE,
   RECALL_NOTIFICATION_TITLE,
   XHELPER_BRAND_ICON_DATA_URL,
   createChromeRecallHostPlatform,
   createExtensionRecallDeliveryController,
+  isRecallNotificationId,
   type RecallClickNotice,
   type RecallHostPlatform,
   type RecallNotificationPayload,
 } from '../../core/recall-delivery';
 import { createMemoryExtensionDbBackend } from '../../../../../../tests/fixtures/memory';
+import { createIndexedDbExtensionBackend } from '../../core/storage/idb-backend';
 import { createExtensionIdbProvider } from '../../core/storage/repositories';
 import { getIdbRecallHost, runIdbRecall } from '../../core/storage/recall';
+import { installIdbHarness } from './storage/idb-harness';
 import type { StoredTimelineRecord } from '@xh/contracts';
 
 function makePastPost(partitionId: string, postId = '501'): StoredTimelineRecord {
@@ -513,5 +518,314 @@ describe('ExtensionRecallDeliveryController (F05 Phase 5 mocked local reminder d
       { nowMs, timeZone: tz, canManage: true, canImport: true, canNotify: false, actorId: 'wb', authRev: 1 },
     );
     expect(manualList.ok && manualList.items).toHaveLength(1);
+  });
+
+  it('runs real createChromeRecallHostPlatform + W3C IndexedDB across sleep/wake, disable/clear alarm teardown, macOS silent revocation, windowless click fallback, and notification close without auto-seen', async () => {
+    const idbHarness = installIdbHarness();
+    try {
+      const extContains = true;
+      let notifLevel: 'granted' | 'denied' = 'granted';
+      let lastErrorObj: { message: string } | undefined;
+      let windowlessDockMode = false;
+      const alarmsMap = new Map<string, number>();
+      const activeNotifications = new Map<string, Record<string, unknown>>();
+      const clearedNotifications: string[] = [];
+      const createdTabs: { url: string; active?: boolean }[] = [];
+      const focusedWindowIds: number[] = [];
+      const createdWindows: { url: string; focused?: boolean }[] = [];
+      const closedListeners: ((id: string, byUser: boolean) => void)[] = [];
+      let invalidateCount = 0;
+
+      Reflect.set(globalThis, 'chrome', {
+        runtime: {
+          get lastError() {
+            return lastErrorObj;
+          },
+          getURL: (page: string) => `chrome-extension://abcdefghijklmnop/${page}`,
+        },
+        permissions: {
+          contains: vi.fn(async () => extContains),
+        },
+        alarms: {
+          create: vi.fn(async (name: string, info: { when: number }) => {
+            alarmsMap.set(name, info.when);
+          }),
+          clear: vi.fn(async (name: string) => {
+            return alarmsMap.delete(name);
+          }),
+        },
+        notifications: {
+          getPermissionLevel: vi.fn((cb: (level: 'granted' | 'denied') => void) => {
+            cb(notifLevel);
+          }),
+          create: vi.fn(
+            (id: string, options: Record<string, unknown>, cb: (createdId: string) => void) => {
+              activeNotifications.set(id, options);
+              cb(id);
+            },
+          ),
+          clear: vi.fn((id: string, cb: (wasCleared: boolean) => void) => {
+            clearedNotifications.push(id);
+            const existed = activeNotifications.delete(id);
+            cb(existed);
+          }),
+          onClosed: {
+            addListener: (fn: (id: string, byUser: boolean) => void) => {
+              closedListeners.push(fn);
+            },
+          },
+        },
+        tabs: {
+          create: vi.fn(async (props: { url: string; active?: boolean }) => {
+            if (windowlessDockMode) {
+              throw new Error('No current window');
+            }
+            createdTabs.push(props);
+            return { id: 101, windowId: 42 };
+          }),
+        },
+        windows: {
+          update: vi.fn(async (windowId: number, info: { focused?: boolean }) => {
+            if (info.focused) focusedWindowIds.push(windowId);
+            return { id: windowId };
+          }),
+          create: vi.fn(async (props: { url: string; focused?: boolean }) => {
+            createdWindows.push(props);
+            return { id: 99 };
+          }),
+        },
+      });
+
+      const backend = createIndexedDbExtensionBackend('xh_recall_chrome_adapter_test');
+      const extIdb = createExtensionIdbProvider(backend);
+      const partA = 'part_01mori';
+      await extIdb.ensurePartition({
+        partitionId: partA,
+        displayHandle: 'mori',
+        stableAccountId: '88001',
+        nowMs: 100,
+      });
+
+      // Seed posts on Dec 30 and Dec 31 of 2025 so both Day 1 (2026-12-30) and Day 2 (2026-12-31) have recall matches
+      let nowMs = Date.UTC(2026, 11, 30, 0, 30, 0); // 2026-12-30 08:30 Asia/Shanghai
+      const tz = 'Asia/Shanghai';
+      let tokenSeq = 0;
+
+      const makeController = () =>
+        createExtensionRecallDeliveryController({
+          getLedger: id => extIdb.getAuthorityState(id),
+          runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
+          getLocalRecallHost: () => getIdbRecallHost(backend),
+          now: () => nowMs,
+          timeZone: () => tz,
+          createToken: () => `${RECALL_NOTIFICATION_ID_PREFIX}real_${++tokenSeq}`,
+          platform: createChromeRecallHostPlatform(),
+          deliveryReleaseEnabled: true,
+          onInvalidate: () => {
+            invalidateCount += 1;
+          },
+        });
+
+      const hostPlatform = createChromeRecallHostPlatform();
+      const validId = 'rcn_' + '0123456789abcdef'.repeat(2);
+      expect(isRecallNotificationId(validId)).toBe(true);
+      for (const invalid of [null, 'rcn_', 'rcn_valid_01', validId.slice(0, -1), validId + '0', validId.toUpperCase(), validId.slice(0, -1) + 'g']) {
+        expect(isRecallNotificationId(invalid)).toBe(false);
+      }
+      expect(isRecallNotificationId('f06_bookmark_01')).toBe(false);
+
+      // Defense-in-depth: getPermissionLevel with runtime.lastError fails closed, and show rejects non-fixed copy
+      lastErrorObj = { message: 'Permission check failed' };
+      expect(await hostPlatform.permissions.hasNotificationPermission()).toBe(false);
+      lastErrorObj = undefined;
+      expect(await hostPlatform.permissions.hasNotificationPermission()).toBe(true);
+
+      const rejectedSpoofCopy = await hostPlatform.notifications.show('rcn_spoof', {
+        title: '@mori' as typeof RECALL_NOTIFICATION_TITLE,
+        message: RECALL_NOTIFICATION_MESSAGE,
+      });
+      expect(rejectedSpoofCopy).toEqual({ accepted: false });
+      expect(activeNotifications.size).toBe(0);
+
+      await runIdbRecall(
+        backend,
+        {
+          partitionId: partA,
+          authorityEpoch: 1,
+          querySeq: 1,
+          op: 'import',
+          ownerAccountId: '88001',
+          confirmOwner: true,
+          posts: [
+            { ...makePastPost(partA, '500'), publishedDate: '2025-12-30', publishedMonth: '2025-12' },
+            makePastPost(partA, '501'),
+          ],
+        },
+        { nowMs, timeZone: tz, canManage: true, canImport: true, canNotify: true, actorId: 'test', authRev: 1 },
+      );
+
+      const sw1 = makeController();
+      const sched1 = await runIdbRecall(
+        backend,
+        {
+          partitionId: partA,
+          authorityEpoch: 1,
+          querySeq: 2,
+          op: 'schedule',
+          enabled: true,
+          time: '09:00',
+          planVersion: 0,
+        },
+        {
+          nowMs,
+          timeZone: tz,
+          canManage: true,
+          canImport: true,
+          canNotify: true,
+          permissionGranted: true,
+          actorId: 'test',
+          authRev: 1,
+        },
+      );
+      expect(sched1.ok).toBe(true);
+      await sw1.applyLocalReplySideEffects(sched1);
+      expect(alarmsMap.get(RECALL_ALARM_NAME)).toBe(Date.UTC(2026, 11, 30, 1, 0, 0));
+
+      // 1. Disabling recall (`op: 'update', action: 'disable'`) immediately clears chrome.alarms even without `reply.plan`!
+      const disableReply = await runIdbRecall(
+        backend,
+        {
+          partitionId: partA,
+          authorityEpoch: 1,
+          querySeq: 3,
+          op: 'update',
+          action: 'disable',
+          expectedRev: sched1.ok ? sched1.recallRev : 1,
+          mutationId: 'mut_disable_1',
+        },
+        { nowMs, timeZone: tz, canManage: true, canImport: true, canNotify: true, actorId: 'wb', authRev: 1 },
+      );
+      expect(disableReply.ok).toBe(true);
+      await sw1.applyLocalReplySideEffects(disableReply);
+      expect(alarmsMap.has(RECALL_ALARM_NAME)).toBe(false);
+
+      // Re-enable recall does NOT auto-restore notification schedule; must explicitly re-enable schedule
+      const enableReply = await runIdbRecall(
+        backend,
+        {
+          partitionId: partA,
+          authorityEpoch: 1,
+          querySeq: 4,
+          op: 'update',
+          action: 'enable',
+          expectedRev: disableReply.ok ? disableReply.recallRev : 2,
+          mutationId: 'mut_enable_1',
+        },
+        { nowMs, timeZone: tz, canManage: true, canImport: true, canNotify: true, actorId: 'wb', authRev: 1 },
+      );
+      expect(enableReply.ok).toBe(true);
+      expect((await getIdbRecallHost(backend))?.enabled).toBe(false);
+
+      const hostAfterReenable = await getIdbRecallHost(backend);
+      const sched2 = await runIdbRecall(
+        backend,
+        {
+          partitionId: partA,
+          authorityEpoch: 1,
+          querySeq: 5,
+          op: 'schedule',
+          enabled: true,
+          time: '09:00',
+          planVersion: hostAfterReenable?.planVersion ?? 1,
+        },
+        {
+          nowMs,
+          timeZone: tz,
+          canManage: true,
+          canImport: true,
+          canNotify: true,
+          permissionGranted: true,
+          actorId: 'wb',
+          authRev: 1,
+        },
+      );
+      await sw1.applyLocalReplySideEffects(sched2);
+      expect(alarmsMap.get(RECALL_ALARM_NAME)).toBe(Date.UTC(2026, 11, 30, 1, 0, 0));
+
+      // 2. Sleep across Day 1 (2026-12-30) and wake on Day 2 (2026-12-31) at 08:00 -> 0 notifications (never backfills yesterday!)
+      nowMs = Date.UTC(2026, 11, 31, 0, 0, 0); // 2026-12-31 08:00 Asia/Shanghai
+      const sw2 = makeController();
+      await sw2.checkDueAndSync('alarm');
+      expect(activeNotifications.size).toBe(0);
+      expect(alarmsMap.get(RECALL_ALARM_NAME)).toBe(Date.UTC(2026, 11, 31, 1, 0, 0));
+
+      // 08:59 pre-due check -> 0 notifications
+      nowMs = Date.UTC(2026, 11, 31, 0, 59, 0);
+      await sw2.checkDueAndSync('wakeup');
+      expect(activeNotifications.size).toBe(0);
+
+      // 3. Sleep past 09:00 on Day 2 and wake at 11:00 on the SAME civil day -> catches up exactly once!
+      nowMs = Date.UTC(2026, 11, 31, 3, 0, 0); // 2026-12-31 11:00 Asia/Shanghai
+      await sw2.checkDueAndSync('alarm');
+      expect(activeNotifications.size).toBe(1);
+      const deliveredId = [...activeNotifications.keys()][0]!;
+      expect(deliveredId.startsWith(RECALL_NOTIFICATION_ID_PREFIX)).toBe(true);
+
+      // 4. Closing / clearing notification (`onClosed` byUser=false and byUser=true) NEVER marks `seen` or `dismissed`
+      for (const fn of closedListeners) {
+        fn(deliveredId, false);
+        fn(deliveredId, true);
+      }
+      const sumAfterClose = await runIdbRecall(
+        backend,
+        { partitionId: partA, authorityEpoch: 1, querySeq: 6, op: 'summary' },
+        { nowMs, timeZone: tz, canManage: true, canImport: true, canNotify: true, actorId: 'wb', authRev: 1 },
+      );
+      expect(sumAfterClose.ok && sumAfterClose.seen).toBe(false);
+      expect(sumAfterClose.ok && sumAfterClose.dismissed).toBe(false);
+
+      // 5. Windowless macOS Dock click (`tabs.create` throws "No current window") falls back to `windows.create` with sanitized URL and still leaves `seen === false`
+      windowlessDockMode = true;
+      const clickDock = await makeController().handleNotificationClick(deliveredId);
+      expect(clickDock).toEqual({ ok: true });
+      expect(createdWindows).toEqual([
+        {
+          url: 'chrome-extension://abcdefghijklmnop/workbench.html?section=recall',
+          focused: true,
+        },
+      ]);
+      const sumAfterClick = await runIdbRecall(
+        backend,
+        { partitionId: partA, authorityEpoch: 1, querySeq: 7, op: 'summary' },
+        { nowMs, timeZone: tz, canManage: true, canImport: true, canNotify: true, actorId: 'wb', authRev: 1 },
+      );
+      expect(sumAfterClick.ok && sumAfterClick.seen).toBe(false);
+
+      // 6. Normal window click focuses containing browser window; clicking unmapped/expired token ALWAYS opens expired notice
+      windowlessDockMode = false;
+      const unmappedClick = await makeController().handleNotificationClick('rcn_unknown_old_token');
+      expect(unmappedClick).toEqual({ ok: false, notice: 'expired' });
+      expect(createdTabs[0]?.url).toBe(
+        'chrome-extension://abcdefghijklmnop/workbench.html?section=recall&recallExpired=1&recallNotice=expired',
+      );
+      expect(focusedWindowIds).toEqual([42]);
+
+      // 7. Silent OS permission revocation on macOS (`notifLevel = 'denied'` without `onPermissionLevelChanged`)
+      //    Clicking today's active token routes to `reselect`, retires persisted host plan in IDB, clears alarm, and emits onInvalidate!
+      notifLevel = 'denied';
+      const prevInvalidate = invalidateCount;
+      const revokedClick = await makeController().handleNotificationClick(deliveredId);
+      expect(revokedClick).toEqual({ ok: false, notice: 'reselect' });
+      expect(createdTabs[1]?.url).toBe(
+        'chrome-extension://abcdefghijklmnop/workbench.html?section=recall&recallNotice=reselect',
+      );
+      expect(alarmsMap.has(RECALL_ALARM_NAME)).toBe(false);
+      expect((await getIdbRecallHost(backend))?.enabled).toBe(false);
+      expect(invalidateCount).toBeGreaterThan(prevInvalidate);
+      void clearedNotifications;
+      void extContains;
+    } finally {
+      idbHarness.uninstall();
+    }
   });
 });

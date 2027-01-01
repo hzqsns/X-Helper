@@ -539,6 +539,7 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
       delivery: {
         isReleaseEnabled: () => false,
         hasEffectiveNotificationPermission: async () => false,
+        syncForPlanQuery: vi.fn(async () => {}),
         applyLocalReplySideEffects: vi.fn(async () => {}),
         checkDueAndSync: vi.fn(async (trigger: string) => {
           wakeTriggers.push(trigger);
@@ -574,7 +575,11 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
     onPermRemovedFn!({ permissions: ['notifications'] });
     onNotifPermLevelFn!('denied');
     onNotifPermLevelFn!('granted');
+    onNotifClickFn!('f06_unrelated_bookmark_reminder');
+    onNotifClickFn!('');
     onNotifClickFn!('rcn_token_99');
+    const reminderId = 'rcn_' + '0123456789abcdef'.repeat(2);
+    onNotifClickFn!(reminderId);
     expect(wakeTriggers).toEqual([
       'startup',
       'installed',
@@ -583,7 +588,7 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
       'permission_revoked',
     ]);
     expect(notifyChangedCount).toBe(1);
-    expect(clickedTokens).toEqual(['rcn_token_99']);
+    expect(clickedTokens).toEqual([reminderId]);
 
     // 2. Popup and content script are blocked from `recall.partitions` and `xh.recall.watch`
     const popupReply = vi.fn();
