@@ -1,15 +1,23 @@
 import { describe, expect, it } from 'vitest';
+import type { AuthorityLedgerRecord } from '@xh/contracts';
 import {
+  accumulateInsightsSurfaceBatch,
   addCalendarDays,
+  applyInsightsClear,
+  applyInsightsSetEnabled,
   buildInsightsTrend,
   computeFixed30DayBookmarkRates,
+  createInsightsConnectionSeqState,
+  createInsightsPartitionState,
   pruneInsightsDailyRecords,
+  queryPartitionInsightsHistory,
+  reconcileInsightsAdminMutation,
   resolveFixed30DayLiveRange,
   resolveInsightsLocalDate,
 } from '@xh/domain';
 import type { InsightsDailySampleInput } from '@xh/domain';
 
-describe('F08 public @xh/domain insights rules acceptance scenarios (AC-F08-07 & F08-07)', () => {
+describe('F08 public @xh/domain insights rules acceptance scenarios (AC-F08-05, AC-F08-07 & F08-07)', () => {
   it('verifies AC-F08-07: offsets 0/6/7/29/30/89/90 yield 2/4/6 across 7/30/90d, prunes 90d, and preserves 3/8 (37.5%) & 5/8 (62.5%) live ratios after history clear', () => {
     const timeZone = 'Asia/Shanghai';
     // 2026-12-30 14:30:00 in Asia/Shanghai (2026-12-30T06:30:00.000Z)
@@ -178,5 +186,315 @@ describe('F08 public @xh/domain insights rules acceptance scenarios (AC-F08-07 &
         bookmarks: [{ savedAtMs: dMinus29MidnightMs + 0.5, status: 'read' }],
       }),
     ).toMatchObject({ ok: false, code: 'INVALID_BOOKMARK_SNAPSHOT' });
+  });
+
+  it('verifies AC-F08-05 end-to-end lifecycle: preset 5 -> pause (3 dropped) -> reopen (+2 = 7) -> clear with suspended batch & lost ack -> reconcile -> +1 -> replay old clear & suspended batch -> final 1', () => {
+    const nowMs = Date.UTC(2026, 11, 30, 6, 30, 0);
+    const today = '2026-12-30';
+    const ledger: AuthorityLedgerRecord = {
+      partitionId: 'part_01alice',
+      displayHandle: 'alice',
+      displayName: 'Alice',
+      stableAccountId: 'acct_alice_01',
+      mode: 'EXT_IDB',
+      authorityEpoch: 1,
+      activeMigrationId: null,
+      migrationPhase: 'IDLE',
+      footprintState: 'off',
+      dailyDigestEnabled: true,
+      clearEpoch: 1,
+      footprintMutationRev: 0,
+      updatedAtMs: nowMs,
+    };
+
+    const stateInit = createInsightsPartitionState({
+      partitionId: 'part_01alice',
+      timeZone: 'Asia/Shanghai',
+      enabled: true,
+    });
+    expect(stateInit.ok).toBe(true);
+    if (!stateInit.ok) return;
+
+    const wbActor = { kind: 'local_trusted' as const, hostRole: 'workbench' as const };
+    const feedActor = { kind: 'local_trusted' as const, hostRole: 'extension_feed' as const };
+    const confirmedBinding = {
+      snapshot: {
+        partitionId: 'part_01alice',
+        partitionDisplayHandle: 'alice',
+        partitionStableAccountId: 'acct_alice_01',
+        userConfirmedBinding: true,
+        currentContextVersion: 1,
+      },
+      live: {
+        requestedPartitionId: 'part_01alice',
+        contextVersion: 1,
+        stableAccountId: 'acct_alice_01',
+        viewerHandle: 'alice',
+      },
+    };
+    let seq = createInsightsConnectionSeqState({
+      connectionId: 'conn_ext_1',
+      source: 'extension_feed',
+      partitionId: 'part_01alice',
+    });
+
+    // 0. Before binding confirmation, web feed cannot record
+    expect(
+      accumulateInsightsSurfaceBatch({
+        ledger,
+        expectedMode: 'EXT_IDB',
+        state: stateInit.state,
+        buckets: [],
+        seqTracker: seq,
+        actor: feedActor,
+        connectionId: 'conn_ext_1',
+        nowMs,
+        batch: {
+          partitionId: 'part_01alice',
+          authorityEpoch: 1,
+          expectedInsightsRev: 1,
+          source: 'extension_feed',
+          boundLocalDate: today,
+          batchSeq: 1,
+          deltas: { masked_posts_count: 5 },
+        },
+      }),
+    ).toMatchObject({ ok: false, code: 'UNBOUND_PARTITION' });
+
+    // 1. Preset 5 at rev 1 with confirmed binding
+    const step1 = accumulateInsightsSurfaceBatch({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: stateInit.state,
+      buckets: [],
+      seqTracker: seq,
+      actor: feedActor,
+      binding: confirmedBinding,
+      connectionId: 'conn_ext_1',
+      nowMs,
+      batch: {
+        partitionId: 'part_01alice',
+        authorityEpoch: 1,
+        expectedInsightsRev: 1,
+        contextVersion: 1,
+        source: 'extension_feed',
+        boundLocalDate: today,
+        batchSeq: 1,
+        deltas: { masked_posts_count: 5 },
+      },
+    });
+    expect(step1.ok).toBe(true);
+    if (!step1.ok) return;
+    seq = step1.seqTracker;
+
+    // 2. Pause (rev 1 -> 2), trigger 3 while paused -> rejected
+    const paused = applyInsightsSetEnabled({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: stateInit.state,
+      buckets: step1.buckets,
+      actor: wbActor,
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      expectedInsightsRev: 1,
+      enabled: false,
+      mutationId: 'mut_pause',
+      nowMs,
+    });
+    expect(paused.ok).toBe(true);
+    if (!paused.ok) return;
+
+    const whilePaused = accumulateInsightsSurfaceBatch({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: paused.state,
+      buckets: paused.buckets,
+      seqTracker: seq,
+      actor: feedActor,
+      binding: confirmedBinding,
+      connectionId: 'conn_ext_1',
+      nowMs,
+      batch: {
+        partitionId: 'part_01alice',
+        authorityEpoch: 1,
+        expectedInsightsRev: 2,
+        contextVersion: 1,
+        source: 'extension_feed',
+        boundLocalDate: today,
+        batchSeq: 2,
+        deltas: { masked_posts_count: 3 },
+      },
+    });
+    expect(whilePaused).toMatchObject({ ok: false, code: 'INSIGHTS_DISABLED' });
+
+    // 3. Reopen (rev 2 -> 3) and add 2 -> total before clear === 7
+    const reopened = applyInsightsSetEnabled({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: paused.state,
+      buckets: paused.buckets,
+      actor: wbActor,
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      expectedInsightsRev: 2,
+      enabled: true,
+      mutationId: 'mut_reopen',
+      nowMs,
+    });
+    expect(reopened.ok).toBe(true);
+    if (!reopened.ok) return;
+
+    const step3 = accumulateInsightsSurfaceBatch({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: reopened.state,
+      buckets: reopened.buckets,
+      seqTracker: seq,
+      actor: feedActor,
+      binding: confirmedBinding,
+      connectionId: 'conn_ext_1',
+      nowMs,
+      batch: {
+        partitionId: 'part_01alice',
+        authorityEpoch: 1,
+        expectedInsightsRev: 3,
+        contextVersion: 1,
+        source: 'extension_feed',
+        boundLocalDate: today,
+        batchSeq: 2,
+        deltas: { masked_posts_count: 2 },
+      },
+    });
+    expect(step3.ok).toBe(true);
+    if (!step3.ok) return;
+    seq = step3.seqTracker;
+
+    const beforeClearReport = queryPartitionInsightsHistory({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: reopened.state,
+      buckets: step3.buckets,
+      actor: wbActor,
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      querySeq: 1,
+      windowDays: 7,
+      nowMs,
+      metrics: ['masked_posts_count'],
+    });
+    expect(beforeClearReport.ok && beforeClearReport.report.metrics.masked_posts_count?.summary.total).toBe(7);
+
+    // 4. Suspend an in-flight batch at rev 3, then commit clear (rev 3 -> 4) whose ack is lost
+    const suspendedRev3Batch = {
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      expectedInsightsRev: 3,
+      source: 'extension_feed',
+      boundLocalDate: today,
+      batchSeq: 3,
+      deltas: { masked_posts_count: 9 },
+    } as const;
+
+    const cleared = applyInsightsClear({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: reopened.state,
+      buckets: step3.buckets,
+      actor: wbActor,
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      expectedInsightsRev: 3,
+      mutationId: 'mut_clear_lost_ack',
+      userConfirmed: true,
+    });
+    expect(cleared.ok).toBe(true);
+    if (!cleared.ok) return;
+
+    // 5. Reconnect & reconcile read-only -> sees confirmed_applied at rev 4 with no history
+    const reconciled = reconcileInsightsAdminMutation({
+      ledger,
+      state: cleared.state,
+      query: {
+        partitionId: 'part_01alice',
+        expectedAuthorityEpoch: 1,
+        expectedInsightsRev: 3,
+        mutationId: 'mut_clear_lost_ack',
+        operation: 'clear',
+      },
+    });
+    expect(reconciled.status).toBe('confirmed_applied');
+    expect(reconciled.currentInsightsRev).toBe(4);
+
+    // 6. Record 1 new count at rev 4
+    const afterClearAdd1 = accumulateInsightsSurfaceBatch({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: cleared.state,
+      buckets: cleared.buckets,
+      seqTracker: seq,
+      actor: feedActor,
+      binding: confirmedBinding,
+      connectionId: 'conn_ext_1',
+      nowMs,
+      batch: {
+        partitionId: 'part_01alice',
+        authorityEpoch: 1,
+        expectedInsightsRev: 4,
+        contextVersion: 1,
+        source: 'extension_feed',
+        boundLocalDate: today,
+        batchSeq: 3,
+        deltas: { masked_posts_count: 1 },
+      },
+    });
+    expect(afterClearAdd1.ok).toBe(true);
+    if (!afterClearAdd1.ok) return;
+
+    // 7. Replay previous clear (mut_clear_lost_ack, expectedRev 3) AND suspended rev-3 batch -> final stays 1!
+    const replayOldClear = applyInsightsClear({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: cleared.state,
+      buckets: afterClearAdd1.buckets,
+      actor: wbActor,
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      expectedInsightsRev: 3,
+      mutationId: 'mut_clear_lost_ack',
+      userConfirmed: true,
+    });
+    expect(replayOldClear.ok && replayOldClear.replayed).toBe(true);
+    const bucketsAfterOldClearReplay = replayOldClear.ok
+      ? replayOldClear.buckets
+      : afterClearAdd1.buckets;
+
+    const replaySuspendedBatch = accumulateInsightsSurfaceBatch({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: cleared.state,
+      buckets: bucketsAfterOldClearReplay,
+      seqTracker: afterClearAdd1.seqTracker,
+      actor: feedActor,
+      binding: confirmedBinding,
+      connectionId: 'conn_ext_1',
+      nowMs,
+      batch: suspendedRev3Batch,
+    });
+    expect(replaySuspendedBatch).toMatchObject({ ok: false, code: 'STALE_INSIGHTS_REV' });
+
+    const finalReport = queryPartitionInsightsHistory({
+      ledger,
+      expectedMode: 'EXT_IDB',
+      state: cleared.state,
+      buckets: bucketsAfterOldClearReplay,
+      actor: wbActor,
+      partitionId: 'part_01alice',
+      authorityEpoch: 1,
+      querySeq: 2,
+      windowDays: 7,
+      nowMs,
+      metrics: ['masked_posts_count'],
+    });
+    expect(finalReport.ok && finalReport.report.metrics.masked_posts_count?.summary.total).toBe(1);
   });
 });
