@@ -163,6 +163,10 @@ describe('F05 recall UI pure model helpers', () => {
     for (const [idx, chunk] of chunks.entries()) {
       expect(chunk.length).toBeLessThanOrEqual(20);
       total += chunk.length;
+      for (const item of chunk) {
+        expect(typeof item.updatedAtMs).toBe('number');
+        expect(item.updatedAtMs).toBe(1704000000000);
+      }
       const req = {
         partitionId: 'part_01mori',
         authorityEpoch: 1,
@@ -323,6 +327,9 @@ describe('F05 recall UI pure model helpers', () => {
     expect(ids.size).toBe(64);
     for (const id of ids) {
       expect(isValidRecallMutationId(id)).toBe(true);
+      expect(id).toMatch(
+        /^showPost-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
     }
   });
 });

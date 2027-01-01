@@ -1410,6 +1410,46 @@ try {
   assert.equal(await back.evaluate(() => chrome.permissions.contains({ permissions: ['notifications'] })), false);
   console.log('PASS recall reverse migration, desktop offline, current hidden set and local restore');
 
+  // A month can contain more than the first ten pages. Verify the visible UI, including
+  // immediate pagination after import and the focus anchor beyond page 25.
+  const largePath = join(archivesDir, 'dense-month.zip');
+  const rows = Array.from({ length: 525 }, (_, i) => ({
+    tweet: {
+      id_str: String(10000000000 + i),
+      created_at: formatTwitterCreatedAt(cal.y1, cal.monthNum, cal.dayNum, 13, 0, 0, cal.tzOffsetToken),
+      full_text: '离线连续阅读样本 ' + i,
+      entities: { user_mentions: [], urls: [] },
+    },
+  }));
+  await writeFile(largePath, buildZipBuffer([
+    { name: 'data/account.js', content: makeAccountJs(OWNER_MORI_ID, 'mori', 'Mori') },
+    { name: 'data/tweets.js', content: 'window.YTD.tweets.part0 = ' + JSON.stringify(rows) + ';' },
+  ]));
+  await importArchiveThroughUi(back, largePath, 'mori');
+  const cards = back.getByTestId('recall-list').locator('article[data-post-id]');
+  for (let n = 20; n <= 520; n += 20) {
+    await cards.nth(n - 1).waitFor();
+    await back.getByRole('button', { name: '加载更多', exact: true }).click();
+  }
+  await cards.nth(530).waitFor();
+  const ordered = await cards.evaluateAll(nodes => nodes.map(node => node.dataset.postId));
+  assert.equal(ordered.length, 531);
+  assert.equal(new Set(ordered).size, 531);
+  const deepId = ordered[513];
+  await cards.nth(513).getByRole('button', { name: '查看当月', exact: true }).click();
+  const inMonth = back.locator('[data-month-anchor^="post:"]');
+  await inMonth.nth(526).waitFor({ timeout: 15000 });
+  const monthIds = await inMonth.evaluateAll(nodes => nodes.map(node => node.dataset.postId));
+  assert.deepEqual(monthIds, ordered.slice(0, 527));
+  await back.getByRole('button', { name: /返回那年今日/ }).first().click();
+  await back.waitForFunction(id => {
+    const card = document.activeElement?.closest('article[data-post-id]');
+    if (!card || card.dataset.postId !== id) return false;
+    const rect = document.activeElement.getBoundingClientRect();
+    return rect.top >= 0 && rect.bottom <= innerHeight;
+  }, deepId, { timeout: 15000 });
+  console.log('PASS recall UI 531 distinct posts, complete month and deep keyboard focus restoration');
+
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(unexpectedExternalRequests, []);
   console.log(

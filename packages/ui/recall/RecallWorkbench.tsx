@@ -9,6 +9,7 @@ import {
   type ChangeEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { flushSync } from 'react-dom';
 import {
   DEFAULT_RECALL_NOTIFY_TIME,
   isValidRecallNotifyTime,
@@ -65,7 +66,10 @@ interface ReturnAnchor {
   localDate: string;
   selectedYear: number | null;
   postId: string;
+  anchorYear: number | null;
+  anchorPublishedAtMs: number | null;
   neighborPostIds: string[];
+  loadedItemCount: number;
   scrollTop: number;
 }
 
@@ -75,8 +79,31 @@ interface PendingArchiveReview {
   extractedHandle: string;
   parsed: ArchiveParseSuccess;
   chunks: StoredTimelineRecord[][];
+  batchMutationIds: string[];
+  nextBatchIndex: number;
+  inFlightBatchExpectedRev: number | null;
+  lastConfirmedRev: number | null;
+  importedSoFar: number;
   isBindingNewOwner: boolean;
   handleDiffers: boolean;
+}
+
+interface PendingUpdateIntent {
+  partitionId: string;
+  authorityEpoch: number;
+  action: RecallUpdateAction;
+  postId?: string;
+  monthDay?: string;
+  localDate?: string;
+  expectedRev: number;
+  mutationId: string;
+}
+
+interface PendingSeenIntent {
+  seenKey: string;
+  expectedRev: number;
+  localDate: string;
+  mutationId: string;
 }
 
 interface UndoHideToast {
@@ -87,8 +114,24 @@ interface UndoHideToast {
 interface MonthSectionData {
   month: string;
   items: StoredTimelineRecord[];
+  nextCursor: string | null;
+  querySeq: number;
+  localDate: string;
+  recallRev: number;
   loading: boolean;
+  loadingMore: boolean;
 }
+
+interface ExpandedHiddenDayState {
+  items: StoredTimelineRecord[];
+  nextCursor: string | null;
+  querySeq: number;
+  localDate: string;
+  recallRev: number;
+  loadingMore: boolean;
+}
+
+type RequiredRecallPerm = 'read' | 'manage' | 'import' | 'clear' | 'notify';
 
 type ConfirmDialogState =
   | {
@@ -109,7 +152,55 @@ type ConfirmDialogState =
       kind: 'clear_timeline';
     };
 
+const MAX_AUTO_DRAIN_PAGES = 1000;
 const MAX_DETAIL_CHUNKS = 64;
+
+function matchesReplyEnvelope(
+  reply: RecallReplySuccess,
+  targetPartition: Pick<RecallPartitionItem, 'partitionId' | 'authorityEpoch'>,
+  expectedQuerySeq: number,
+): boolean {
+  return (
+    reply.partitionId === targetPartition.partitionId &&
+    reply.authorityEpoch === targetPartition.authorityEpoch &&
+    reply.querySeq === expectedQuerySeq
+  );
+}
+
+function compareAsciiStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function hasRecallStreamPassedAnchor(
+  items: readonly StoredTimelineRecord[],
+  anchor: Pick<ReturnAnchor, 'postId' | 'anchorYear' | 'anchorPublishedAtMs'>,
+): boolean {
+  if (items.length === 0 || anchor.anchorYear === null) return false;
+  const tail = items[items.length - 1]!;
+  const tailYear = extractCurrentYear(tail.publishedDate);
+  if (tailYear === null) return false;
+  // Recall list is sorted by year DESC, then (publishedAtMs ASC, postId ASC) within the same year.
+  if (tailYear !== anchor.anchorYear) {
+    return tailYear < anchor.anchorYear;
+  }
+  const tailMs =
+    typeof tail.publishedAtMs === 'number' && Number.isSafeInteger(tail.publishedAtMs)
+      ? tail.publishedAtMs
+      : null;
+  const anchorMs = anchor.anchorPublishedAtMs;
+  if (tailMs !== null && anchorMs !== null) {
+    if (tailMs !== anchorMs) return tailMs > anchorMs;
+    return compareAsciiStrings(tail.postId, anchor.postId) > 0;
+  }
+  if (tailMs !== null && anchorMs === null) {
+    // Timestamped records sort before null-timestamp records in the same year
+    return false;
+  }
+  if (tailMs === null && anchorMs !== null) {
+    return true;
+  }
+  return compareAsciiStrings(tail.postId, anchor.postId) > 0;
+}
 
 function readInitialUrlGateNotice(): string {
   if (typeof window === 'undefined') return '';
@@ -173,8 +264,10 @@ export function RecallWorkbench({
 
   // Month timeline bidirectional navigation & return anchor
   const [monthSections, setMonthSections] = useState<MonthSectionData[]>([]);
+  const oldestLoadedMonth = monthSections[0]?.month ?? null;
   const [monthJumpDraft, setMonthJumpDraft] = useState('');
   const [highlightPostId, setHighlightPostId] = useState<string | null>(null);
+  const [pendingMonthLocatePostId, setPendingMonthLocatePostId] = useState<string | null>(null);
   const [returnAnchor, setReturnAnchor] = useState<ReturnAnchor | null>(null);
   const [pendingReturnFocus, setPendingReturnFocus] = useState<{
     postId: string | null;
@@ -184,7 +277,7 @@ export function RecallWorkbench({
   // Hidden content management
   const [hiddenDates, setHiddenDates] = useState<RecallHiddenDateEntry[]>([]);
   const [expandedHiddenDays, setExpandedHiddenDays] = useState<
-    Record<string, StoredTimelineRecord[]>
+    Record<string, ExpandedHiddenDayState>
   >({});
   const [hiddenLoading, setHiddenLoading] = useState(false);
 
@@ -201,8 +294,22 @@ export function RecallWorkbench({
   // Concurrency, session, scroll & focus refs
   const sessionRef = useRef(0);
   const querySeqRef = useRef(0);
+  const partitionsRefreshSeqRef = useRef(0);
   const listQuerySeqRef = useRef(0);
-  const seenSentKeyRef = useRef<string | null>(null);
+  const monthReplaceSeqRef = useRef(0);
+  const monthSectionSeqMapRef = useRef<Map<string, number>>(new Map());
+  const hiddenOverviewSeqRef = useRef(0);
+  const hiddenDaySeqMapRef = useRef<Map<string, number>>(new Map());
+  const detailSeqMapRef = useRef<Map<string, number>>(new Map());
+  const planQuerySeqRef = useRef(0);
+  const selectedPartitionIdRef = useRef<string | null>(null);
+  selectedPartitionIdRef.current = selectedPartitionId;
+  const seenConfirmedKeyRef = useRef<string | null>(null);
+  const seenIntentRef = useRef<PendingSeenIntent | null>(null);
+  const pendingUpdateIntentRef = useRef<PendingUpdateIntent | null>(null);
+  const pendingArchiveRef = useRef<PendingArchiveReview | null>(null);
+  const archiveBusyRef = useRef(false);
+  archiveBusyRef.current = archiveBusy;
   const civilClockRef = useRef(getLocalCivilDateAndZone());
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const backgroundWrapRef = useRef<HTMLDivElement | null>(null);
@@ -228,15 +335,43 @@ export function RecallWorkbench({
     return querySeqRef.current;
   }, []);
 
-  const makeMutationId = useCallback((prefix: string) => {
-    return createRecallMutationId(prefix);
-  }, []);
+  const isLiveContextValid = useCallback(
+    (
+      expectedSession: number,
+      targetPartition: Pick<RecallPartitionItem, 'partitionId' | 'authorityEpoch'>,
+      requiredPerm: RequiredRecallPerm = 'read',
+    ): boolean => {
+      if (expectedSession !== sessionRef.current) return false;
+      if (selectedPartitionIdRef.current !== targetPartition.partitionId) return false;
+      const live = activePartitionRef.current;
+      if (!live) return false;
+      if (
+        live.partitionId !== targetPartition.partitionId ||
+        live.authorityEpoch !== targetPartition.authorityEpoch
+      ) {
+        return false;
+      }
+      if (requiredPerm === 'manage' && !live.canManage) return false;
+      if (requiredPerm === 'import' && !live.canImport) return false;
+      if (requiredPerm === 'clear' && (!live.canManage || !live.canImport)) return false;
+      if (requiredPerm === 'notify' && !live.canNotify) return false;
+      return true;
+    },
+    [],
+  );
 
   const wipeReadContentOnly = useCallback(() => {
+    listQuerySeqRef.current = 0;
+    monthReplaceSeqRef.current += 1;
+    monthSectionSeqMapRef.current.clear();
+    hiddenOverviewSeqRef.current += 1;
+    hiddenDaySeqMapRef.current.clear();
+    detailSeqMapRef.current.clear();
     setSummaryReply(null);
     setListItems([]);
     setNextCursor(null);
     setMonthSections([]);
+    setPendingMonthLocatePostId(null);
     setHiddenDates([]);
     setExpandedHiddenDays({});
     setExpandedPostIds({});
@@ -251,7 +386,17 @@ export function RecallWorkbench({
     sessionRef.current += 1;
     querySeqRef.current += 1;
     listQuerySeqRef.current = 0;
-    seenSentKeyRef.current = null;
+    monthReplaceSeqRef.current += 1;
+    monthSectionSeqMapRef.current.clear();
+    hiddenOverviewSeqRef.current += 1;
+    hiddenDaySeqMapRef.current.clear();
+    detailSeqMapRef.current.clear();
+    planQuerySeqRef.current += 1;
+    seenConfirmedKeyRef.current = null;
+    seenIntentRef.current = null;
+    pendingUpdateIntentRef.current = null;
+    pendingArchiveRef.current = null;
+    archiveBusyRef.current = false;
     planWasEnabledRef.current = false;
     setSummaryReply(null);
     setListItems([]);
@@ -281,6 +426,7 @@ export function RecallWorkbench({
     setMonthSections([]);
     setMonthJumpDraft('');
     setHighlightPostId(null);
+    setPendingMonthLocatePostId(null);
     setReturnAnchor(null);
     setPendingReturnFocus(null);
     setHiddenDates([]);
@@ -296,6 +442,8 @@ export function RecallWorkbench({
 
   const dropToPartitionGate = useCallback(
     (noticeText = '') => {
+      selectedPartitionIdRef.current = null;
+      activePartitionRef.current = null;
       wipeSensitivePartitionState();
       setSelectedPartitionId(null);
       setSubView('recall');
@@ -363,32 +511,66 @@ export function RecallWorkbench({
     }
   }, [monthSections]);
 
+  // Scroll located post card into view when jumping from Recall View to Month View (e.g. post #514 of 525)
+  useLayoutEffect(() => {
+    if (!pendingMonthLocatePostId || subView !== 'month' || loadingView) return;
+    const targetId = pendingMonthLocatePostId;
+    setPendingMonthLocatePostId(null);
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(`post:${targetId}`)
+        : `post:${targetId}`.replaceAll('"', '\\"');
+    const card = scroller.querySelector<HTMLElement>(`[data-month-anchor="${escaped}"]`);
+    if (card && typeof card.scrollIntoView === 'function') {
+      card.scrollIntoView({ block: 'center' });
+    }
+  }, [loadingView, monthSections, pendingMonthLocatePostId, subView]);
+
   // Restore scroll anchor and focus when returning from Month View back to Recall View
   useLayoutEffect(() => {
     if (!pendingReturnFocus || subView !== 'recall' || loadingView) return;
     const { postId, scrollTop } = pendingReturnFocus;
     setPendingReturnFocus(null);
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTop = scrollTop;
+    const scroller = scrollContainerRef.current;
+    if (scroller) {
+      scroller.scrollTop = scrollTop;
     }
     if (postId) {
       const btn = monthJumpBtnRefs.current.get(postId);
       if (btn) {
-        btn.focus();
+        if (scroller && scroller.clientHeight > 0) {
+          const scrollerRect = scroller.getBoundingClientRect();
+          const btnRect = btn.getBoundingClientRect();
+          // In the extension the document itself can scroll. The column may then
+          // contain the button while extending well beyond the browser viewport.
+          const inViewport =
+            btnRect.top >= Math.max(0, scrollerRect.top) &&
+            btnRect.bottom <= Math.min(window.innerHeight, scrollerRect.bottom);
+          if (!inViewport && typeof btn.scrollIntoView === 'function') {
+            btn.scrollIntoView({ block: 'center' });
+          }
+          btn.focus({ preventScroll: true });
+        } else {
+          btn.focus();
+        }
       }
     }
   }, [pendingReturnFocus, subView, loadingView, listItems]);
 
   const refreshPartitions = useCallback(
     async (preserveSelection = true): Promise<RecallPartitionItem[]> => {
+      const refreshSeq = ++partitionsRefreshSeqRef.current;
       setPartitionsLoading(true);
       setPartitionsError('');
       try {
         const nextList = [...(await port.partitions())];
+        if (refreshSeq !== partitionsRefreshSeqRef.current) {
+          return nextList;
+        }
         setPartitions(nextList);
-        const curSelectedId = preserveSelection
-          ? (activePartitionRef.current?.partitionId ?? null)
-          : null;
+        const curSelectedId = preserveSelection ? selectedPartitionIdRef.current : null;
         if (curSelectedId) {
           const updated = nextList.find(p => p.partitionId === curSelectedId);
           const prev = activePartitionRef.current;
@@ -396,8 +578,10 @@ export function RecallWorkbench({
             dropToPartitionGate('请重新选择有权查看的本机账号');
           } else if (prev && updated.authorityEpoch !== prev.authorityEpoch) {
             // Authority epoch shifted (migration commit/rollback): clear stale cursors & reload
+            activePartitionRef.current = updated;
             wipeSensitivePartitionState();
           } else {
+            activePartitionRef.current = updated;
             if (
               !updated.canManage ||
               updated.recallManagementGranted === false ||
@@ -408,6 +592,10 @@ export function RecallWorkbench({
             }
             if (prev && prev.canManage && !updated.canManage) {
               // Management sub-scope revoked live: clear management sub-views & transient edit state immediately
+              hiddenOverviewSeqRef.current += 1;
+              hiddenDaySeqMapRef.current.clear();
+              pendingUpdateIntentRef.current = null;
+              pendingArchiveRef.current = null;
               setHiddenDates([]);
               setExpandedHiddenDays({});
               setPendingArchive(null);
@@ -416,19 +604,38 @@ export function RecallWorkbench({
               setGrantFeedback('idle');
               setSubView(cur => (cur === 'hidden' ? 'recall' : cur));
             }
+            if (prev && prev.canImport && !updated.canImport) {
+              pendingArchiveRef.current = null;
+              setPendingArchive(null);
+              setArchiveBusy(false);
+              setArchiveProgress('');
+            }
+            if (prev && prev.canNotify && !updated.canNotify) {
+              planQuerySeqRef.current += 1;
+              planWasEnabledRef.current = false;
+              setPlan(null);
+              setScheduleBusy(false);
+            }
           }
         }
         return nextList;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const classified = classifyRecallError(msg, 'read');
-        setPartitionsError(classified.message);
+        if (refreshSeq === partitionsRefreshSeqRef.current) {
+          if (selectedPartitionIdRef.current !== null) {
+            wipeReadContentOnly();
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          const classified = classifyRecallError(msg, 'read');
+          setPartitionsError(classified.message);
+        }
         return [];
       } finally {
-        setPartitionsLoading(false);
+        if (refreshSeq === partitionsRefreshSeqRef.current) {
+          setPartitionsLoading(false);
+        }
       }
     },
-    [dropToPartitionGate, port, wipeSensitivePartitionState],
+    [dropToPartitionGate, port, wipeReadContentOnly, wipeSensitivePartitionState],
   );
 
   useEffect(() => {
@@ -442,8 +649,13 @@ export function RecallWorkbench({
       mode: 'replace' | 'prepend' | 'append',
       focusPostId?: string | null,
     ) => {
+      if (!isLiveContextValid(sessionRef.current, partition, 'read')) return;
       const activeSession = sessionRef.current;
       const seq = nextQuerySeq();
+      const replaceToken =
+        mode === 'replace' ? ++monthReplaceSeqRef.current : monthReplaceSeqRef.current;
+      const monthKey = targetMonth || `post:${focusPostId ?? ''}`;
+      monthSectionSeqMapRef.current.set(monthKey, seq);
 
       if (mode === 'prepend' && scrollContainerRef.current) {
         const firstAnchor =
@@ -462,21 +674,37 @@ export function RecallWorkbench({
       }
 
       try {
+        const hasValidMonth = isValidRecallYearMonth(targetMonth);
         const accumulated: StoredTimelineRecord[] = [];
+        const seenPostIds = new Set<string>();
+        const seenCursors = new Set<string>();
         let cursor: string | undefined = undefined;
         let latestReply: RecallReplySuccess | null = null;
+        let baselineDate: string | null = null;
+        let baselineRev: number | null = null;
+        const effectiveMonth = hasValidMonth ? targetMonth : undefined;
 
-        for (let page = 0; page < 10; page += 1) {
+        for (let page = 0; page < MAX_AUTO_DRAIN_PAGES; page += 1) {
+          // Never pass `postId` alongside a known `month`: `runRecallMonth` slices a mid-month window
+          // when `postId` is beyond `MAX_RECALL_MONTH_LIMIT`, which would omit earlier posts of that month.
           const reply: RecallWorkbenchReply = await port.run({
             partitionId: partition.partitionId,
             authorityEpoch: partition.authorityEpoch,
             querySeq: seq,
             op: 'month',
-            month: targetMonth,
-            ...(focusPostId && !cursor ? { postId: focusPostId } : {}),
+            ...(effectiveMonth !== undefined ? { month: effectiveMonth } : {}),
+            ...(effectiveMonth === undefined && focusPostId && !cursor
+              ? { postId: focusPostId }
+              : {}),
             ...(cursor ? { cursor } : {}),
           });
-          if (activeSession !== sessionRef.current) return;
+          if (
+            !isLiveContextValid(activeSession, partition, 'read') ||
+            replaceToken !== monthReplaceSeqRef.current ||
+            monthSectionSeqMapRef.current.get(monthKey) !== seq
+          ) {
+            return;
+          }
           if (!reply.ok) {
             const classified = classifyRecallError(reply.error, 'read');
             if (classified.kind === 'reselect_account') {
@@ -487,25 +715,56 @@ export function RecallWorkbench({
             setViewError(classified);
             return;
           }
-          if (
-            reply.partitionId !== partition.partitionId ||
-            reply.authorityEpoch !== partition.authorityEpoch ||
-            reply.querySeq !== seq
-          ) {
+          if (!matchesReplyEnvelope(reply, partition, seq)) {
+            wipeReadContentOnly();
             return;
           }
+
+          if (effectiveMonth === undefined && reply.month && isValidRecallYearMonth(reply.month)) {
+            // Fallback when caller had no valid YYYY-MM: restart cleanly from index 0 of resolved month
+            await loadMonthSection(partition, reply.month, mode, focusPostId);
+            return;
+          }
+
+          if (baselineDate === null || baselineRev === null) {
+            baselineDate = reply.localDate;
+            baselineRev = reply.recallRev;
+          } else if (reply.localDate !== baselineDate || reply.recallRev !== baselineRev) {
+            const restartMonth = reply.month ?? effectiveMonth ?? targetMonth;
+            await loadMonthSection(partition, restartMonth, mode, focusPostId);
+            return;
+          }
+
           latestReply = reply;
           for (const item of reply.items) {
-            if (!accumulated.some(existing => existing.postId === item.postId)) {
+            if (!seenPostIds.has(item.postId)) {
+              seenPostIds.add(item.postId);
               accumulated.push(item);
             }
           }
-          if (!reply.nextCursor) break;
+          if (!reply.nextCursor) {
+            cursor = undefined;
+            break;
+          }
+          if (seenCursors.has(reply.nextCursor)) {
+            cursor = undefined;
+            break;
+          }
+          seenCursors.add(reply.nextCursor);
           cursor = reply.nextCursor;
         }
 
-        if (activeSession !== sessionRef.current || !latestReply) return;
+        if (
+          !latestReply ||
+          !isLiveContextValid(activeSession, partition, 'read') ||
+          replaceToken !== monthReplaceSeqRef.current ||
+          monthSectionSeqMapRef.current.get(monthKey) !== seq
+        ) {
+          return;
+        }
+
         const resolvedMonth = latestReply.month ?? targetMonth;
+        monthSectionSeqMapRef.current.set(resolvedMonth, seq);
         setSummaryReply(prev =>
           prev && prev.localDate === latestReply.localDate
             ? {
@@ -526,7 +785,12 @@ export function RecallWorkbench({
         const nextSection: MonthSectionData = {
           month: resolvedMonth,
           items: accumulated,
+          nextCursor: latestReply.nextCursor && cursor ? latestReply.nextCursor : null,
+          querySeq: seq,
+          localDate: latestReply.localDate,
+          recallRev: latestReply.recallRev,
           loading: false,
+          loadingMore: false,
         };
 
         setMonthSections(prev => {
@@ -537,9 +801,15 @@ export function RecallWorkbench({
         setMonthJumpDraft(resolvedMonth);
         if (focusPostId !== undefined) {
           setHighlightPostId(focusPostId);
+          setPendingMonthLocatePostId(focusPostId);
         }
       } catch (err) {
-        if (activeSession !== sessionRef.current) return;
+        if (
+          !isLiveContextValid(activeSession, partition, 'read') ||
+          replaceToken !== monthReplaceSeqRef.current
+        ) {
+          return;
+        }
         const classified = classifyRecallError(
           err instanceof Error ? err.message : String(err),
           'read',
@@ -551,12 +821,149 @@ export function RecallWorkbench({
         wipeReadContentOnly();
         setViewError(classified);
       } finally {
-        if (activeSession === sessionRef.current && mode === 'replace') {
+        if (
+          activeSession === sessionRef.current &&
+          mode === 'replace' &&
+          replaceToken === monthReplaceSeqRef.current
+        ) {
           setLoadingView(false);
         }
       }
     },
-    [dropToPartitionGate, nextQuerySeq, port, wipeReadContentOnly],
+    [dropToPartitionGate, isLiveContextValid, nextQuerySeq, port, wipeReadContentOnly],
+  );
+
+  const loadMoreMonthItems = useCallback(
+    async (sectionMonth: string) => {
+      if (!activePartition) return;
+      const section = monthSections.find(s => s.month === sectionMonth);
+      if (!section || !section.nextCursor || section.loadingMore) return;
+
+      const targetPartition = activePartition;
+      if (!isLiveContextValid(sessionRef.current, targetPartition, 'read')) return;
+      const activeSession = sessionRef.current;
+      const seq = section.querySeq;
+      const replaceToken = monthReplaceSeqRef.current;
+      let cursor: string | null = section.nextCursor;
+
+      setMonthSections(prev =>
+        prev.map(s => (s.month === sectionMonth ? { ...s, loadingMore: true } : s)),
+      );
+
+      try {
+        const seenCursors = new Set<string>();
+        const merged = [...section.items];
+        const seenIds = new Set(merged.map(i => i.postId));
+        let latestNextCursor: string | null = null;
+
+        for (let page = 0; page < MAX_AUTO_DRAIN_PAGES && cursor; page += 1) {
+          if (seenCursors.has(cursor)) {
+            latestNextCursor = null;
+            break;
+          }
+          seenCursors.add(cursor);
+
+          const reply: RecallWorkbenchReply = await port.run({
+            partitionId: targetPartition.partitionId,
+            authorityEpoch: targetPartition.authorityEpoch,
+            querySeq: seq,
+            op: 'month',
+            month: sectionMonth,
+            cursor,
+          });
+          if (
+            !isLiveContextValid(activeSession, targetPartition, 'read') ||
+            replaceToken !== monthReplaceSeqRef.current ||
+            monthSectionSeqMapRef.current.get(sectionMonth) !== seq
+          ) {
+            return;
+          }
+          if (!reply.ok) {
+            const classified = classifyRecallError(reply.error, 'read');
+            if (classified.kind === 'reselect_account') {
+              dropToPartitionGate(classified.message);
+              return;
+            }
+            if (classified.kind === 'conflict') {
+              await loadMonthSection(
+                targetPartition,
+                sectionMonth,
+                monthSections.length <= 1 ? 'replace' : 'append',
+                highlightPostId,
+              );
+              return;
+            }
+            wipeReadContentOnly();
+            setViewError(classified);
+            return;
+          }
+          if (!matchesReplyEnvelope(reply, targetPartition, seq)) {
+            wipeReadContentOnly();
+            return;
+          }
+          if (reply.localDate !== section.localDate || reply.recallRev !== section.recallRev) {
+            await loadMonthSection(
+              targetPartition,
+              sectionMonth,
+              monthSections.length <= 1 ? 'replace' : 'append',
+              highlightPostId,
+            );
+            return;
+          }
+          for (const item of reply.items) {
+            if (!seenIds.has(item.postId)) {
+              seenIds.add(item.postId);
+              merged.push(item);
+            }
+          }
+          latestNextCursor = reply.nextCursor ?? null;
+          cursor = latestNextCursor;
+        }
+
+        if (
+          !isLiveContextValid(activeSession, targetPartition, 'read') ||
+          replaceToken !== monthReplaceSeqRef.current ||
+          monthSectionSeqMapRef.current.get(sectionMonth) !== seq
+        ) {
+          return;
+        }
+
+        setMonthSections(prev =>
+          prev.map(s =>
+            s.month === sectionMonth
+              ? { ...s, items: merged, nextCursor: latestNextCursor, loadingMore: false }
+              : s,
+          ),
+        );
+      } catch (err) {
+        if (
+          !isLiveContextValid(activeSession, targetPartition, 'read') ||
+          replaceToken !== monthReplaceSeqRef.current
+        ) {
+          return;
+        }
+        const classified = classifyRecallError(
+          err instanceof Error ? err.message : String(err),
+          'read',
+        );
+        if (classified.kind === 'reselect_account') {
+          dropToPartitionGate(classified.message);
+          return;
+        }
+        wipeReadContentOnly();
+        setViewError(classified);
+      }
+    },
+    [
+      activePartition,
+      dropToPartitionGate,
+      highlightPostId,
+      isLiveContextValid,
+      loadMonthSection,
+      monthSections,
+      port,
+      wipeReadContentOnly,
+    ],
   );
 
   const loadRecallList = useCallback(
@@ -569,11 +976,15 @@ export function RecallWorkbench({
         afterReturnAnchor?: ReturnAnchor | null;
       },
     ) => {
+      if (!isLiveContextValid(sessionRef.current, partition, 'read')) return;
       const activeSession = sessionRef.current;
       const yearFilter = options?.year !== undefined ? options.year : selectedYear;
       const isAppend = Boolean(options?.append && options?.cursor);
-      const seq =
-        isAppend && listQuerySeqRef.current > 0 ? listQuerySeqRef.current : nextQuerySeq();
+      if (isAppend && (archiveBusyRef.current || listQuerySeqRef.current <= 0)) {
+        return;
+      }
+
+      const seq = isAppend ? listQuerySeqRef.current : nextQuerySeq();
       if (!isAppend) {
         listQuerySeqRef.current = seq;
         setLoadingView(true);
@@ -591,7 +1002,12 @@ export function RecallWorkbench({
           ...(yearFilter !== null ? { year: yearFilter } : {}),
           ...(isAppend && options?.cursor ? { cursor: options.cursor } : {}),
         });
-        if (activeSession !== sessionRef.current) return;
+        if (
+          !isLiveContextValid(activeSession, partition, 'read') ||
+          listQuerySeqRef.current !== seq
+        ) {
+          return;
+        }
 
         if (!reply.ok) {
           const classified = classifyRecallError(reply.error, 'read');
@@ -600,7 +1016,8 @@ export function RecallWorkbench({
             return;
           }
           if (isAppend && classified.kind === 'conflict') {
-            // Stale cursor or revision shift: discard old page and reload from page 1
+            // Stale cursor or revision shift: clear stale page and reload from page 1
+            wipeReadContentOnly();
             setLoadingMore(false);
             await loadRecallList(partition, { year: yearFilter, append: false });
             return;
@@ -611,11 +1028,8 @@ export function RecallWorkbench({
           return;
         }
 
-        if (
-          reply.partitionId !== partition.partitionId ||
-          reply.authorityEpoch !== partition.authorityEpoch ||
-          reply.querySeq !== seq
-        ) {
+        if (!matchesReplyEnvelope(reply, partition, seq)) {
+          wipeReadContentOnly();
           return;
         }
 
@@ -625,24 +1039,12 @@ export function RecallWorkbench({
           summaryReply &&
           (reply.localDate !== summaryReply.localDate || reply.recallRev !== summaryReply.recallRev)
         ) {
+          wipeReadContentOnly();
           setLoadingMore(false);
           setReturnAnchor(null);
           await loadRecallList(partition, { year: yearFilter, append: false });
           return;
         }
-
-        setSummaryReply(reply);
-        setViewError(null);
-        const nextItems = isAppend
-          ? mergePaginatedRecallItems(listItems, reply.items)
-          : [...reply.items];
-        setListItems(nextItems);
-        setNextCursor(reply.nextCursor ?? null);
-        setLiveAnnouncement(
-          reply.totalCount > 0
-            ? `那年今日共 ${reply.yearCount} 个年份，${reply.totalCount} 条记录`
-            : '当前无匹配回顾记录',
-        );
 
         // If today was dismissed and this is initial open without explicit override, show Month Timeline with restore bar
         if (
@@ -652,21 +1054,259 @@ export function RecallWorkbench({
           reply.dismissed &&
           !options?.afterReturnAnchor
         ) {
+          setSummaryReply(reply);
+          setViewError(null);
+          setListItems([...reply.items]);
+          setNextCursor(reply.nextCursor ?? null);
           const defaultMonth = reply.localDate.slice(0, 7);
           setSubView('month');
           await loadMonthSection(partition, defaultMonth, 'replace', null);
           return;
         }
 
-        // Handle return anchor resolution after jumping back from Month View
+        let currentSummary: RecallReplySuccess = reply;
+        let accumulated: StoredTimelineRecord[] = isAppend
+          ? mergePaginatedRecallItems(listItems, reply.items)
+          : [...reply.items];
+        let currentCursor: string | null = reply.nextCursor ?? null;
+
+        // When returning from Month View after jumping from a deep page (e.g. Page 2 or Page 26 item #514),
+        // restore previously loaded depth under the exact same `querySeq` while preserving `nextCursor` continuation!
+        const anchor = !isAppend ? (options?.afterReturnAnchor ?? null) : null;
+        const anchorMatchesContext =
+          anchor !== null &&
+          anchor.partitionId === reply.partitionId &&
+          anchor.authorityEpoch === reply.authorityEpoch &&
+          anchor.localDate === reply.localDate;
+
+        if (anchor && anchorMatchesContext && currentCursor) {
+          const seenCursors = new Set<string>();
+          for (let page = 1; page < MAX_AUTO_DRAIN_PAGES && currentCursor; page += 1) {
+            const needMoreDepth = accumulated.length < anchor.loadedItemCount;
+            const foundAnchor = accumulated.some(i => i.postId === anchor.postId);
+            const mayStillReachAnchor =
+              !foundAnchor && !hasRecallStreamPassedAnchor(accumulated, anchor);
+            if (!needMoreDepth && !mayStillReachAnchor) {
+              break;
+            }
+            if (seenCursors.has(currentCursor)) {
+              currentCursor = null;
+              break;
+            }
+            seenCursors.add(currentCursor);
+
+            const pageReply: RecallWorkbenchReply = await port.run({
+              partitionId: partition.partitionId,
+              authorityEpoch: partition.authorityEpoch,
+              querySeq: seq,
+              op: 'list',
+              ...(yearFilter !== null ? { year: yearFilter } : {}),
+              cursor: currentCursor,
+            });
+            if (
+              !isLiveContextValid(activeSession, partition, 'read') ||
+              listQuerySeqRef.current !== seq
+            ) {
+              return;
+            }
+            if (!pageReply.ok) {
+              const classified = classifyRecallError(pageReply.error, 'read');
+              if (classified.kind === 'reselect_account') {
+                dropToPartitionGate(classified.message);
+                return;
+              }
+              if (classified.kind === 'conflict') {
+                wipeReadContentOnly();
+                await loadRecallList(partition, {
+                  year: yearFilter,
+                  append: false,
+                  afterReturnAnchor: anchor,
+                });
+                return;
+              }
+              wipeReadContentOnly();
+              setViewError(classified);
+              return;
+            }
+            if (!matchesReplyEnvelope(pageReply, partition, seq)) {
+              wipeReadContentOnly();
+              return;
+            }
+            if (
+              pageReply.localDate !== currentSummary.localDate ||
+              pageReply.recallRev !== currentSummary.recallRev
+            ) {
+              wipeReadContentOnly();
+              await loadRecallList(partition, {
+                year: yearFilter,
+                append: false,
+                afterReturnAnchor: anchor,
+              });
+              return;
+            }
+
+            currentSummary = pageReply;
+            accumulated = mergePaginatedRecallItems(accumulated, pageReply.items);
+            currentCursor = pageReply.nextCursor ?? null;
+          }
+        }
+
+        // Commit the first page before acknowledging a view. Keep its cursor private
+        // until the acknowledgement has rebound it to the new revision.
+        const mayAcknowledge =
+          !isAppend &&
+          !currentSummary.seen &&
+          document.visibilityState !== 'hidden' &&
+          currentSummary.timelineEnabled &&
+          currentSummary.enabled &&
+          !currentSummary.dismissed &&
+          currentSummary.totalCount > 0 &&
+          accumulated.length > 0;
+        if (mayAcknowledge) {
+          flushSync(() => {
+            setSummaryReply(currentSummary);
+            setViewError(null);
+            setListItems(accumulated);
+            setNextCursor(null);
+          });
+          if (!isLiveContextValid(activeSession, partition, 'read') || listQuerySeqRef.current !== seq) {
+            return;
+          }
+        }
+        const livePermPart = activePartitionRef.current ?? partition;
+        if (
+          mayAcknowledge &&
+          document.visibilityState !== 'hidden' &&
+          scrollContainerRef.current?.querySelector('[data-testid="recall-list"] .xh-recall-post-text')?.isConnected
+        ) {
+          const seenKey = `${partition.partitionId}:${partition.authorityEpoch}:${currentSummary.localDate}`;
+          if (!livePermPart.canManage) {
+            setSessionSeenKey(seenKey);
+            setReadOnlySeenNotice(true);
+          } else if (!currentSummary.seen && seenConfirmedKeyRef.current !== seenKey) {
+            let seenIntent = seenIntentRef.current;
+            if (!seenIntent || seenIntent.seenKey !== seenKey) {
+              seenIntent = {
+                seenKey,
+                expectedRev: currentSummary.recallRev,
+                localDate: currentSummary.localDate,
+                mutationId: createRecallMutationId('seen'),
+              };
+              seenIntentRef.current = seenIntent;
+            }
+            const seenSeq = nextQuerySeq();
+            const seenReply = await port.run({
+              partitionId: partition.partitionId,
+              authorityEpoch: partition.authorityEpoch,
+              querySeq: seenSeq,
+              op: 'update',
+              action: 'seen',
+              localDate: seenIntent.localDate,
+              expectedRev: seenIntent.expectedRev,
+              mutationId: seenIntent.mutationId,
+            });
+            if (
+              !isLiveContextValid(activeSession, partition, 'read') ||
+              listQuerySeqRef.current !== seq
+            ) {
+              return;
+            }
+            if (
+              seenReply.ok &&
+              isLiveContextValid(activeSession, partition, 'manage') &&
+              matchesReplyEnvelope(seenReply, partition, seenSeq)
+            ) {
+              seenConfirmedKeyRef.current = seenKey;
+              seenIntentRef.current = null;
+              if (currentCursor !== null && seenReply.recallRev !== currentSummary.recallRev) {
+                // First `seen` bumped recallRev while a pagination cursor exists: re-fetch loaded depth once so cursor binds new rev
+                const targetCount = accumulated.length;
+                const refreshedSeq = nextQuerySeq();
+                listQuerySeqRef.current = refreshedSeq;
+                let reboundItems: StoredTimelineRecord[] = [];
+                let reboundCursor: string | undefined = undefined;
+                let reboundSummary: RecallReplySuccess | null = null;
+                const reboundSeenCursors = new Set<string>();
+
+                for (let page = 0; page < MAX_AUTO_DRAIN_PAGES; page += 1) {
+                  const refreshed: RecallWorkbenchReply = await port.run({
+                    partitionId: partition.partitionId,
+                    authorityEpoch: partition.authorityEpoch,
+                    querySeq: refreshedSeq,
+                    op: 'list',
+                    ...(yearFilter !== null ? { year: yearFilter } : {}),
+                    ...(reboundCursor ? { cursor: reboundCursor } : {}),
+                  });
+                  if (
+                    !isLiveContextValid(activeSession, partition, 'read') ||
+                    listQuerySeqRef.current !== refreshedSeq
+                  ) {
+                    return;
+                  }
+                  if (!refreshed.ok) {
+                    const classified = classifyRecallError(refreshed.error, 'read');
+                    if (classified.kind === 'reselect_account') {
+                      dropToPartitionGate(classified.message);
+                      return;
+                    }
+                    wipeReadContentOnly();
+                    setViewError(classified);
+                    return;
+                  }
+                  if (!matchesReplyEnvelope(refreshed, partition, refreshedSeq)) {
+                    wipeReadContentOnly();
+                    return;
+                  }
+                  reboundSummary = refreshed;
+                  reboundItems = mergePaginatedRecallItems(reboundItems, refreshed.items);
+                  if (!refreshed.nextCursor || reboundItems.length >= targetCount) {
+                    currentCursor = refreshed.nextCursor ?? null;
+                    break;
+                  }
+                  if (reboundSeenCursors.has(refreshed.nextCursor)) {
+                    currentCursor = null;
+                    break;
+                  }
+                  reboundSeenCursors.add(refreshed.nextCursor);
+                  reboundCursor = refreshed.nextCursor;
+                }
+
+                if (reboundSummary) {
+                  currentSummary = reboundSummary;
+                  accumulated = reboundItems;
+                }
+              } else {
+                currentSummary = {
+                  ...currentSummary,
+                  seen: true,
+                  recallRev: seenReply.recallRev,
+                };
+              }
+            } else if (!seenReply.ok) {
+              const seenErr = classifyRecallError(seenReply.error, 'write');
+              if (seenErr.kind === 'conflict') {
+                // Definitive revision conflict with no stored receipt: release intent so next load binds fresh rev
+                seenIntentRef.current = null;
+              }
+            }
+          }
+        }
+
+        if (!isLiveContextValid(activeSession, partition, 'read')) return;
+
+        setSummaryReply(currentSummary);
+        setViewError(null);
+        setListItems(accumulated);
+        setNextCursor(currentCursor);
+        setLiveAnnouncement(
+          currentSummary.totalCount > 0
+            ? `那年今日共 ${currentSummary.yearCount} 个年份，${currentSummary.totalCount} 条记录`
+            : '当前无匹配回顾记录',
+        );
+
         if (options?.afterReturnAnchor) {
-          const anchor = options.afterReturnAnchor;
-          if (
-            anchor.partitionId === reply.partitionId &&
-            anchor.authorityEpoch === reply.authorityEpoch &&
-            anchor.localDate === reply.localDate
-          ) {
-            const visibleIds = nextItems.map(i => i.postId);
+          if (anchor && anchorMatchesContext) {
+            const visibleIds = accumulated.map(i => i.postId);
             const resolved = resolveReturnAnchorTarget(
               visibleIds,
               anchor.postId,
@@ -682,70 +1322,8 @@ export function RecallWorkbench({
           }
           setReturnAnchor(null);
         }
-
-        // Confirm "seen today" ONLY when a valid partition's recall list renders in foreground with visible matches
-        const isForeground =
-          typeof document === 'undefined' || document.visibilityState !== 'hidden';
-        if (
-          !isAppend &&
-          isForeground &&
-          reply.timelineEnabled &&
-          reply.enabled &&
-          !reply.dismissed &&
-          reply.totalCount > 0 &&
-          nextItems.length > 0
-        ) {
-          const seenKey = `${partition.partitionId}:${partition.authorityEpoch}:${reply.localDate}`;
-          if (!partition.canManage) {
-            setSessionSeenKey(seenKey);
-            setReadOnlySeenNotice(true);
-          } else if (!reply.seen && seenSentKeyRef.current !== seenKey) {
-            seenSentKeyRef.current = seenKey;
-            const seenReply = await port.run({
-              partitionId: partition.partitionId,
-              authorityEpoch: partition.authorityEpoch,
-              querySeq: nextQuerySeq(),
-              op: 'update',
-              action: 'seen',
-              localDate: reply.localDate,
-              expectedRev: reply.recallRev,
-              mutationId: makeMutationId('seen'),
-            });
-            if (activeSession !== sessionRef.current) return;
-            if (seenReply.ok && seenReply.partitionId === partition.partitionId) {
-              if (reply.nextCursor && seenReply.recallRev !== reply.recallRev) {
-                // First `seen` bumped recallRev while a pagination cursor exists: refresh page 1 once so cursor binds new rev
-                const refreshedSeq = nextQuerySeq();
-                listQuerySeqRef.current = refreshedSeq;
-                const refreshed = await port.run({
-                  partitionId: partition.partitionId,
-                  authorityEpoch: partition.authorityEpoch,
-                  querySeq: refreshedSeq,
-                  op: 'list',
-                  ...(yearFilter !== null ? { year: yearFilter } : {}),
-                });
-                if (
-                  activeSession === sessionRef.current &&
-                  refreshed.ok &&
-                  refreshed.partitionId === partition.partitionId &&
-                  refreshed.querySeq === refreshedSeq
-                ) {
-                  setSummaryReply(refreshed);
-                  setListItems([...refreshed.items]);
-                  setNextCursor(refreshed.nextCursor ?? null);
-                }
-              } else {
-                setSummaryReply(prev =>
-                  prev && prev.partitionId === seenReply.partitionId
-                    ? { ...prev, seen: true, recallRev: seenReply.recallRev }
-                    : prev,
-                );
-              }
-            }
-          }
-        }
       } catch (err) {
-        if (activeSession !== sessionRef.current) return;
+        if (!isLiveContextValid(activeSession, partition, 'read')) return;
         const classified = classifyRecallError(
           err instanceof Error ? err.message : String(err),
           'read',
@@ -765,9 +1343,9 @@ export function RecallWorkbench({
     },
     [
       dropToPartitionGate,
+      isLiveContextValid,
       listItems,
       loadMonthSection,
-      makeMutationId,
       nextQuerySeq,
       port,
       selectedYear,
@@ -777,10 +1355,11 @@ export function RecallWorkbench({
   );
 
   const loadHiddenOverview = useCallback(
-    async (partition: RecallPartitionItem) => {
-      if (!partition.canManage) return;
+    async (partition: RecallPartitionItem): Promise<RecallHiddenDateEntry[] | null> => {
+      if (!isLiveContextValid(sessionRef.current, partition, 'manage')) return null;
       const activeSession = sessionRef.current;
       const seq = nextQuerySeq();
+      hiddenOverviewSeqRef.current = seq;
       setHiddenLoading(true);
       setViewError(null);
       try {
@@ -790,45 +1369,344 @@ export function RecallWorkbench({
           querySeq: seq,
           op: 'hidden',
         });
-        if (activeSession !== sessionRef.current) return;
+        if (
+          !isLiveContextValid(activeSession, partition, 'manage') ||
+          hiddenOverviewSeqRef.current !== seq
+        ) {
+          return null;
+        }
         if (!reply.ok) {
           const classified = classifyRecallError(reply.error, 'write');
+          wipeReadContentOnly();
           if (classified.kind === 'reselect_account') {
             dropToPartitionGate(classified.message);
-            return;
+            return null;
           }
           if (classified.kind === 'forbidden_manage') {
-            setHiddenDates([]);
-            setExpandedHiddenDays({});
             setSubView('recall');
             await refreshPartitions(true);
-            return;
+            return null;
           }
           setViewError(classified);
-          return;
+          return null;
         }
-        if (reply.partitionId !== partition.partitionId || reply.querySeq !== seq) return;
+        if (!matchesReplyEnvelope(reply, partition, seq)) {
+          wipeReadContentOnly();
+          return null;
+        }
+        const nextDates = reply.hiddenDates ?? [];
         setSummaryReply(reply);
-        setHiddenDates(reply.hiddenDates ?? []);
+        setHiddenDates(nextDates);
+        return nextDates;
       } catch (err) {
-        if (activeSession !== sessionRef.current) return;
-        setViewError(
-          classifyRecallError(err instanceof Error ? err.message : String(err), 'write'),
+        if (
+          !isLiveContextValid(activeSession, partition, 'manage') ||
+          hiddenOverviewSeqRef.current !== seq
+        ) {
+          return null;
+        }
+        const classified = classifyRecallError(
+          err instanceof Error ? err.message : String(err),
+          'write',
         );
+        wipeReadContentOnly();
+        if (classified.kind === 'reselect_account') {
+          dropToPartitionGate(classified.message);
+          return null;
+        }
+        setViewError(classified);
+        return null;
       } finally {
-        if (activeSession === sessionRef.current) {
+        if (activeSession === sessionRef.current && hiddenOverviewSeqRef.current === seq) {
           setHiddenLoading(false);
         }
       }
     },
-    [dropToPartitionGate, nextQuerySeq, port, refreshPartitions],
+    [
+      dropToPartitionGate,
+      isLiveContextValid,
+      nextQuerySeq,
+      port,
+      refreshPartitions,
+      wipeReadContentOnly,
+    ],
+  );
+
+  const loadHiddenDayDetail = useCallback(
+    async (partition: RecallPartitionItem, monthDay: string): Promise<boolean> => {
+      if (!isLiveContextValid(sessionRef.current, partition, 'manage')) return false;
+      const activeSession = sessionRef.current;
+      const seq = nextQuerySeq();
+      const dayKey = `${partition.partitionId}:${partition.authorityEpoch}:${monthDay}`;
+      hiddenDaySeqMapRef.current.set(dayKey, seq);
+
+      try {
+        const collected: StoredTimelineRecord[] = [];
+        const seenIds = new Set<string>();
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined = undefined;
+        let latestReply: RecallReplySuccess | null = null;
+        let baselineDate: string | null = null;
+        let baselineRev: number | null = null;
+
+        for (let page = 0; page < MAX_AUTO_DRAIN_PAGES; page += 1) {
+          const reply: RecallWorkbenchReply = await port.run({
+            partitionId: partition.partitionId,
+            authorityEpoch: partition.authorityEpoch,
+            querySeq: seq,
+            op: 'hidden',
+            monthDay,
+            ...(cursor ? { cursor } : {}),
+          });
+          if (
+            !isLiveContextValid(activeSession, partition, 'manage') ||
+            hiddenDaySeqMapRef.current.get(dayKey) !== seq
+          ) {
+            return false;
+          }
+          if (!reply.ok) {
+            const classified = classifyRecallError(reply.error, 'write');
+            wipeReadContentOnly();
+            if (classified.kind === 'reselect_account') {
+              dropToPartitionGate(classified.message);
+              return false;
+            }
+            if (classified.kind === 'forbidden_manage') {
+              setSubView('recall');
+              await refreshPartitions(true);
+              return false;
+            }
+            setViewError(classified);
+            return false;
+          }
+          if (!matchesReplyEnvelope(reply, partition, seq)) {
+            wipeReadContentOnly();
+            return false;
+          }
+          if (baselineDate === null || baselineRev === null) {
+            baselineDate = reply.localDate;
+            baselineRev = reply.recallRev;
+          } else if (reply.localDate !== baselineDate || reply.recallRev !== baselineRev) {
+            return await loadHiddenDayDetail(partition, monthDay);
+          }
+
+          latestReply = reply;
+          for (const item of reply.items) {
+            if (!seenIds.has(item.postId)) {
+              seenIds.add(item.postId);
+              collected.push(item);
+            }
+          }
+          if (!reply.nextCursor) {
+            cursor = undefined;
+            break;
+          }
+          if (seenCursors.has(reply.nextCursor)) {
+            cursor = undefined;
+            break;
+          }
+          seenCursors.add(reply.nextCursor);
+          cursor = reply.nextCursor;
+        }
+
+        if (
+          !latestReply ||
+          !isLiveContextValid(activeSession, partition, 'manage') ||
+          hiddenDaySeqMapRef.current.get(dayKey) !== seq
+        ) {
+          return false;
+        }
+
+        if (collected.length === 0) {
+          setExpandedHiddenDays(prev => {
+            if (!prev[monthDay]) return prev;
+            const copy = { ...prev };
+            delete copy[monthDay];
+            return copy;
+          });
+        } else {
+          setExpandedHiddenDays(prev => ({
+            ...prev,
+            [monthDay]: {
+              items: collected,
+              nextCursor: latestReply.nextCursor && cursor ? latestReply.nextCursor : null,
+              querySeq: seq,
+              localDate: latestReply.localDate,
+              recallRev: latestReply.recallRev,
+              loadingMore: false,
+            },
+          }));
+        }
+        return true;
+      } catch (err) {
+        if (
+          !isLiveContextValid(activeSession, partition, 'manage') ||
+          hiddenDaySeqMapRef.current.get(dayKey) !== seq
+        ) {
+          return false;
+        }
+        const classified = classifyRecallError(
+          err instanceof Error ? err.message : String(err),
+          'write',
+        );
+        wipeReadContentOnly();
+        if (classified.kind === 'reselect_account') {
+          dropToPartitionGate(classified.message);
+          return false;
+        }
+        setViewError(classified);
+        return false;
+      }
+    },
+    [
+      dropToPartitionGate,
+      isLiveContextValid,
+      nextQuerySeq,
+      port,
+      refreshPartitions,
+      wipeReadContentOnly,
+    ],
+  );
+
+  const loadMoreHiddenDayItems = useCallback(
+    async (monthDay: string) => {
+      if (!activePartition) return;
+      const dayState = expandedHiddenDays[monthDay];
+      if (!dayState || !dayState.nextCursor || dayState.loadingMore) return;
+
+      const targetPartition = activePartition;
+      if (!isLiveContextValid(sessionRef.current, targetPartition, 'manage')) return;
+      const activeSession = sessionRef.current;
+      const seq = dayState.querySeq;
+      const dayKey = `${targetPartition.partitionId}:${targetPartition.authorityEpoch}:${monthDay}`;
+      let cursor: string | null = dayState.nextCursor;
+
+      setExpandedHiddenDays(prev => {
+        const cur = prev[monthDay];
+        return cur ? { ...prev, [monthDay]: { ...cur, loadingMore: true } } : prev;
+      });
+
+      try {
+        const seenCursors = new Set<string>();
+        const merged = [...dayState.items];
+        const seenIds = new Set(merged.map(i => i.postId));
+        let latestNextCursor: string | null = null;
+
+        for (let page = 0; page < MAX_AUTO_DRAIN_PAGES && cursor; page += 1) {
+          if (seenCursors.has(cursor)) {
+            latestNextCursor = null;
+            break;
+          }
+          seenCursors.add(cursor);
+
+          const reply: RecallWorkbenchReply = await port.run({
+            partitionId: targetPartition.partitionId,
+            authorityEpoch: targetPartition.authorityEpoch,
+            querySeq: seq,
+            op: 'hidden',
+            monthDay,
+            cursor,
+          });
+          if (
+            !isLiveContextValid(activeSession, targetPartition, 'manage') ||
+            hiddenDaySeqMapRef.current.get(dayKey) !== seq
+          ) {
+            return;
+          }
+          if (!reply.ok) {
+            const classified = classifyRecallError(reply.error, 'write');
+            if (classified.kind === 'conflict') {
+              await loadHiddenDayDetail(targetPartition, monthDay);
+              return;
+            }
+            wipeReadContentOnly();
+            if (classified.kind === 'reselect_account') {
+              dropToPartitionGate(classified.message);
+              return;
+            }
+            if (classified.kind === 'forbidden_manage') {
+              setSubView('recall');
+              await refreshPartitions(true);
+              return;
+            }
+            setViewError(classified);
+            return;
+          }
+          if (!matchesReplyEnvelope(reply, targetPartition, seq)) {
+            wipeReadContentOnly();
+            return;
+          }
+          if (reply.localDate !== dayState.localDate || reply.recallRev !== dayState.recallRev) {
+            await loadHiddenDayDetail(targetPartition, monthDay);
+            return;
+          }
+          for (const item of reply.items) {
+            if (!seenIds.has(item.postId)) {
+              seenIds.add(item.postId);
+              merged.push(item);
+            }
+          }
+          latestNextCursor = reply.nextCursor ?? null;
+          cursor = latestNextCursor;
+        }
+
+        if (
+          !isLiveContextValid(activeSession, targetPartition, 'manage') ||
+          hiddenDaySeqMapRef.current.get(dayKey) !== seq
+        ) {
+          return;
+        }
+
+        setExpandedHiddenDays(prev => {
+          const cur = prev[monthDay];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [monthDay]: {
+              ...cur,
+              items: merged,
+              nextCursor: latestNextCursor,
+              loadingMore: false,
+            },
+          };
+        });
+      } catch (err) {
+        if (
+          !isLiveContextValid(activeSession, targetPartition, 'manage') ||
+          hiddenDaySeqMapRef.current.get(dayKey) !== seq
+        ) {
+          return;
+        }
+        const classified = classifyRecallError(
+          err instanceof Error ? err.message : String(err),
+          'write',
+        );
+        wipeReadContentOnly();
+        if (classified.kind === 'reselect_account') {
+          dropToPartitionGate(classified.message);
+          return;
+        }
+        setViewError(classified);
+      }
+    },
+    [
+      activePartition,
+      dropToPartitionGate,
+      expandedHiddenDays,
+      isLiveContextValid,
+      loadHiddenDayDetail,
+      port,
+      refreshPartitions,
+      wipeReadContentOnly,
+    ],
   );
 
   const loadPlanState = useCallback(
     async (partition: RecallPartitionItem) => {
-      if (!partition.canNotify) return;
+      if (!isLiveContextValid(sessionRef.current, partition, 'notify')) return;
       const activeSession = sessionRef.current;
       const seq = nextQuerySeq();
+      planQuerySeqRef.current = seq;
       try {
         const reply = await port.run({
           partitionId: partition.partitionId,
@@ -836,30 +1714,55 @@ export function RecallWorkbench({
           querySeq: seq,
           op: 'plan',
         });
-        if (activeSession !== sessionRef.current) return;
-        if (reply.ok && reply.partitionId === partition.partitionId && reply.plan) {
-          const wasEnabled = planWasEnabledRef.current;
-          planWasEnabledRef.current = reply.plan.enabled;
-          setPlan(reply.plan);
-          if (isValidRecallNotifyTime(reply.plan.time)) {
-            setNotifyTimeDraft(reply.plan.time);
+        if (
+          !isLiveContextValid(activeSession, partition, 'notify') ||
+          planQuerySeqRef.current !== seq
+        ) {
+          return;
+        }
+        if (!reply.ok) {
+          planWasEnabledRef.current = false;
+          setPlan(null);
+          const classified = classifyRecallError(reply.error, 'read');
+          if (classified.kind === 'reselect_account') {
+            dropToPartitionGate(classified.message);
           }
-          // If OS/browser notification permission was revoked while enabled, reflect honestly without re-prompting
-          if (wasEnabled && !reply.plan.enabled) {
-            setNotifyFeedback('通知未开启，仍可在工作台查看');
-          }
+          return;
+        }
+        if (!matchesReplyEnvelope(reply, partition, seq) || !reply.plan) {
+          planWasEnabledRef.current = false;
+          setPlan(null);
+          return;
+        }
+        const wasEnabled = planWasEnabledRef.current;
+        planWasEnabledRef.current = reply.plan.enabled;
+        setPlan(reply.plan);
+        if (isValidRecallNotifyTime(reply.plan.time)) {
+          setNotifyTimeDraft(reply.plan.time);
+        }
+        // If OS/browser notification permission was revoked while enabled, reflect honestly without re-prompting
+        if (wasEnabled && !reply.plan.enabled) {
+          setNotifyFeedback('通知未开启，仍可在工作台查看');
         }
       } catch {
-        // Keep plan null if host delivery is unavailable.
+        if (
+          isLiveContextValid(activeSession, partition, 'notify') &&
+          planQuerySeqRef.current === seq
+        ) {
+          planWasEnabledRef.current = false;
+          setPlan(null);
+        }
       }
     },
-    [nextQuerySeq, port],
+    [dropToPartitionGate, isLiveContextValid, nextQuerySeq, port],
   );
 
   // Select partition explicitly from Partition Gate
   const handleSelectPartition = useCallback(
     (partition: RecallPartitionItem) => {
       wipeSensitivePartitionState();
+      selectedPartitionIdRef.current = partition.partitionId;
+      activePartitionRef.current = partition;
       setGateNotice('');
       onDismissNotice?.();
       setSelectedPartitionId(partition.partitionId);
@@ -898,10 +1801,29 @@ export function RecallWorkbench({
       return;
     }
 
+    // Each committed part can signal through both the storage channel and the host.
+    // Recheck access above, but let the import refresh its list once after the last part.
+    // Reading a partial list can write "seen" against the next part's expected revision.
+    if (archiveBusy || archiveBusyRef.current) return;
     if (subView === 'recall') {
       await loadRecallList(matched, { year: selectedYear, append: false });
     } else if (subView === 'hidden' && matched.canManage) {
-      await loadHiddenOverview(matched);
+      const expandedKeys = Object.keys(expandedHiddenDays);
+      const nextDates = await loadHiddenOverview(matched);
+      if (nextDates) {
+        const activeDays = new Set(
+          nextDates.filter(d => d.count > 0).map(d => d.monthDay),
+        );
+        for (const md of expandedKeys) {
+          if (activeDays.has(md)) {
+            const ok = await loadHiddenDayDetail(matched, md);
+            if (!ok) break;
+          }
+        }
+      }
+    } else if (subView === 'month') {
+      const targetMonth = monthSections[0]?.month ?? nowClock.localDate.slice(0, 7);
+      await loadMonthSection(matched, targetMonth, 'replace', highlightPostId);
     } else if (subView === 'settings') {
       await loadRecallList(matched, { year: selectedYear, append: false });
       if (matched.canNotify) {
@@ -909,9 +1831,15 @@ export function RecallWorkbench({
       }
     }
   }, [
+    archiveBusy,
+    expandedHiddenDays,
+    highlightPostId,
+    loadHiddenDayDetail,
     loadHiddenOverview,
+    loadMonthSection,
     loadPlanState,
     loadRecallList,
+    monthSections,
     refreshPartitions,
     selectedYear,
     subView,
@@ -927,6 +1855,20 @@ export function RecallWorkbench({
       unsub?.();
     };
   }, [port, revalidateActiveSession]);
+
+  const localDate = summaryReply?.localDate ?? '';
+  const effectiveSeen =
+    Boolean(summaryReply?.seen) ||
+    (activePartition !== null &&
+      localDate !== '' &&
+      sessionSeenKey ===
+        `${activePartition.partitionId}:${activePartition.authorityEpoch}:${localDate}`);
+  const hasUnreadRecallDot =
+    Boolean(summaryReply?.timelineEnabled) &&
+    Boolean(summaryReply?.enabled) &&
+    !summaryReply?.dismissed &&
+    (summaryReply?.totalCount ?? 0) > 0 &&
+    !effectiveSeen;
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -946,6 +1888,12 @@ export function RecallWorkbench({
     };
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
+        if (subView === 'recall' && hasUnreadRecallDot && !loadingView && !archiveBusyRef.current) {
+          // A list fetched in the background is not a view. Recheck access and
+          // today's records when it becomes visible before recording a view.
+          void revalidateActiveSession();
+          return;
+        }
         onFocusOrWake();
       }
     };
@@ -957,7 +1905,7 @@ export function RecallWorkbench({
       window.removeEventListener('focus', onFocusOrWake);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadPlanState, revalidateActiveSession, subView]);
+  }, [hasUnreadRecallDot, loadingView, loadPlanState, revalidateActiveSession, subView]);
 
   // Keyboard shortcuts: 1-9 in partition gate, progressive Esc dismissal
   useEffect(() => {
@@ -1004,6 +1952,7 @@ export function RecallWorkbench({
         }
         if (pendingArchive) {
           event.preventDefault();
+          pendingArchiveRef.current = null;
           setPendingArchive(null);
           return;
         }
@@ -1068,7 +2017,8 @@ export function RecallWorkbench({
     [],
   );
 
-  // Execute recall update mutations
+  // Execute recall update mutations: each distinct user intent gets its own `crypto.randomUUID()`,
+  // and retries of an unsettled/unconfirmed intent reuse the exact original `mutationId` & `expectedRev`.
   const runUpdateMutation = useCallback(
     async (
       action: RecallUpdateAction,
@@ -1078,24 +2028,93 @@ export function RecallWorkbench({
       },
     ): Promise<boolean> => {
       if (!activePartition) return false;
+      const targetPartition = activePartition;
+      const requiredPerm: RequiredRecallPerm = action === 'clear' ? 'clear' : 'manage';
+      if (!isLiveContextValid(sessionRef.current, targetPartition, requiredPerm)) return false;
       const activeSession = sessionRef.current;
-      const expectedRev = summaryReply?.recallRev;
-      const localDate = summaryReply?.localDate;
+
+      const existingPending = pendingUpdateIntentRef.current;
+      let intent: PendingUpdateIntent;
+
+      if (
+        existingPending &&
+        existingPending.partitionId === targetPartition.partitionId &&
+        existingPending.authorityEpoch === targetPartition.authorityEpoch &&
+        existingPending.action === action &&
+        existingPending.postId === extra?.postId &&
+        existingPending.monthDay === extra?.monthDay
+      ) {
+        intent = existingPending;
+      } else {
+        let currentRev =
+          summaryReply &&
+          summaryReply.partitionId === targetPartition.partitionId &&
+          summaryReply.authorityEpoch === targetPartition.authorityEpoch
+            ? summaryReply.recallRev
+            : undefined;
+        let currentLocalDate =
+          summaryReply &&
+          summaryReply.partitionId === targetPartition.partitionId &&
+          summaryReply.authorityEpoch === targetPartition.authorityEpoch
+            ? summaryReply.localDate
+            : undefined;
+
+        if (currentRev === undefined) {
+          const probeSeq = nextQuerySeq();
+          const probe = await port.run({
+            partitionId: targetPartition.partitionId,
+            authorityEpoch: targetPartition.authorityEpoch,
+            querySeq: probeSeq,
+            op: 'summary',
+          });
+          if (!isLiveContextValid(activeSession, targetPartition, requiredPerm)) return false;
+          if (!probe.ok) {
+            const classified = classifyRecallError(probe.error, 'read');
+            wipeReadContentOnly();
+            if (classified.kind === 'reselect_account') {
+              dropToPartitionGate(classified.message);
+            } else {
+              setViewError(classified);
+            }
+            return false;
+          }
+          if (!matchesReplyEnvelope(probe, targetPartition, probeSeq)) {
+            wipeReadContentOnly();
+            return false;
+          }
+          currentRev = probe.recallRev;
+          currentLocalDate = probe.localDate;
+          setSummaryReply(probe);
+        }
+
+        intent = {
+          partitionId: targetPartition.partitionId,
+          authorityEpoch: targetPartition.authorityEpoch,
+          action,
+          ...(extra?.postId !== undefined ? { postId: extra.postId } : {}),
+          ...(extra?.monthDay !== undefined ? { monthDay: extra.monthDay } : {}),
+          ...(currentLocalDate ? { localDate: currentLocalDate } : {}),
+          expectedRev: currentRev,
+          mutationId: createRecallMutationId(action),
+        };
+        pendingUpdateIntentRef.current = intent;
+      }
 
       try {
+        const writeSeq = nextQuerySeq();
         const reply = await port.run({
-          partitionId: activePartition.partitionId,
-          authorityEpoch: activePartition.authorityEpoch,
-          querySeq: nextQuerySeq(),
+          partitionId: intent.partitionId,
+          authorityEpoch: intent.authorityEpoch,
+          querySeq: writeSeq,
           op: 'update',
-          action,
-          ...(expectedRev !== undefined ? { expectedRev } : {}),
-          ...(localDate ? { localDate } : {}),
-          ...(extra?.postId ? { postId: extra.postId } : {}),
-          ...(extra?.monthDay ? { monthDay: extra.monthDay } : {}),
-          mutationId: makeMutationId(action),
+          action: intent.action,
+          expectedRev: intent.expectedRev,
+          ...(intent.localDate ? { localDate: intent.localDate } : {}),
+          ...(intent.postId ? { postId: intent.postId } : {}),
+          ...(intent.monthDay ? { monthDay: intent.monthDay } : {}),
+          mutationId: intent.mutationId,
         });
-        if (activeSession !== sessionRef.current) return false;
+        if (!isLiveContextValid(activeSession, targetPartition, requiredPerm)) return false;
 
         if (!reply.ok) {
           const classified = classifyRecallError(reply.error, 'write');
@@ -1104,51 +2123,80 @@ export function RecallWorkbench({
             return false;
           }
           if (classified.kind === 'timeout_unconfirmed') {
-            // Unconfirmed write: mask target post/content immediately and show "状态待核对", never claim saved!
-            if (extra?.postId) {
-              setUnconfirmedPostIds(prev => ({ ...prev, [extra.postId!]: true }));
+            // Keep `pendingUpdateIntentRef.current = intent` so retry/reconcile reuses original `mutationId`!
+            if (intent.postId) {
+              setUnconfirmedPostIds(prev => ({ ...prev, [intent.postId!]: true }));
             }
             setStatusBanner('状态待核对');
             return false;
           }
-          if (classified.kind === 'forbidden_manage') {
+          if (
+            classified.kind === 'forbidden_manage' ||
+            classified.kind === 'corrupt_state' ||
+            classified.kind === 'mode_mismatch'
+          ) {
+            pendingUpdateIntentRef.current = null;
+            wipeReadContentOnly();
             await refreshPartitions(true);
-            setViewError(classified);
+            if (activeSession === sessionRef.current && selectedPartitionIdRef.current !== null) {
+              setViewError(classified);
+            }
             return false;
           }
           if (classified.kind === 'conflict') {
-            await loadRecallList(activePartition, { year: selectedYear, append: false });
+            // Definitive conflict (no matching receipt on server): clear pending intent and resync latest rev
+            pendingUpdateIntentRef.current = null;
+            if (intent.postId) {
+              setUnconfirmedPostIds(prev => {
+                if (!prev[intent.postId!]) return prev;
+                const copy = { ...prev };
+                delete copy[intent.postId!];
+                return copy;
+              });
+            }
+            await loadRecallList(targetPartition, { year: selectedYear, append: false });
             return false;
           }
+          // Transient errors (`CORE_UNAVAILABLE`, `MIGRATION_FROZEN`, etc.) keep `pendingUpdateIntentRef` for retry!
+          setStatusBanner('');
           setViewError(classified);
           return false;
         }
 
-        if (reply.superseded) {
-          await loadRecallList(activePartition, { year: selectedYear, append: false });
+        if (!matchesReplyEnvelope(reply, targetPartition, writeSeq)) {
           return false;
         }
 
-        if (extra?.postId) {
+        // Intent settled on authoritative storage (either fresh commit or idempotent receipt replay)
+        pendingUpdateIntentRef.current = null;
+
+        if (intent.postId) {
           setUnconfirmedPostIds(prev => {
-            if (!prev[extra.postId!]) return prev;
+            if (!prev[intent.postId!]) return prev;
             const copy = { ...prev };
-            delete copy[extra.postId!];
+            delete copy[intent.postId!];
             return copy;
           });
         }
+        setViewError(null);
         setStatusBanner('');
+
+        if (reply.superseded) {
+          await loadRecallList(targetPartition, { year: selectedYear, append: false });
+          return false;
+        }
+
         setSummaryReply(reply);
         return true;
       } catch (err) {
-        if (activeSession !== sessionRef.current) return false;
+        if (!isLiveContextValid(activeSession, targetPartition, requiredPerm)) return false;
         const classified = classifyRecallError(
           err instanceof Error ? err.message : String(err),
           'write',
         );
         if (classified.kind === 'timeout_unconfirmed') {
-          if (extra?.postId) {
-            setUnconfirmedPostIds(prev => ({ ...prev, [extra.postId!]: true }));
+          if (intent.postId) {
+            setUnconfirmedPostIds(prev => ({ ...prev, [intent.postId!]: true }));
           }
           setStatusBanner('状态待核对');
           return false;
@@ -1160,14 +2208,14 @@ export function RecallWorkbench({
     [
       activePartition,
       dropToPartitionGate,
+      isLiveContextValid,
       loadRecallList,
-      makeMutationId,
       nextQuerySeq,
       port,
       refreshPartitions,
       selectedYear,
-      summaryReply?.localDate,
-      summaryReply?.recallRev,
+      summaryReply,
+      wipeReadContentOnly,
     ],
   );
 
@@ -1175,6 +2223,8 @@ export function RecallWorkbench({
   const handleToggleExpandPost = useCallback(
     async (item: StoredTimelineRecord) => {
       if (!activePartition) return;
+      const targetPartition = activePartition;
+      if (!isLiveContextValid(sessionRef.current, targetPartition, 'read')) return;
       const postId = item.postId;
       if (expandedPostIds[postId]) {
         setExpandedPostIds(prev => ({ ...prev, [postId]: false }));
@@ -1187,6 +2237,8 @@ export function RecallWorkbench({
 
       const activeSession = sessionRef.current;
       const seq = nextQuerySeq();
+      const detailKey = `${targetPartition.partitionId}:${targetPartition.authorityEpoch}:${postId}`;
+      detailSeqMapRef.current.set(detailKey, seq);
       setExpandingPostIds(prev => ({ ...prev, [postId]: true }));
 
       try {
@@ -1194,56 +2246,85 @@ export function RecallWorkbench({
         let cursor: string | undefined = undefined;
         let expectedRev: number | null = null;
         let expectedDate: string | null = null;
+        const seenCursors = new Set<string>();
 
         for (let chunkIdx = 0; chunkIdx < MAX_DETAIL_CHUNKS; chunkIdx += 1) {
           const reply: RecallWorkbenchReply = await port.run({
-            partitionId: activePartition.partitionId,
-            authorityEpoch: activePartition.authorityEpoch,
+            partitionId: targetPartition.partitionId,
+            authorityEpoch: targetPartition.authorityEpoch,
             querySeq: seq,
             op: 'detail',
             postId,
             ...(cursor ? { cursor } : {}),
           });
-          if (activeSession !== sessionRef.current) return;
+          if (
+            !isLiveContextValid(activeSession, targetPartition, 'read') ||
+            detailSeqMapRef.current.get(detailKey) !== seq
+          ) {
+            return;
+          }
           if (!reply.ok) {
             const classified = classifyRecallError(reply.error, 'read');
             if (classified.kind === 'reselect_account') {
               dropToPartitionGate(classified.message);
               return;
             }
+            wipeReadContentOnly();
             setViewError(classified);
             return;
           }
-          if (
-            reply.partitionId !== activePartition.partitionId ||
-            reply.authorityEpoch !== activePartition.authorityEpoch
-          ) {
+          if (!matchesReplyEnvelope(reply, targetPartition, seq)) {
+            wipeReadContentOnly();
             return;
           }
           if (expectedRev === null) {
             expectedRev = reply.recallRev;
             expectedDate = reply.localDate;
           } else if (reply.recallRev !== expectedRev || reply.localDate !== expectedDate) {
-            await loadRecallList(activePartition, { year: selectedYear, append: false });
+            await loadRecallList(targetPartition, { year: selectedYear, append: false });
             return;
           }
           const seg = reply.items[0]?.text ?? '';
           fullText += seg;
           if (!reply.nextCursor) break;
+          if (seenCursors.has(reply.nextCursor) || chunkIdx + 1 === MAX_DETAIL_CHUNKS) {
+            // A partial reply must never be rendered as the full text.
+            setStatusBanner('长文未读取完整，请重试');
+            return;
+          }
+          seenCursors.add(reply.nextCursor);
           cursor = reply.nextCursor;
         }
 
-        if (activeSession !== sessionRef.current) return;
+        if (
+          !isLiveContextValid(activeSession, targetPartition, 'read') ||
+          detailSeqMapRef.current.get(detailKey) !== seq
+        ) {
+          return;
+        }
         setExpandedFullTexts(prev => ({ ...prev, [postId]: fullText || item.text }));
         setExpandedPostIds(prev => ({ ...prev, [postId]: true }));
       } catch (err) {
-        if (activeSession === sessionRef.current) {
-          setViewError(
-            classifyRecallError(err instanceof Error ? err.message : String(err), 'read'),
+        if (
+          isLiveContextValid(activeSession, targetPartition, 'read') &&
+          detailSeqMapRef.current.get(detailKey) === seq
+        ) {
+          const classified = classifyRecallError(
+            err instanceof Error ? err.message : String(err),
+            'read',
           );
+          if (classified.kind === 'reselect_account') {
+            dropToPartitionGate(classified.message);
+          } else {
+            wipeReadContentOnly();
+            setViewError(classified);
+          }
         }
       } finally {
-        if (activeSession === sessionRef.current) {
+        if (
+          activeSession === sessionRef.current &&
+          detailSeqMapRef.current.get(detailKey) === seq
+        ) {
           setExpandingPostIds(prev => ({ ...prev, [postId]: false }));
         }
       }
@@ -1253,10 +2334,12 @@ export function RecallWorkbench({
       dropToPartitionGate,
       expandedFullTexts,
       expandedPostIds,
+      isLiveContextValid,
       loadRecallList,
       nextQuerySeq,
       port,
       selectedYear,
+      wipeReadContentOnly,
     ],
   );
 
@@ -1264,81 +2347,176 @@ export function RecallWorkbench({
   const handleHidePost = useCallback(
     async (postId: string) => {
       if (!activePartition) return;
+      const targetPartition = activePartition;
+      if (!isLiveContextValid(sessionRef.current, targetPartition, 'manage')) return;
+      const activeSession = sessionRef.current;
       setOpenMenuPostId(null);
       const remainingBefore = listItems.filter(i => i.postId !== postId).length;
       const ok = await runUpdateMutation('hidePost', { postId });
-      if (!ok) return;
-      setUndoToast({ partitionId: activePartition.partitionId, postId });
+      if (!ok || !isLiveContextValid(activeSession, targetPartition, 'manage')) return;
+      setUndoToast({ partitionId: targetPartition.partitionId, postId });
       if (remainingBefore === 0) {
         setFocusUndoOnMount(true);
       }
-      await loadRecallList(activePartition, { year: selectedYear, append: false });
+      await loadRecallList(targetPartition, { year: selectedYear, append: false });
     },
-    [activePartition, listItems, loadRecallList, runUpdateMutation, selectedYear],
+    [
+      activePartition,
+      isLiveContextValid,
+      listItems,
+      loadRecallList,
+      runUpdateMutation,
+      selectedYear,
+    ],
   );
 
   const handleRestorePost = useCallback(
     async (postId: string, fromHiddenManager = false) => {
       if (!activePartition) return;
+      const targetPartition = activePartition;
+      if (!isLiveContextValid(sessionRef.current, targetPartition, 'manage')) return;
+      const activeSession = sessionRef.current;
+      const expandedKeysSnapshot = Object.keys(expandedHiddenDays);
+
       const ok = await runUpdateMutation('showPost', { postId });
-      if (!ok) return;
-      if (undoToast?.postId === postId) {
-        setUndoToast(null);
-      }
+      if (!ok || !isLiveContextValid(activeSession, targetPartition, 'manage')) return;
+
+      setUndoToast(prev =>
+        prev && prev.partitionId === targetPartition.partitionId && prev.postId === postId
+          ? null
+          : prev,
+      );
+
       if (fromHiddenManager) {
-        await loadHiddenOverview(activePartition);
-        const expandedKeys = Object.keys(expandedHiddenDays);
-        for (const md of expandedKeys) {
-          const seq = nextQuerySeq();
-          const detailReply = await port.run({
-            partitionId: activePartition.partitionId,
-            authorityEpoch: activePartition.authorityEpoch,
-            querySeq: seq,
-            op: 'hidden',
-            monthDay: md,
-          });
-          if (detailReply.ok && detailReply.partitionId === activePartition.partitionId) {
-            if (detailReply.items.length === 0) {
-              setExpandedHiddenDays(prev => {
-                const copy = { ...prev };
-                delete copy[md];
-                return copy;
-              });
+        const nextDates = await loadHiddenOverview(targetPartition);
+        if (!nextDates || !isLiveContextValid(activeSession, targetPartition, 'manage')) {
+          return;
+        }
+        const daysWithHiddenPosts = new Set(
+          nextDates.filter(entry => entry.count > 0).map(entry => entry.monthDay),
+        );
+        setExpandedHiddenDays(prev => {
+          let changed = false;
+          const next: Record<string, ExpandedHiddenDayState> = {};
+          for (const [md, state] of Object.entries(prev)) {
+            if (daysWithHiddenPosts.has(md)) {
+              next[md] = state;
             } else {
-              setExpandedHiddenDays(prev => ({ ...prev, [md]: detailReply.items }));
+              changed = true;
             }
+          }
+          return changed ? next : prev;
+        });
+
+        for (const md of expandedKeysSnapshot) {
+          if (!daysWithHiddenPosts.has(md)) continue;
+          if (!isLiveContextValid(activeSession, targetPartition, 'manage')) return;
+          const dayOk = await loadHiddenDayDetail(targetPartition, md);
+          if (!dayOk || !isLiveContextValid(activeSession, targetPartition, 'manage')) {
+            return;
           }
         }
       } else {
-        await loadRecallList(activePartition, { year: selectedYear, append: false });
+        await loadRecallList(targetPartition, { year: selectedYear, append: false });
       }
     },
     [
       activePartition,
       expandedHiddenDays,
+      isLiveContextValid,
+      loadHiddenDayDetail,
       loadHiddenOverview,
       loadRecallList,
-      nextQuerySeq,
-      port,
       runUpdateMutation,
       selectedYear,
-      undoToast?.postId,
     ],
   );
 
-  // Jump to Month View with saved ReturnAnchor
+  const handleRetryOrReconcile = useCallback(async () => {
+    if (!activePartition) return;
+    const targetPartition = activePartition;
+    const activeSession = sessionRef.current;
+    const pending = pendingUpdateIntentRef.current;
+    if (
+      pending &&
+      pending.partitionId === targetPartition.partitionId &&
+      pending.authorityEpoch === targetPartition.authorityEpoch
+    ) {
+      if (pending.action === 'hidePost' && pending.postId) {
+        await handleHidePost(pending.postId);
+        return;
+      }
+      if (pending.action === 'showPost' && pending.postId) {
+        await handleRestorePost(pending.postId, subView === 'hidden');
+        return;
+      }
+      const ok = await runUpdateMutation(pending.action, {
+        ...(pending.postId !== undefined ? { postId: pending.postId } : {}),
+        ...(pending.monthDay !== undefined ? { monthDay: pending.monthDay } : {}),
+      });
+      if (ok && isLiveContextValid(activeSession, targetPartition, 'read')) {
+        if (pending.action === 'dismiss') {
+          const targetMonth = (
+            summaryReply?.localDate || getLocalCivilDateAndZone().localDate
+          ).slice(0, 7);
+          setSubView('month');
+          await loadMonthSection(targetPartition, targetMonth, 'replace', null);
+        } else if (pending.action === 'restoreToday') {
+          setSubView('recall');
+          await loadRecallList(targetPartition, { year: selectedYear, append: false });
+        } else if (subView === 'hidden') {
+          await loadHiddenOverview(targetPartition);
+        } else {
+          await loadRecallList(targetPartition, { year: selectedYear, append: false });
+        }
+      }
+      return;
+    }
+
+    const currentOldestMonth = monthSections[0]?.month ?? null;
+    if (subView === 'hidden') {
+      await loadHiddenOverview(targetPartition);
+    } else if (subView === 'month' && currentOldestMonth) {
+      await loadMonthSection(targetPartition, currentOldestMonth, 'replace', highlightPostId);
+    } else {
+      await loadRecallList(targetPartition, { year: selectedYear, append: false });
+    }
+  }, [
+    activePartition,
+    handleHidePost,
+    handleRestorePost,
+    highlightPostId,
+    isLiveContextValid,
+    loadHiddenOverview,
+    loadMonthSection,
+    loadRecallList,
+    monthSections,
+    runUpdateMutation,
+    selectedYear,
+    subView,
+    summaryReply?.localDate,
+  ]);
+
+  // Jump to Month View with saved ReturnAnchor (preserving loaded pagination depth & original post position)
   const handleJumpToPostMonth = useCallback(
     async (item: StoredTimelineRecord) => {
       if (!activePartition || !summaryReply) return;
       const visibleIds = listItems.map(i => i.postId);
       const idx = visibleIds.indexOf(item.postId);
+      const anchorPublishedAtMs =
+        typeof item.publishedAtMs === 'number' && Number.isSafeInteger(item.publishedAtMs)
+          ? item.publishedAtMs
+          : null;
       const anchor: ReturnAnchor = {
         partitionId: activePartition.partitionId,
         authorityEpoch: activePartition.authorityEpoch,
         localDate: summaryReply.localDate,
         selectedYear,
         postId: item.postId,
+        anchorYear: extractCurrentYear(item.publishedDate),
+        anchorPublishedAtMs,
         neighborPostIds: buildNeighborOrder(visibleIds, idx >= 0 ? idx : 0),
+        loadedItemCount: listItems.length,
         scrollTop: scrollContainerRef.current?.scrollTop ?? 0,
       };
       setReturnAnchor(anchor);
@@ -1370,23 +2548,33 @@ export function RecallWorkbench({
       const selectedFiles = fileList ? Array.from(fileList) : [];
       event.currentTarget.value = '';
       if (!selectedFiles.length || !activePartition) return;
-      if (!activePartition.canImport) {
+      const targetPartition = activePartition;
+      if (!targetPartition.canImport) {
         setArchiveError('当前配对缺少档案导入权限，请在桌面配对管理中检查权限');
         return;
       }
+      if (!isLiveContextValid(sessionRef.current, targetPartition, 'import')) return;
 
       const activeSession = sessionRef.current;
+      archiveBusyRef.current = true;
       setArchiveBusy(true);
       setArchiveError('');
       setArchiveProgress('正在本地读取并核验官方档案…');
+      pendingArchiveRef.current = null;
       setPendingArchive(null);
 
       try {
         const reader = readArchive ?? readRecallArchive;
         const extracted = await reader(selectedFiles);
-        if (activeSession !== sessionRef.current) return;
+        if (!isLiveContextValid(activeSession, targetPartition, 'import')) return;
 
-        const boundOwnerId = activePartition.stableAccountId ?? summaryReply?.ownerAccountId ?? null;
+        const livePartition = activePartitionRef.current ?? targetPartition;
+        const boundOwnerId =
+          livePartition.stableAccountId ??
+          (summaryReply && summaryReply.partitionId === targetPartition.partitionId
+            ? summaryReply.ownerAccountId
+            : null) ??
+          null;
         if (boundOwnerId && extracted.ownerAccountId !== boundOwnerId) {
           setArchiveError('所选档案的账号与当前本机账号不一致，已拒绝导入。');
           return;
@@ -1394,7 +2582,7 @@ export function RecallWorkbench({
 
         const { timeZone } = getLocalCivilDateAndZone();
         const parsed = parseOfficialXArchive({
-          partitionId: activePartition.partitionId,
+          partitionId: targetPartition.partitionId,
           ownerAccountId: boundOwnerId ?? extracted.ownerAccountId,
           files: extracted.files,
           dateNormalizer: { kind: 'iana_time_zone', timeZone },
@@ -1405,99 +2593,222 @@ export function RecallWorkbench({
         }
 
         const chunks = chunkImportPostsForFrame(parsed.posts);
+        const batchMutationIds = chunks.map(() => createRecallMutationId('import'));
         const handleDiffers =
           parsed.archiveAccount.username.toLowerCase() !==
-          activePartition.displayHandle.toLowerCase();
+          livePartition.displayHandle.toLowerCase();
 
-        setPendingArchive({
-          partitionId: activePartition.partitionId,
-          authorityEpoch: activePartition.authorityEpoch,
+        const reviewState: PendingArchiveReview = {
+          partitionId: targetPartition.partitionId,
+          authorityEpoch: targetPartition.authorityEpoch,
           extractedHandle: extracted.displayHandle,
           parsed,
           chunks,
+          batchMutationIds,
+          nextBatchIndex: 0,
+          inFlightBatchExpectedRev: null,
+          lastConfirmedRev: null,
+          importedSoFar: 0,
           isBindingNewOwner: boundOwnerId === null,
           handleDiffers,
-        });
+        };
+        pendingArchiveRef.current = reviewState;
+        setPendingArchive(reviewState);
       } catch (err) {
-        if (activeSession === sessionRef.current) {
+        if (isLiveContextValid(activeSession, targetPartition, 'import')) {
           setArchiveError(
             formatUserFacingArchiveError(err instanceof Error ? err.message : String(err)),
           );
         }
       } finally {
         if (activeSession === sessionRef.current) {
+          archiveBusyRef.current = false;
           setArchiveBusy(false);
           setArchiveProgress('');
         }
       }
     },
-    [activePartition, readArchive, summaryReply?.ownerAccountId],
+    [activePartition, isLiveContextValid, readArchive, summaryReply],
   );
 
-  // Confirm archive ownership -> send frame-safe chunked `op: 'import'`
+  // Confirm archive ownership -> send frame-safe chunked `op: 'import'` serially:
+  // every batch carries an explicit `expectedRev` (updated serially from the previous batch reply)
+  // and its own `crypto.randomUUID()`, reused verbatim on retry of an interrupted batch.
   const handleConfirmArchiveImport = useCallback(async () => {
-    if (!activePartition || !pendingArchive) return;
+    const progress = pendingArchiveRef.current ?? pendingArchive;
+    if (!activePartition || !progress) return;
+    const targetPartition = activePartition;
     if (
-      pendingArchive.partitionId !== activePartition.partitionId ||
-      pendingArchive.authorityEpoch !== activePartition.authorityEpoch
+      progress.partitionId !== targetPartition.partitionId ||
+      progress.authorityEpoch !== targetPartition.authorityEpoch ||
+      !isLiveContextValid(sessionRef.current, targetPartition, 'import')
     ) {
+      pendingArchiveRef.current = null;
       setPendingArchive(null);
       return;
     }
 
     const activeSession = sessionRef.current;
-    const { parsed, chunks } = pendingArchive;
+    const { parsed, chunks } = progress;
+    archiveBusyRef.current = true;
     setArchiveBusy(true);
     setArchiveError('');
-    let latestRev = summaryReply?.recallRev;
-    let importedTotal = 0;
+
+    let currentRev: number | undefined =
+      progress.lastConfirmedRev !== null
+        ? progress.lastConfirmedRev
+        : summaryReply &&
+            summaryReply.partitionId === targetPartition.partitionId &&
+            summaryReply.authorityEpoch === targetPartition.authorityEpoch
+          ? summaryReply.recallRev
+          : undefined;
 
     try {
-      for (let idx = 0; idx < chunks.length; idx += 1) {
+      if (currentRev === undefined && progress.inFlightBatchExpectedRev === null) {
+        const probeSeq = nextQuerySeq();
+        const probe = await port.run({
+          partitionId: targetPartition.partitionId,
+          authorityEpoch: targetPartition.authorityEpoch,
+          querySeq: probeSeq,
+          op: 'summary',
+        });
+        if (!isLiveContextValid(activeSession, targetPartition, 'import')) return;
+        if (!probe.ok) {
+          const classified = classifyRecallError(probe.error, 'read');
+          if (classified.kind === 'reselect_account') {
+            dropToPartitionGate(classified.message);
+            return;
+          }
+          wipeReadContentOnly();
+          setArchiveError(classified.message);
+          return;
+        }
+        if (!matchesReplyEnvelope(probe, targetPartition, probeSeq)) {
+          wipeReadContentOnly();
+          return;
+        }
+        currentRev = probe.recallRev;
+        setSummaryReply(probe);
+      }
+
+      let importedTotal = progress.importedSoFar;
+      const batchMutationIds = [...progress.batchMutationIds];
+      let inFlightRev = progress.inFlightBatchExpectedRev;
+
+      for (let idx = progress.nextBatchIndex; idx < chunks.length; idx += 1) {
+        if (!isLiveContextValid(activeSession, targetPartition, 'import')) return;
         setArchiveProgress(`正在安全导入第 ${idx + 1} / ${chunks.length} 批…`);
         const chunk = chunks[idx]!;
+        const batchExpectedRev =
+          idx === progress.nextBatchIndex && inFlightRev !== null ? inFlightRev : (currentRev ?? 0);
+        const batchMutationId = batchMutationIds[idx] ?? createRecallMutationId('import');
+        batchMutationIds[idx] = batchMutationId;
+
+        const inFlightSnapshot: PendingArchiveReview = {
+          ...progress,
+          batchMutationIds,
+          nextBatchIndex: idx,
+          inFlightBatchExpectedRev: batchExpectedRev,
+          lastConfirmedRev: currentRev ?? null,
+          importedSoFar: importedTotal,
+        };
+        pendingArchiveRef.current = inFlightSnapshot;
+        setPendingArchive(inFlightSnapshot);
+
+        const batchSeq = nextQuerySeq();
         const reply = await port.run({
-          partitionId: activePartition.partitionId,
-          authorityEpoch: activePartition.authorityEpoch,
-          querySeq: nextQuerySeq(),
+          partitionId: targetPartition.partitionId,
+          authorityEpoch: targetPartition.authorityEpoch,
+          querySeq: batchSeq,
           op: 'import',
           posts: chunk,
           ownerAccountId: parsed.ownerAccountId,
           confirmOwner: true,
-          ...(latestRev !== undefined ? { expectedRev: latestRev } : {}),
-          mutationId: makeMutationId('import'),
+          expectedRev: batchExpectedRev,
+          mutationId: batchMutationId,
         });
-        if (activeSession !== sessionRef.current) return;
+        if (!isLiveContextValid(activeSession, targetPartition, 'import')) return;
         if (!reply.ok) {
           const classified = classifyRecallError(reply.error, 'write');
           if (classified.kind === 'reselect_account') {
             dropToPartitionGate(classified.message);
             return;
           }
+          if (classified.kind === 'conflict') {
+            // Definitive REV_CONFLICT (no receipt committed for `batchMutationId`): refresh baseline rev & rotate batch UUID for clean retry
+            const freshSeq = nextQuerySeq();
+            const fresh = await port.run({
+              partitionId: targetPartition.partitionId,
+              authorityEpoch: targetPartition.authorityEpoch,
+              querySeq: freshSeq,
+              op: 'summary',
+            });
+            if (!isLiveContextValid(activeSession, targetPartition, 'import')) return;
+            const validFresh = fresh.ok && matchesReplyEnvelope(fresh, targetPartition, freshSeq);
+            const syncedRev = validFresh ? fresh.recallRev : null;
+            if (validFresh) {
+              setSummaryReply(fresh);
+            } else {
+              wipeReadContentOnly();
+            }
+            batchMutationIds[idx] = createRecallMutationId('import');
+            const conflictSnapshot: PendingArchiveReview = {
+              ...inFlightSnapshot,
+              batchMutationIds,
+              inFlightBatchExpectedRev: null,
+              lastConfirmedRev: syncedRev,
+            };
+            pendingArchiveRef.current = conflictSnapshot;
+            setPendingArchive(conflictSnapshot);
+          }
           setArchiveError(`第 ${idx + 1}/${chunks.length} 批导入中止：${classified.message}`);
           return;
         }
-        latestRev = reply.recallRev;
+        if (!matchesReplyEnvelope(reply, targetPartition, batchSeq)) {
+          return;
+        }
+
+        // Batch `idx` committed (or idempotently replayed): advance `currentRev` serially for batch `idx + 1`!
+        currentRev = reply.recallRev;
+        inFlightRev = null;
         importedTotal += reply.imported ?? chunk.length;
+
+        const afterBatchSnapshot: PendingArchiveReview = {
+          ...inFlightSnapshot,
+          nextBatchIndex: idx + 1,
+          inFlightBatchExpectedRev: null,
+          lastConfirmedRev: currentRev,
+          importedSoFar: importedTotal,
+        };
+        pendingArchiveRef.current = afterBatchSnapshot;
+        setPendingArchive(afterBatchSnapshot);
         setSummaryReply(reply);
       }
 
-      if (activeSession !== sessionRef.current) return;
+      if (!isLiveContextValid(activeSession, targetPartition, 'import')) return;
+      pendingArchiveRef.current = null;
       setPendingArchive(null);
       setStatusBanner(`已核对并合入官方档案（共处理 ${importedTotal} 条本人原创记录）`);
-      seenSentKeyRef.current = null;
+      seenConfirmedKeyRef.current = null;
+      seenIntentRef.current = null;
       setSelectedYear(null);
       setSubView('recall');
-      await refreshPartitions(true);
-      await loadRecallList(activePartition, { year: null, append: false });
+      const refreshedPartitions = await refreshPartitions(true);
+      if (!isLiveContextValid(activeSession, targetPartition, 'read')) return;
+      const liveAfterImport =
+        refreshedPartitions.find(p => p.partitionId === targetPartition.partitionId) ??
+        activePartitionRef.current ??
+        targetPartition;
+      await loadRecallList(liveAfterImport, { year: null, append: false });
     } catch (err) {
-      if (activeSession === sessionRef.current) {
+      if (isLiveContextValid(activeSession, targetPartition, 'import')) {
         setArchiveError(
           formatUserFacingArchiveError(err instanceof Error ? err.message : String(err)),
         );
       }
     } finally {
       if (activeSession === sessionRef.current) {
+        archiveBusyRef.current = false;
         setArchiveBusy(false);
         setArchiveProgress('');
       }
@@ -1505,27 +2816,33 @@ export function RecallWorkbench({
   }, [
     activePartition,
     dropToPartitionGate,
+    isLiveContextValid,
     loadRecallList,
-    makeMutationId,
     nextQuerySeq,
     pendingArchive,
     port,
     refreshPartitions,
-    summaryReply?.recallRev,
+    summaryReply,
+    wipeReadContentOnly,
   ]);
 
   // Request recall management sub-scope grant from Desktop (works in both paired EXT_IDB pre-migration & SHARED_SQLITE)
   const handleRequestGrant = useCallback(async () => {
     if (!activePartition || grantPending) return;
+    const targetPartition = activePartition;
+    if (!isLiveContextValid(sessionRef.current, targetPartition, 'read')) return;
     const activeSession = sessionRef.current;
     setGrantPending(true);
     setGrantFeedback('idle');
     try {
-      const granted = await port.grant(activePartition.partitionId);
-      if (activeSession !== sessionRef.current) return;
+      const granted = await port.grant(targetPartition.partitionId);
+      if (!isLiveContextValid(activeSession, targetPartition, 'read')) return;
       const refreshed = await refreshPartitions(true);
+      if (!isLiveContextValid(activeSession, targetPartition, 'read')) return;
       const updated =
-        refreshed.find(p => p.partitionId === activePartition.partitionId) ?? activePartition;
+        refreshed.find(p => p.partitionId === targetPartition.partitionId) ??
+        activePartitionRef.current ??
+        targetPartition;
       if (granted && (updated.canManage || updated.recallManagementGranted === true)) {
         setSessionGrantedKey(`${updated.partitionId}:${updated.authorityEpoch}`);
         setGrantFeedback('granted');
@@ -1533,14 +2850,15 @@ export function RecallWorkbench({
         if (updated.mode === 'EXT_IDB') {
           setStatusBanner('已获得共享回顾管理权限，可前往设置与存储完成迁移');
         } else {
-          seenSentKeyRef.current = null;
+          seenConfirmedKeyRef.current = null;
+          seenIntentRef.current = null;
           await loadRecallList(updated, { year: selectedYear, append: false });
         }
       } else {
         setGrantFeedback('denied_or_missing_base');
       }
     } catch {
-      if (activeSession === sessionRef.current) {
+      if (isLiveContextValid(activeSession, targetPartition, 'read')) {
         setGrantFeedback('denied_or_missing_base');
       }
     } finally {
@@ -1548,7 +2866,15 @@ export function RecallWorkbench({
         setGrantPending(false);
       }
     }
-  }, [activePartition, grantPending, loadRecallList, port, refreshPartitions, selectedYear]);
+  }, [
+    activePartition,
+    grantPending,
+    isLiveContextValid,
+    loadRecallList,
+    port,
+    refreshPartitions,
+    selectedYear,
+  ]);
 
   // Schedule or update local desensitized notification
   const executeSchedule = useCallback(
@@ -1559,15 +2885,18 @@ export function RecallWorkbench({
       correctClock?: boolean;
     }) => {
       if (!activePartition || !activePartition.canNotify) return;
+      const targetPartition = activePartition;
+      if (!isLiveContextValid(sessionRef.current, targetPartition, 'notify')) return;
       const activeSession = sessionRef.current;
       const currentVersion = plan?.version ?? 0;
+      const scheduleSeq = nextQuerySeq();
       setScheduleBusy(true);
       setNotifyFeedback('');
       try {
         const reply = await port.run({
-          partitionId: activePartition.partitionId,
-          authorityEpoch: activePartition.authorityEpoch,
-          querySeq: nextQuerySeq(),
+          partitionId: targetPartition.partitionId,
+          authorityEpoch: targetPartition.authorityEpoch,
+          querySeq: scheduleSeq,
           op: 'schedule',
           planVersion: currentVersion,
           ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
@@ -1575,10 +2904,19 @@ export function RecallWorkbench({
           ...(params.confirmSwitch ? { confirmSwitch: true } : {}),
           ...(params.correctClock ? { correctClock: true } : {}),
         });
-        if (activeSession !== sessionRef.current) return;
+        if (!isLiveContextValid(activeSession, targetPartition, 'notify')) return;
         if (!reply.ok) {
-          setNotifyFeedback(classifyRecallError(reply.error, 'write').message);
-          await loadPlanState(activePartition);
+          const classified = classifyRecallError(reply.error, 'write');
+          if (classified.kind === 'reselect_account') {
+            dropToPartitionGate(classified.message);
+            return;
+          }
+          setNotifyFeedback(classified.message);
+          await loadPlanState(targetPartition);
+          return;
+        }
+        if (!matchesReplyEnvelope(reply, targetPartition, scheduleSeq)) {
+          await loadPlanState(targetPartition);
           return;
         }
         if (reply.plan) {
@@ -1598,10 +2936,11 @@ export function RecallWorkbench({
           setNotifyFeedback(`已更新提醒时间为 ${params.time}`);
         }
       } catch (err) {
-        if (activeSession === sessionRef.current) {
+        if (isLiveContextValid(activeSession, targetPartition, 'notify')) {
           setNotifyFeedback(
             classifyRecallError(err instanceof Error ? err.message : String(err), 'write').message,
           );
+          await loadPlanState(targetPartition);
         }
       } finally {
         if (activeSession === sessionRef.current) {
@@ -1609,12 +2948,23 @@ export function RecallWorkbench({
         }
       }
     },
-    [activePartition, loadPlanState, nextQuerySeq, plan?.version, port],
+    [
+      activePartition,
+      dropToPartitionGate,
+      isLiveContextValid,
+      loadPlanState,
+      nextQuerySeq,
+      plan?.version,
+      port,
+    ],
   );
 
   const handleToggleNotification = useCallback(
     async (triggerEl: HTMLElement | null) => {
       if (!activePartition || !activePartition.canNotify || scheduleBusy) return;
+      const targetPartition = activePartition;
+      if (!isLiveContextValid(sessionRef.current, targetPartition, 'notify')) return;
+      const activeSession = sessionRef.current;
       const currentlyEnabled = Boolean(plan?.enabled);
       if (currentlyEnabled) {
         await executeSchedule({ enabled: false, time: notifyTimeDraft });
@@ -1626,6 +2976,7 @@ export function RecallWorkbench({
       }
       // Explicit user action only: request OS/browser notification permission
       const permitted = await port.requestPermission();
+      if (!isLiveContextValid(activeSession, targetPartition, 'notify')) return;
       if (!permitted) {
         setNotifyFeedback('通知未开启，仍可在工作台查看');
         return;
@@ -1641,13 +2992,25 @@ export function RecallWorkbench({
       }
       await executeSchedule({ enabled: true, time: notifyTimeDraft });
     },
-    [activePartition, executeSchedule, notifyTimeDraft, plan, port, scheduleBusy],
+    [
+      activePartition,
+      executeSchedule,
+      isLiveContextValid,
+      notifyTimeDraft,
+      plan,
+      port,
+      scheduleBusy,
+    ],
   );
 
   const handleToggleHiddenDayDetail = useCallback(
     async (monthDay: string) => {
       if (!activePartition || !activePartition.canManage) return;
+      const targetPartition = activePartition;
+      if (!isLiveContextValid(sessionRef.current, targetPartition, 'manage')) return;
+      const dayKey = `${targetPartition.partitionId}:${targetPartition.authorityEpoch}:${monthDay}`;
       if (expandedHiddenDays[monthDay]) {
+        hiddenDaySeqMapRef.current.delete(dayKey);
         setExpandedHiddenDays(prev => {
           const copy = { ...prev };
           delete copy[monthDay];
@@ -1655,64 +3018,15 @@ export function RecallWorkbench({
         });
         return;
       }
-      const activeSession = sessionRef.current;
-      const seq = nextQuerySeq();
-      const collected: StoredTimelineRecord[] = [];
-      let cursor: string | undefined = undefined;
-
-      for (let page = 0; page < 10; page += 1) {
-        const reply: RecallWorkbenchReply = await port.run({
-          partitionId: activePartition.partitionId,
-          authorityEpoch: activePartition.authorityEpoch,
-          querySeq: seq,
-          op: 'hidden',
-          monthDay,
-          ...(cursor ? { cursor } : {}),
-        });
-        if (activeSession !== sessionRef.current) return;
-        if (!reply.ok) {
-          const classified = classifyRecallError(reply.error, 'write');
-          if (classified.kind === 'reselect_account') {
-            dropToPartitionGate(classified.message);
-            return;
-          }
-          setViewError(classified);
-          return;
-        }
-        if (reply.partitionId !== activePartition.partitionId || reply.querySeq !== seq) return;
-        for (const item of reply.items) {
-          if (!collected.some(existing => existing.postId === item.postId)) {
-            collected.push(item);
-          }
-        }
-        if (!reply.nextCursor) break;
-        cursor = reply.nextCursor;
-      }
-
-      if (activeSession === sessionRef.current) {
-        setExpandedHiddenDays(prev => ({ ...prev, [monthDay]: collected }));
-      }
+      await loadHiddenDayDetail(targetPartition, monthDay);
     },
-    [activePartition, dropToPartitionGate, expandedHiddenDays, nextQuerySeq, port],
+    [activePartition, expandedHiddenDays, isLiveContextValid, loadHiddenDayDetail],
   );
 
   // Derived view values
-  const localDate = summaryReply?.localDate ?? '';
   const currentYear = localDate ? extractCurrentYear(localDate) : null;
   const monthDayCode = localDate ? extractMonthDay(localDate) : null;
   const monthDayLabel = localDate ? formatMonthDayLabel(localDate) : '';
-  const effectiveSeen =
-    Boolean(summaryReply?.seen) ||
-    (activePartition !== null &&
-      localDate !== '' &&
-      sessionSeenKey ===
-        `${activePartition.partitionId}:${activePartition.authorityEpoch}:${localDate}`);
-  const hasUnreadRecallDot =
-    Boolean(summaryReply?.timelineEnabled) &&
-    Boolean(summaryReply?.enabled) &&
-    !summaryReply?.dismissed &&
-    (summaryReply?.totalCount ?? 0) > 0 &&
-    !effectiveSeen;
 
   const yearGroups = useMemo(
     () => groupTimelineRecordsByYear(listItems, summaryReply?.years ?? [], localDate),
@@ -1736,7 +3050,6 @@ export function RecallWorkbench({
     [plan, summaryReply],
   );
 
-  const oldestLoadedMonth = monthSections[0]?.month ?? null;
   const newestLoadedMonth = monthSections[monthSections.length - 1]?.month ?? null;
   const prevMonthTarget = oldestLoadedMonth ? shiftYearMonth(oldestLoadedMonth, -1) : null;
   const nextMonthTarget = newestLoadedMonth ? shiftYearMonth(newestLoadedMonth, 1) : null;
@@ -2019,7 +3332,10 @@ export function RecallWorkbench({
             type="button"
             className="xh-recall-btn"
             disabled={archiveBusy}
-            onClick={() => setPendingArchive(null)}
+            onClick={() => {
+              pendingArchiveRef.current = null;
+              setPendingArchive(null);
+            }}
           >
             取消
           </button>
@@ -2136,8 +3452,15 @@ export function RecallWorkbench({
                     type="button"
                     className="xh-recall-btn xh-recall-btn-ghost"
                     onClick={() => {
-                      setSubView('recall');
-                      void loadRecallList(activePartition, { year: selectedYear, append: false });
+                      if (returnAnchor) {
+                        void handleReturnFromMonth();
+                      } else {
+                        setSubView('recall');
+                        void loadRecallList(activePartition, {
+                          year: selectedYear,
+                          append: false,
+                        });
+                      }
                     }}
                   >
                     那年今日
@@ -2196,13 +3519,16 @@ export function RecallWorkbench({
                     type="button"
                     className="xh-recall-btn xh-recall-btn-ghost"
                     onClick={async () => {
+                      const targetPartition = activePartition;
+                      const activeSession = sessionRef.current;
+                      const targetMonth = (
+                        summaryReply.localDate || getLocalCivilDateAndZone().localDate
+                      ).slice(0, 7);
                       const ok = await runUpdateMutation('dismiss');
-                      if (ok) {
-                        const targetMonth = (
-                          summaryReply.localDate || getLocalCivilDateAndZone().localDate
-                        ).slice(0, 7);
+                      if (ok && isLiveContextValid(activeSession, targetPartition, 'read')) {
+                        setReturnAnchor(null);
                         setSubView('month');
-                        await loadMonthSection(activePartition, targetMonth, 'replace', null);
+                        await loadMonthSection(targetPartition, targetMonth, 'replace', null);
                       }
                     }}
                   >
@@ -2248,9 +3574,7 @@ export function RecallWorkbench({
                   <button
                     type="button"
                     className="xh-recall-btn"
-                    onClick={() =>
-                      void loadRecallList(activePartition, { year: selectedYear, append: false })
-                    }
+                    onClick={() => void handleRetryOrReconcile()}
                   >
                     重新核对
                   </button>
@@ -2299,20 +3623,7 @@ export function RecallWorkbench({
                   <button
                     type="button"
                     className="xh-recall-btn"
-                    onClick={() => {
-                      if (subView === 'hidden') {
-                        void loadHiddenOverview(activePartition);
-                      } else if (subView === 'month' && oldestLoadedMonth) {
-                        void loadMonthSection(
-                          activePartition,
-                          oldestLoadedMonth,
-                          'replace',
-                          highlightPostId,
-                        );
-                      } else {
-                        void loadRecallList(activePartition, { year: selectedYear, append: false });
-                      }
-                    }}
+                    onClick={() => void handleRetryOrReconcile()}
                   >
                     重试
                   </button>
@@ -2342,9 +3653,11 @@ export function RecallWorkbench({
                         type="button"
                         className="xh-recall-btn xh-recall-btn-primary"
                         onClick={async () => {
+                          const targetPartition = activePartition;
+                          const activeSession = sessionRef.current;
                           const ok = await runUpdateMutation('enableTimeline');
-                          if (ok) {
-                            await loadRecallList(activePartition, { year: null, append: false });
+                          if (ok && isLiveContextValid(activeSession, targetPartition, 'read')) {
+                            await loadRecallList(targetPartition, { year: null, append: false });
                           }
                         }}
                       >
@@ -2364,9 +3677,11 @@ export function RecallWorkbench({
                           type="button"
                           className="xh-recall-btn xh-recall-btn-primary"
                           onClick={async () => {
+                            const targetPartition = activePartition;
+                            const activeSession = sessionRef.current;
                             const ok = await runUpdateMutation('enable');
-                            if (ok) {
-                              await loadRecallList(activePartition, { year: null, append: false });
+                            if (ok && isLiveContextValid(activeSession, targetPartition, 'read')) {
+                              await loadRecallList(targetPartition, { year: null, append: false });
                             }
                           }}
                         >
@@ -2377,6 +3692,7 @@ export function RecallWorkbench({
                         type="button"
                         className="xh-recall-btn"
                         onClick={() => {
+                          setReturnAnchor(null);
                           setSubView('month');
                           void loadMonthSection(
                             activePartition,
@@ -2530,12 +3846,7 @@ export function RecallWorkbench({
                                       <button
                                         type="button"
                                         className="xh-recall-btn"
-                                        onClick={() =>
-                                          void loadRecallList(activePartition, {
-                                            year: selectedYear,
-                                            append: false,
-                                          })
-                                        }
+                                        onClick={() => void handleRetryOrReconcile()}
                                       >
                                         重新核对
                                       </button>
@@ -2710,7 +4021,7 @@ export function RecallWorkbench({
                         <button
                           type="button"
                           className="xh-recall-btn"
-                          disabled={loadingMore}
+                          disabled={archiveBusy || loadingView || loadingMore}
                           onClick={() =>
                             void loadRecallList(activePartition, {
                               year: selectedYear,
@@ -2803,10 +4114,12 @@ export function RecallWorkbench({
                         type="button"
                         className="xh-recall-btn"
                         onClick={async () => {
+                          const targetPartition = activePartition;
+                          const activeSession = sessionRef.current;
                           const ok = await runUpdateMutation('restoreToday');
-                          if (ok) {
+                          if (ok && isLiveContextValid(activeSession, targetPartition, 'read')) {
                             setSubView('recall');
-                            await loadRecallList(activePartition, {
+                            await loadRecallList(targetPartition, {
                               year: selectedYear,
                               append: false,
                             });
@@ -2822,8 +4135,15 @@ export function RecallWorkbench({
                     type="button"
                     className="xh-recall-entry-strip"
                     onClick={() => {
-                      setSubView('recall');
-                      void loadRecallList(activePartition, { year: selectedYear, append: false });
+                      if (returnAnchor) {
+                        void handleReturnFromMonth();
+                      } else {
+                        setSubView('recall');
+                        void loadRecallList(activePartition, {
+                          year: selectedYear,
+                          append: false,
+                        });
+                      }
                     }}
                   >
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -2964,6 +4284,21 @@ export function RecallWorkbench({
                             );
                           })
                         )}
+
+                        {section.nextCursor && (
+                          <div
+                            style={{ display: 'flex', justifyContent: 'center', paddingTop: 4 }}
+                          >
+                            <button
+                              type="button"
+                              className="xh-recall-btn"
+                              disabled={section.loadingMore}
+                              onClick={() => void loadMoreMonthItems(section.month)}
+                            >
+                              {section.loadingMore ? '正在加载…' : '加载更多'}
+                            </button>
+                          </div>
+                        )}
                       </section>
                     ))}
                   </div>
@@ -3004,10 +4339,15 @@ export function RecallWorkbench({
                       disabled={!activePartition.canManage}
                       className="xh-recall-switch"
                       onClick={async () => {
+                        const targetPartition = activePartition;
+                        const activeSession = sessionRef.current;
                         const nextAction = summaryReply?.enabled ? 'disable' : 'enable';
                         const ok = await runUpdateMutation(nextAction);
-                        if (ok && activePartition.canNotify) {
-                          await loadPlanState(activePartition);
+                        if (
+                          ok &&
+                          isLiveContextValid(activeSession, targetPartition, 'notify')
+                        ) {
+                          await loadPlanState(targetPartition);
                         }
                       }}
                     >
@@ -3030,12 +4370,17 @@ export function RecallWorkbench({
                       disabled={!activePartition.canManage}
                       className="xh-recall-switch"
                       onClick={async () => {
+                        const targetPartition = activePartition;
+                        const activeSession = sessionRef.current;
                         const nextAction = summaryReply?.timelineEnabled
                           ? 'disableTimeline'
                           : 'enableTimeline';
                         const ok = await runUpdateMutation(nextAction);
-                        if (ok && activePartition.canNotify) {
-                          await loadPlanState(activePartition);
+                        if (
+                          ok &&
+                          isLiveContextValid(activeSession, targetPartition, 'notify')
+                        ) {
+                          await loadPlanState(targetPartition);
                         }
                       }}
                     >
@@ -3287,7 +4632,7 @@ export function RecallWorkbench({
             {/* =============================================================
                 SUBVIEW D: Manage Hidden Content (`hidden`, `canManage` only)
                 ============================================================= */}
-            {subView === 'hidden' && activePartition.canManage && (
+            {subView === 'hidden' && !viewError && activePartition.canManage && (
               <section className="xh-recall-panel" aria-label="已隐藏的帖子与跳过日期">
                 <div>
                   <h2 className="xh-recall-empty-title">管理隐藏内容</h2>
@@ -3305,8 +4650,8 @@ export function RecallWorkbench({
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     {hiddenDates.map(entry => {
-                      const expandedItems = expandedHiddenDays[entry.monthDay];
-                      const isDayExpanded = Boolean(expandedItems);
+                      const dayState = expandedHiddenDays[entry.monthDay];
+                      const isDayExpanded = Boolean(dayState);
                       return (
                         <div key={entry.monthDay} className="xh-recall-card">
                           <div className="xh-recall-card-foot">
@@ -3329,11 +4674,20 @@ export function RecallWorkbench({
                                   data-testid="recall-restore"
                                   className="xh-recall-btn"
                                   onClick={async () => {
+                                    const targetPartition = activePartition;
+                                    const activeSession = sessionRef.current;
                                     const ok = await runUpdateMutation('unmuteDate', {
                                       monthDay: entry.monthDay,
                                     });
-                                    if (ok) {
-                                      await loadHiddenOverview(activePartition);
+                                    if (
+                                      ok &&
+                                      isLiveContextValid(
+                                        activeSession,
+                                        targetPartition,
+                                        'manage',
+                                      )
+                                    ) {
+                                      await loadHiddenOverview(targetPartition);
                                     }
                                   }}
                                 >
@@ -3353,7 +4707,7 @@ export function RecallWorkbench({
                             </div>
                           </div>
 
-                          {isDayExpanded && expandedItems && (
+                          {isDayExpanded && dayState && (
                             <div
                               style={{
                                 display: 'flex',
@@ -3363,7 +4717,7 @@ export function RecallWorkbench({
                                 borderTop: '1px solid var(--xh-border-subtle)',
                               }}
                             >
-                              {expandedItems.map(post => (
+                              {dayState.items.map(post => (
                                 <div key={post.postId} className="xh-recall-banner">
                                   <div
                                     style={{
@@ -3389,6 +4743,25 @@ export function RecallWorkbench({
                                   </button>
                                 </div>
                               ))}
+
+                              {dayState.nextCursor && (
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    justifyContent: 'center',
+                                    paddingTop: 4,
+                                  }}
+                                >
+                                  <button
+                                    type="button"
+                                    className="xh-recall-btn"
+                                    disabled={dayState.loadingMore}
+                                    onClick={() => void loadMoreHiddenDayItems(entry.monthDay)}
+                                  >
+                                    {dayState.loadingMore ? '正在加载…' : '加载更多'}
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -3439,12 +4812,14 @@ export function RecallWorkbench({
                     type="button"
                     className="xh-recall-btn xh-recall-btn-primary"
                     onClick={async () => {
+                      const targetPartition = activePartition;
+                      const activeSession = sessionRef.current;
                       const md = confirmDialog.monthDay;
                       setConfirmDialog(null);
                       modalTriggerRef.current = null;
                       const ok = await runUpdateMutation('muteDate', { monthDay: md });
-                      if (ok) {
-                        await loadRecallList(activePartition, {
+                      if (ok && isLiveContextValid(activeSession, targetPartition, 'read')) {
+                        await loadRecallList(targetPartition, {
                           year: selectedYear,
                           append: false,
                         });
@@ -3558,12 +4933,14 @@ export function RecallWorkbench({
                     type="button"
                     className="xh-recall-btn xh-recall-btn-danger"
                     onClick={async () => {
+                      const targetPartition = activePartition;
+                      const activeSession = sessionRef.current;
                       setConfirmDialog(null);
                       modalTriggerRef.current = null;
                       const ok = await runUpdateMutation('clear');
-                      if (ok) {
+                      if (ok && isLiveContextValid(activeSession, targetPartition, 'read')) {
                         setSubView('recall');
-                        await loadRecallList(activePartition, { year: null, append: false });
+                        await loadRecallList(targetPartition, { year: null, append: false });
                       }
                     }}
                   >

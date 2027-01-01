@@ -298,7 +298,10 @@ export function toImportTimelineRecord(
     externalLinks: [...post.externalLinks],
     source: 'official_archive',
     postKind: post.postKind,
-    updatedAtMs: post.publishedAtMs,
+    updatedAtMs:
+      typeof post.updatedAtMs === 'number' && Number.isSafeInteger(post.updatedAtMs)
+        ? post.updatedAtMs
+        : post.publishedAtMs,
     ...(post.isQuote === true ? { isQuote: true } : {}),
     ...(post.isReply === true ? { isReply: true } : {}),
     ...(post.inReplyToPostId !== undefined ? { inReplyToPostId: post.inReplyToPostId } : {}),

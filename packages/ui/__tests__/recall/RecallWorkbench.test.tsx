@@ -16,6 +16,7 @@ import {
 } from '@xh/contracts';
 import { runRecallCommand } from '@xh/domain/timeline';
 import { RecallWorkbench, type RecallWorkbenchProps } from '../../recall';
+import * as recallModel from '../../recall/model';
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -24,6 +25,14 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 let activeRoots: Root[] = [];
 
+// The archive importer uses the reader's local day. Keep it in the same zone
+// as the synthetic service, even when the CI host uses UTC or Pacific time.
+function useArchiveFixtureClock() {
+  const clock = { localDate: '2026-12-31', timeZone: 'Asia/Shanghai' };
+  vi.spyOn(recallModel, 'getLocalCivilDateAndZone').mockReturnValue(clock);
+  return clock;
+}
+
 afterEach(async () => {
   for (const root of activeRoots) {
     await act(async () => {
@@ -31,13 +40,15 @@ afterEach(async () => {
     });
   }
   activeRoots = [];
+  vi.restoreAllMocks();
   document.body.replaceChildren();
 });
 
-async function flushUi() {
+async function flushUi(ticks = 48) {
   await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
+    for (let i = 0; i < ticks; i += 1) {
+      await Promise.resolve();
+    }
   });
 }
 
@@ -121,6 +132,42 @@ function makeSuccessReply(
 }
 
 describe('RecallWorkbench dual-host F05 UI (@xh/ui/recall)', () => {
+  it('acknowledges a background result only after a foreground recheck, once per day', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    let acknowledgments = 0;
+    try {
+      const { container } = await mountWorkbench({
+        partitions: async () => [makePartition()],
+        run: async req => {
+          if (req.op === 'update' && req.action === 'seen') acknowledgments++;
+          return makeSuccessReply(req, {
+            seen: acknowledgments > 0,
+            yearCount: 1,
+            totalCount: 1,
+            years: [{ year: 2025, count: 1 }],
+            items: [makePost('1004', '2025-12-31', '后台加载的记录')],
+          });
+        },
+        grant: async () => false,
+        requestPermission: async () => false,
+      });
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-testid="recall-partition"]')!.click();
+      });
+      expect(container.textContent).toContain('后台加载的记录');
+      expect(acknowledgments).toBe(0);
+      visibility.mockReturnValue('visible');
+      for (let i = 0; i < 2; i++) {
+        await act(async () => {
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        expect(acknowledgments).toBe(1);
+      }
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it('enforces blank partition selection gate with zero premature queries and supports numeric keyboard shortcut selection', async () => {
     const partitions: RecallPartition[] = [
       makePartition({ partitionId: 'part_01mori', displayHandle: 'mori' }),
@@ -289,6 +336,7 @@ describe('RecallWorkbench dual-host F05 UI (@xh/ui/recall)', () => {
   it('supports cross-year grouping, pagination deduplication, preview-truncated multi-chunk detail vs excerpt badge, and discards cross-midnight pages', async () => {
     const requests: RecallRequest[] = [];
     let simulateMidnightOnLoadMore = false;
+    let firstPostVisibleAtAcknowledgment = false;
 
     const p2025Early = makePost('1001', '2025-12-31', '截短传输的本机长文开头…', {
       isPreviewTruncated: true,
@@ -308,6 +356,9 @@ describe('RecallWorkbench dual-host F05 UI (@xh/ui/recall)', () => {
         requests.push(req);
 
         if (req.op === 'update' && req.action === 'seen') {
+          firstPostVisibleAtAcknowledgment = Boolean(
+            document.querySelector('[data-testid="recall-list"] [data-post-id="1001"] p')?.isConnected,
+          );
           return makeSuccessReply(req, { recallRev: 2, seen: true });
         }
         if (req.op === 'detail' && req.postId === '1001') {
@@ -389,6 +440,7 @@ describe('RecallWorkbench dual-host F05 UI (@xh/ui/recall)', () => {
 
     // Verify `seen` was recorded and page 1 refreshed once to rebind cursor to recallRev=2
     expect(requests.some(r => r.op === 'update' && r.action === 'seen')).toBe(true);
+    expect(firstPostVisibleAtAcknowledgment).toBe(true);
 
     // Check badges: p2025Early (`isPreviewTruncated: true, isExcerpt: false`) has NO `节选` badge, p2023First (`isExcerpt: true`) HAS `节选` badge
     const card1001 = container.querySelector<HTMLElement>('[data-post-id="1001"]')!;
@@ -955,6 +1007,7 @@ describe('RecallWorkbench dual-host F05 UI (@xh/ui/recall)', () => {
   });
 
   it('executes full import -> seen -> detail -> month -> hide -> hidden -> restore -> schedule loop against real runRecallCommand', async () => {
+    useArchiveFixtureClock();
     const fixedNowMs = Date.parse('2026-12-31T02:00:00Z'); // 2026-12-31 10:00 Asia/Shanghai
     let ledger: AuthorityLedgerRecord = {
       partitionId: 'part_01mori',
@@ -1516,5 +1569,867 @@ describe('RecallWorkbench dual-host F05 UI (@xh/ui/recall)', () => {
     expect(hostMain.textContent).not.toContain('INVALID_INPUT');
     expect(hostMain.textContent).toContain('当前没有已隐藏的帖子或跳过的日期');
     expect(ledger.recall?.hiddenPostIds).toEqual([]);
+  });
+
+  it('reuses original UUID & expectedRev on retry after committed-but-timed-out mutation, while rotating fresh UUIDs across multi-window, reopen, and next-day seen', async () => {
+    let currentNowMs = Date.parse('2026-12-31T02:00:00Z'); // 2026-12-31 Asia/Shanghai
+    let ledger: AuthorityLedgerRecord = {
+      partitionId: 'part_01mori',
+      displayHandle: 'mori',
+      displayName: 'Mori',
+      stableAccountId: '10001',
+      mode: 'EXT_IDB',
+      authorityEpoch: 1,
+      activeMigrationId: null,
+      migrationPhase: 'IDLE',
+      footprintState: 'off',
+      dailyDigestEnabled: true,
+      clearEpoch: 0,
+      footprintMutationRev: 0,
+      updatedAtMs: currentNowMs,
+    };
+    const storedPosts: StoredTimelineRecord[] = [
+      makePost('9101', '2025-12-31', '首日第一条跨年往事'),
+      makePost('9102', '2023-12-31', '首日第二条跨年往事'),
+      makePost('9201', '2025-01-01', '次日元旦跨年往事'),
+    ];
+
+    let dropNextHideReplyAfterCommit = false;
+    const observedUpdates: { windowLabel: string; action: string; mutationId: string; expectedRev: number }[] = [];
+
+    const makeWindowPort = (windowLabel: string): RecallWorkbenchProps['port'] => ({
+      partitions: async () => [makePartition({ authorityEpoch: ledger.authorityEpoch })],
+      run: async request => {
+        expect(isRecallRequest(request)).toBe(true);
+        if (request.op === 'update') {
+          observedUpdates.push({
+            windowLabel,
+            action: request.action ?? '',
+            mutationId: request.mutationId ?? '',
+            expectedRev: request.expectedRev ?? -1,
+          });
+        }
+        const result = runRecallCommand({
+          request,
+          ledger,
+          posts: storedPosts,
+          context: {
+            nowMs: currentNowMs,
+            timeZone: 'Asia/Shanghai',
+            canManage: true,
+            canImport: true,
+            canNotify: true,
+            actorId: 'ext-workbench',
+            authRev: 1,
+          },
+        });
+        if (result.state) {
+          ledger = { ...ledger, recall: result.state };
+        }
+        if (request.op === 'update' && request.action === 'hidePost' && dropNextHideReplyAfterCommit) {
+          dropNextHideReplyAfterCommit = false;
+          // Simulate transport timeout AFTER server committed receipt and bumped recallRev
+          return { ok: false, error: 'TIMEOUT_UNCONFIRMED', code: 'TIMEOUT_UNCONFIRMED' };
+        }
+        return result.reply;
+      },
+      grant: async () => true,
+      requestPermission: async () => false,
+    });
+
+    // 1. Mount Window 1 & Window 2 concurrently
+    const win1 = await mountWorkbench(makeWindowPort('win1'));
+    const win2 = await mountWorkbench(makeWindowPort('win2'));
+
+    await act(async () => {
+      win1.container.querySelector<HTMLButtonElement>('[data-testid="recall-partition"]')!.click();
+    });
+    await flushUi();
+    await act(async () => {
+      win2.container.querySelector<HTMLButtonElement>('[data-testid="recall-partition"]')!.click();
+    });
+    await flushUi();
+
+    // 2. Window 1 triggers hidePost on 9101 -> server commits, reply lost (`TIMEOUT_UNCONFIRMED`)
+    dropNextHideReplyAfterCommit = true;
+    await act(async () => {
+      win1.container
+        .querySelector<HTMLElement>('[data-post-id="9101"] [data-testid="recall-hide"]')!
+        .click();
+    });
+    await flushUi();
+    expect(win1.container.textContent).toContain('状态待核对');
+    expect(ledger.recall?.hiddenPostIds).toEqual(['9101']);
+
+    // 3. Click "重新核对" in Window 1 -> MUST reuse exact original mutationId & expectedRev for idempotent receipt replay!
+    const recheckBtn = Array.from(win1.container.querySelectorAll('button')).find(
+      b => b.textContent === '重新核对',
+    )!;
+    await act(async () => {
+      recheckBtn.click();
+    });
+    await flushUi();
+
+    const win1Hides = observedUpdates.filter(u => u.windowLabel === 'win1' && u.action === 'hidePost');
+    expect(win1Hides).toHaveLength(2);
+    expect(win1Hides[1]?.mutationId).toBe(win1Hides[0]?.mutationId);
+    expect(win1Hides[1]?.expectedRev).toBe(win1Hides[0]?.expectedRev);
+    expect(win1.container.querySelector('[role="alert"]')).toBeNull();
+    expect(win1.container.textContent).toContain('已从回顾中隐藏，原帖仍保留');
+
+    // Undo in Window 1 gets a distinct UUID
+    const undoBtn = Array.from(win1.container.querySelectorAll('button')).find(
+      b => b.textContent === '撤销',
+    )!;
+    await act(async () => {
+      undoBtn.click();
+    });
+    await flushUi();
+
+    // Window 2 refreshes and hides 9102 -> distinct UUID, zero collision with Window 1
+    await act(async () => {
+      const allBtn = Array.from(win2.container.querySelectorAll('button')).find(b =>
+        b.textContent?.includes('全部'),
+      )!;
+      allBtn.click();
+    });
+    await flushUi();
+    await act(async () => {
+      win2.container
+        .querySelector<HTMLElement>('[data-post-id="9102"] [data-testid="recall-hide"]')!
+        .click();
+    });
+    await flushUi();
+    expect(win2.container.querySelector('[role="alert"]')).toBeNull();
+
+    // Close Window 1 & Window 2, reopen Window 3 -> hide 9101 again -> brand-new UUID, zero collision with closed windows
+    await act(async () => {
+      win1.root.unmount();
+      win2.root.unmount();
+    });
+    activeRoots = activeRoots.filter(r => r !== win1.root && r !== win2.root);
+
+    const win3 = await mountWorkbench(makeWindowPort('win3-reopen'));
+    await act(async () => {
+      win3.container.querySelector<HTMLButtonElement>('[data-testid="recall-partition"]')!.click();
+    });
+    await flushUi();
+    await act(async () => {
+      win3.container
+        .querySelector<HTMLElement>('[data-post-id="9101"] [data-testid="recall-hide"]')!
+        .click();
+    });
+    await flushUi();
+    expect(win3.container.querySelector('[role="alert"]')).toBeNull();
+    expect(ledger.recall?.hiddenPostIds).toEqual(['9101', '9102']);
+
+    // Advance to next civil day (2027-01-01) and open Window 4 -> next-day first `seen` gets a fresh UUID
+    await act(async () => {
+      win3.root.unmount();
+    });
+    activeRoots = activeRoots.filter(r => r !== win3.root);
+
+    currentNowMs = Date.parse('2027-01-01T02:00:00Z');
+    const win4 = await mountWorkbench(makeWindowPort('win4-next-day'));
+    await act(async () => {
+      win4.container.querySelector<HTMLButtonElement>('[data-testid="recall-partition"]')!.click();
+    });
+    await flushUi();
+    expect(ledger.recall?.lastSeenDate).toBe('2027-01-01');
+
+    // Every distinct intent (excluding the intentional 1 retry of win1Hides[0]) must have a unique UUID
+    const distinctIntentIds = [
+      ...observedUpdates.filter((_, idx) => idx !== observedUpdates.indexOf(win1Hides[1]!)).map(u => u.mutationId),
+    ];
+    expect(new Set(distinctIntentIds).size).toBe(distinctIntentIds.length);
+  });
+
+  it('passes explicit serially-updated expectedRev on every import batch and reuses batch UUID + expectedRev when retrying mid-stream interruption', async () => {
+    useArchiveFixtureClock();
+    const fixedNowMs = Date.parse('2026-12-31T02:00:00Z');
+    let ledger: AuthorityLedgerRecord = {
+      partitionId: 'part_01mori',
+      displayHandle: 'mori',
+      displayName: 'Mori',
+      stableAccountId: '88001',
+      mode: 'EXT_IDB',
+      authorityEpoch: 1,
+      activeMigrationId: null,
+      migrationPhase: 'IDLE',
+      footprintState: 'off',
+      dailyDigestEnabled: true,
+      clearEpoch: 0,
+      footprintMutationRev: 0,
+      updatedAtMs: fixedNowMs,
+      recall: {
+        ownerAccountId: '88001',
+        recallRev: 4,
+        enabled: true,
+        timelineEnabled: true,
+        passiveEnabled: true,
+        hiddenPostIds: [],
+        mutedMonthDays: [],
+        lastSeenDate: '2026-12-31',
+        dismissal: null,
+        occupiedDay: null,
+        receipts: [],
+      },
+    };
+    let storedPosts: StoredTimelineRecord[] = [];
+    let dropSecondBatchReplyAfterCommit = true;
+    const importLog: { batchLen: number; expectedRev: number | undefined; mutationId: string | undefined }[] = [];
+
+    const port: RecallWorkbenchProps['port'] = {
+      partitions: async () => [
+        makePartition({
+          stableAccountId: '88001',
+          authorityEpoch: ledger.authorityEpoch,
+        }),
+      ],
+      run: async request => {
+        expect(isRecallRequest(request)).toBe(true);
+        if (request.op === 'import') {
+          importLog.push({
+            batchLen: request.posts?.length ?? 0,
+            expectedRev: request.expectedRev,
+            mutationId: request.mutationId,
+          });
+        }
+        const result = runRecallCommand({
+          request,
+          ledger,
+          posts: storedPosts,
+          context: {
+            nowMs: fixedNowMs,
+            timeZone: 'Asia/Shanghai',
+            canManage: true,
+            canImport: true,
+            canNotify: true,
+            actorId: 'ext-workbench',
+            authRev: 1,
+          },
+        });
+        if (result.upserts) {
+          const byId = new Map(storedPosts.map(p => [p.postId, p]));
+          for (const u of result.upserts) byId.set(u.postId, u);
+          storedPosts = [...byId.values()];
+        }
+        if (result.state) {
+          ledger = { ...ledger, recall: result.state };
+        }
+        // Drop reply AFTER committing batch #2 (the second 200-post chunk) on first run
+        if (request.op === 'import' && importLog.length === 2 && dropSecondBatchReplyAfterCommit) {
+          dropSecondBatchReplyAfterCommit = false;
+          return { ok: false, error: 'TIMEOUT_UNCONFIRMED', code: 'TIMEOUT_UNCONFIRMED' };
+        }
+        return result.reply;
+      },
+      grant: async () => true,
+      requestPermission: async () => false,
+    };
+
+    const { container } = await mountWorkbench(port);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="recall-partition"]')!.click();
+    });
+    await flushUi();
+
+    // Build 405 synthetic tweets -> splits into 3 serial batches (200, 200, 5)
+    const rawTweets = Array.from({ length: 405 }, (_, i) => ({
+      tweet: {
+        id_str: String(700000 + i),
+        created_at: 'Wed Dec 31 09:00:00 +0800 2025',
+        full_text: `多批串行版本推进与中断重试样本 #${i}`,
+        entities: { urls: [] },
+      },
+    }));
+    const accountFile = new File(
+      [
+        'window.YTD.account.part0 = [{"account":{"accountId":"88001","username":"mori","accountDisplayName":"Mori"}}];',
+      ],
+      'account.js',
+      { type: 'application/javascript' },
+    );
+    const tweetsFile = new File(
+      [`window.YTD.tweets.part0 = ${JSON.stringify(rawTweets)};`],
+      'tweets.js',
+      { type: 'application/javascript' },
+    );
+
+    const fileInput = container.querySelector<HTMLInputElement>('[data-testid="recall-files"]')!;
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      value: [accountFile, tweetsFile],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushUi();
+
+    expect(container.textContent).toContain('将分 3 批安全合入本机');
+
+    // First import click: Batch 0 (expectedRev=4 -> rev 5) succeeds; Batch 1 (expectedRev=5 -> rev 6) commits then times out; Batch 2 not yet sent
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="recall-import"]')!.click();
+    });
+    await flushUi();
+
+    expect(importLog).toHaveLength(2);
+    expect(importLog[0]?.batchLen).toBe(200);
+    expect(importLog[0]?.expectedRev).toBe(4);
+    expect(importLog[1]?.batchLen).toBe(200);
+    expect(importLog[1]?.expectedRev).toBe(5);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('第 2/3 批导入中止');
+
+    // Second import click (retry): resumes at Batch 1 reusing exact mutationId & expectedRev=5 (idempotent receipt replay -> rev 6), then sends Batch 2 with expectedRev=6 -> rev 7!
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="recall-import"]')!.click();
+    });
+    await flushUi();
+
+    expect(importLog).toHaveLength(4);
+    expect(importLog[2]?.batchLen).toBe(200);
+    expect(importLog[2]?.mutationId).toBe(importLog[1]?.mutationId);
+    expect(importLog[2]?.expectedRev).toBe(5);
+    expect(importLog[3]?.batchLen).toBe(5);
+    expect(importLog[3]?.expectedRev).toBe(6);
+    expect(importLog[3]?.mutationId).not.toBe(importLog[0]?.mutationId);
+    expect(importLog[3]?.mutationId).not.toBe(importLog[1]?.mutationId);
+
+    expect(storedPosts).toHaveLength(405);
+    expect(ledger.recall?.recallRev).toBe(7);
+    expect(container.querySelector('[data-testid="recall-import"]')).toBeNull();
+  });
+
+  it('prevents suspended cross-account hidden detail reply from leaking into another account, enforces live permission/querySeq guards, and wipes content immediately on refresh failure', async () => {
+    const { localDate: liveLocalDate } = useArchiveFixtureClock();
+    const liveMonthDay = liveLocalDate.slice(5);
+
+    const partA = makePartition({
+      partitionId: 'part_01mori',
+      displayHandle: 'mori',
+      stableAccountId: '10001',
+    });
+    const partB = makePartition({
+      partitionId: 'part_02alice',
+      displayHandle: 'alice',
+      stableAccountId: '20002',
+    });
+
+    const aHidden1 = makePost('a_hidden_1', `2025-${liveMonthDay}`, '[ACCOUNT_A_RESTORING_POST]');
+    const aHidden2 = makePost('a_hidden_2', `2024-${liveMonthDay}`, '[ACCOUNT_A_REMAINING_SECRET]');
+    const bHidden1 = makePost('b_hidden_1', `2023-${liveMonthDay}`, '[ACCOUNT_B_OWN_HIDDEN]', {
+      partitionId: 'part_02alice',
+      authorHandle: 'alice',
+      authorAccountId: '20002',
+    });
+    const bVisible1 = makePost('b_visible_1', `2025-${liveMonthDay}`, '[ACCOUNT_B_VISIBLE_RECALL]', {
+      partitionId: 'part_02alice',
+      authorHandle: 'alice',
+      authorAccountId: '20002',
+    });
+
+    let aRestoredFirst = false;
+    let suspendNextAccountADetail = false;
+    let suspendedADetailSeq = 0;
+    let resolveSuspendedADetail: ((reply: RecallReplySuccess) => void) | null = null;
+    let failHiddenRefresh = false;
+    let failListRefresh = false;
+    const listeners = new Set<() => void>();
+
+    const port: RecallWorkbenchProps['port'] = {
+      partitions: async () => [partA, partB],
+      run: async req => {
+        expect(isRecallRequest(req)).toBe(true);
+
+        if (req.partitionId === 'part_01mori') {
+          if (req.op === 'update' && req.action === 'showPost' && req.postId === 'a_hidden_1') {
+            aRestoredFirst = true;
+            suspendNextAccountADetail = true;
+            return makeSuccessReply(req, { localDate: liveLocalDate, recallRev: 2 });
+          }
+          if (req.op === 'hidden') {
+            if (!req.monthDay) {
+              const count = aRestoredFirst ? 1 : 2;
+              return makeSuccessReply(req, {
+                localDate: liveLocalDate,
+                recallRev: aRestoredFirst ? 2 : 1,
+                hiddenDates: [{ monthDay: liveMonthDay, count, muted: false }],
+              });
+            }
+            if (suspendNextAccountADetail) {
+              suspendNextAccountADetail = false;
+              suspendedADetailSeq = req.querySeq;
+              return await new Promise<RecallReplySuccess>(resolve => {
+                resolveSuspendedADetail = resolve;
+              });
+            }
+            return makeSuccessReply(req, {
+              localDate: liveLocalDate,
+              recallRev: 1,
+              items: [aHidden1, aHidden2],
+              nextCursor: null,
+            });
+          }
+          return makeSuccessReply(req, {
+            localDate: liveLocalDate,
+            seen: true,
+            hasHistory: true,
+            yearCount: 0,
+            totalCount: 0,
+            items: [],
+          });
+        }
+
+        // Account B (`part_02alice`)
+        if (req.op === 'hidden') {
+          if (failHiddenRefresh) {
+            return { ok: false, error: 'CORE_UNAVAILABLE', code: 'CORE_UNAVAILABLE' };
+          }
+          if (!req.monthDay) {
+            return makeSuccessReply(req, {
+              localDate: liveLocalDate,
+              ownerAccountId: '20002',
+              hiddenDates: [{ monthDay: liveMonthDay, count: 1, muted: false }],
+            });
+          }
+          return makeSuccessReply(req, {
+            localDate: liveLocalDate,
+            ownerAccountId: '20002',
+            items: [bHidden1],
+            nextCursor: null,
+          });
+        }
+        if (req.op === 'list' && failListRefresh) {
+          return { ok: false, error: 'CORE_UNAVAILABLE', code: 'CORE_UNAVAILABLE' };
+        }
+        return makeSuccessReply(req, {
+          localDate: liveLocalDate,
+          ownerAccountId: '20002',
+          seen: true,
+          yearCount: 1,
+          totalCount: 1,
+          years: [{ year: 2025, count: 1 }],
+          items: [bVisible1],
+        });
+      },
+      grant: async () => true,
+      requestPermission: async () => false,
+      subscribe: fn => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    };
+
+    const { container } = await mountWorkbench(port);
+
+    // 1. Select Account A (@mori) -> enter Hidden Manager -> expand 12-31 -> see both A posts
+    await act(async () => {
+      container.querySelectorAll<HTMLButtonElement>('[data-testid="recall-partition"]')[0]!.click();
+    });
+    await flushUi();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="recall-hidden"]')!.click();
+    });
+    await flushUi();
+
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find(b => b.textContent === '展开详情')!
+        .click();
+    });
+    await flushUi();
+    expect(container.textContent).toContain('[ACCOUNT_A_RESTORING_POST]');
+    expect(container.textContent).toContain('[ACCOUNT_A_REMAINING_SECRET]');
+
+    // 2. Click restore on A's first post -> post-restore `op: 'hidden', monthDay: '12-31'` suspends in flight
+    await act(async () => {
+      container.querySelectorAll<HTMLButtonElement>('[data-testid="recall-restore"]')[0]!.click();
+    });
+    await flushUi();
+    expect(resolveSuspendedADetail).not.toBeNull();
+
+    // 3. Switch to Account B (@alice) -> open Hidden Manager -> expand same monthDay '12-31'
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find(b => b.textContent === '切换账号')!
+        .click();
+    });
+    await flushUi();
+
+    await act(async () => {
+      container.querySelectorAll<HTMLButtonElement>('[data-testid="recall-partition"]')[1]!.click();
+    });
+    await flushUi();
+    expect(container.textContent).toContain('[ACCOUNT_B_VISIBLE_RECALL]');
+
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find(b => b.textContent === '回顾设置')!
+        .click();
+    });
+    await flushUi();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="recall-hidden"]')!.click();
+    });
+    await flushUi();
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find(b => b.textContent === '展开详情')!
+        .click();
+    });
+    await flushUi();
+    expect(container.textContent).toContain('[ACCOUNT_B_OWN_HIDDEN]');
+
+    // 4. Release Account A's suspended hidden-day detail response while Account B is viewing the same monthDay
+    await act(async () => {
+      resolveSuspendedADetail!({
+        ok: true,
+        partitionId: 'part_01mori',
+        authorityEpoch: 3,
+        querySeq: suspendedADetailSeq,
+        recallRev: 2,
+        localDate: liveLocalDate,
+        enabled: true,
+        timelineEnabled: true,
+        passiveEnabled: true,
+        ownerAccountId: '10001',
+        seen: true,
+        dismissed: false,
+        muted: false,
+        hasHistory: true,
+        yearCount: 0,
+        totalCount: 0,
+        years: [],
+        items: [aHidden2],
+        nextCursor: null,
+      });
+    });
+    await flushUi();
+
+    // Account A's remaining hidden post MUST NEVER land in Account B!
+    expect(container.textContent).not.toContain('[ACCOUNT_A_REMAINING_SECRET]');
+    expect(container.textContent).toContain('[ACCOUNT_B_OWN_HIDDEN]');
+
+    // 5. Refresh failure in Hidden Manager MUST immediately wipe stale hidden items & dates
+    failHiddenRefresh = true;
+    await act(async () => {
+      for (const fn of listeners) fn();
+    });
+    await flushUi();
+    expect(container.textContent).not.toContain('[ACCOUNT_B_OWN_HIDDEN]');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('桌面服务不可用');
+
+    // 6. Recover, return to Recall List, then fail Recall List refresh -> MUST immediately wipe visible recall prose
+    failHiddenRefresh = false;
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find(b => b.textContent === '‹ 返回那年今日')!
+        .click();
+    });
+    await flushUi();
+    expect(container.textContent).toContain('[ACCOUNT_B_VISIBLE_RECALL]');
+
+    failListRefresh = true;
+    await act(async () => {
+      for (const fn of listeners) fn();
+    });
+    await flushUi();
+    expect(container.textContent).not.toContain('[ACCOUNT_B_VISIBLE_RECALL]');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('桌面服务不可用');
+  });
+
+  it('continues past 10 pages without dropping nextCursor tail in both Month View and Hidden Day Detail', async () => {
+    const TOTAL_PAGES = 14;
+    const monthQuerySeqs = new Set<number>();
+    const hiddenDetailQuerySeqs = new Set<number>();
+
+    const port: RecallWorkbenchProps['port'] = {
+      partitions: async () => [makePartition()],
+      run: async req => {
+        expect(isRecallRequest(req)).toBe(true);
+        if (req.op === 'month') {
+          monthQuerySeqs.add(req.querySeq);
+          const pageIdx = req.cursor ? Number(req.cursor.replace('m-page-', '')) : 0;
+          const post = makePost(
+            `8100${String(pageIdx).padStart(2, '0')}`,
+            `2025-12-${String((pageIdx % 28) + 1).padStart(2, '0')}`,
+            `[MONTH_PAGE_${pageIdx + 1}_RECORD]`,
+          );
+          return makeSuccessReply(req, {
+            month: '2025-12',
+            items: [post],
+            nextCursor: pageIdx + 1 < TOTAL_PAGES ? `m-page-${pageIdx + 1}` : null,
+          });
+        }
+        if (req.op === 'hidden') {
+          if (!req.monthDay) {
+            return makeSuccessReply(req, {
+              hiddenDates: [{ monthDay: '12-31', count: TOTAL_PAGES, muted: false }],
+            });
+          }
+          hiddenDetailQuerySeqs.add(req.querySeq);
+          const pageIdx = req.cursor ? Number(req.cursor.replace('h-page-', '')) : 0;
+          const post = makePost(
+            `8200${String(pageIdx).padStart(2, '0')}`,
+            `${2025 - pageIdx}-12-31`,
+            `[HIDDEN_PAGE_${pageIdx + 1}_RECORD]`,
+          );
+          return makeSuccessReply(req, {
+            items: [post],
+            nextCursor: pageIdx + 1 < TOTAL_PAGES ? `h-page-${pageIdx + 1}` : null,
+          });
+        }
+        return makeSuccessReply(req, {
+          seen: true,
+          hasHistory: true,
+          yearCount: 0,
+          totalCount: 0,
+          items: [],
+        });
+      },
+      grant: async () => true,
+      requestPermission: async () => false,
+    };
+
+    const { container } = await mountWorkbench(port);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="recall-partition"]')!.click();
+    });
+    await flushUi();
+
+    // 1. Open Month View -> all 14 pages (> 10) load with one bound querySeq and zero dropped tail
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find(b => b.textContent === '返回当月')!
+        .click();
+    });
+    await flushUi();
+
+    expect(monthQuerySeqs.size).toBe(1);
+    expect(container.textContent).toContain('[MONTH_PAGE_1_RECORD]');
+    expect(container.textContent).toContain('[MONTH_PAGE_11_RECORD]');
+    expect(container.textContent).toContain('[MONTH_PAGE_14_RECORD]');
+
+    // 2. Return and enter Hidden Manager -> expand 12-31 -> all 14 pages (> 10) load with one bound querySeq
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find(b => b.textContent === '那年今日')!
+        .click();
+    });
+    await flushUi();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="recall-hidden"]')!.click();
+    });
+    await flushUi();
+
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find(b => b.textContent === '展开详情')!
+        .click();
+    });
+    await flushUi();
+
+    expect(hiddenDetailQuerySeqs.size).toBe(1);
+    expect(container.textContent).toContain('[HIDDEN_PAGE_1_RECORD]');
+    expect(container.textContent).toContain('[HIDDEN_PAGE_11_RECORD]');
+    expect(container.textContent).toContain('[HIDDEN_PAGE_14_RECORD]');
+  });
+
+  it('handles 525 same-day posts: immediate Load More after import without resetting page 1, full 525-item Month View from item #514, and deep-page return preserving anchor & page 27 continuation', async () => {
+    useArchiveFixtureClock();
+    const fixedNowMs = Date.parse('2026-12-31T02:00:00Z'); // 2026-12-31 Asia/Shanghai
+    let ledger: AuthorityLedgerRecord = {
+      partitionId: 'part_01mori',
+      displayHandle: 'mori',
+      displayName: 'Mori',
+      stableAccountId: '88001',
+      mode: 'EXT_IDB',
+      authorityEpoch: 1,
+      activeMigrationId: null,
+      migrationPhase: 'IDLE',
+      footprintState: 'off',
+      dailyDigestEnabled: true,
+      clearEpoch: 0,
+      footprintMutationRev: 0,
+      updatedAtMs: fixedNowMs,
+    };
+    let storedPosts: StoredTimelineRecord[] = [];
+    const monthRequests: RecallRequest[] = [];
+
+    const port: RecallWorkbenchProps['port'] = {
+      partitions: async () => [
+        makePartition({
+          stableAccountId: '88001',
+          authorityEpoch: ledger.authorityEpoch,
+        }),
+      ],
+      run: async request => {
+        expect(isRecallRequest(request)).toBe(true);
+        if (request.op === 'month') {
+          monthRequests.push(request);
+        }
+        const result = runRecallCommand({
+          request,
+          ledger,
+          posts: storedPosts,
+          context: {
+            nowMs: fixedNowMs,
+            timeZone: 'Asia/Shanghai',
+            canManage: true,
+            canImport: true,
+            canNotify: true,
+            actorId: 'ext-workbench',
+            authRev: 1,
+          },
+        });
+        if (result.upserts) {
+          const byId = new Map(storedPosts.map(p => [p.postId, p]));
+          for (const u of result.upserts) byId.set(u.postId, u);
+          storedPosts = [...byId.values()];
+        }
+        if (result.state) {
+          ledger = { ...ledger, recall: result.state };
+        }
+        return result.reply;
+      },
+      grant: async () => true,
+      requestPermission: async () => false,
+    };
+
+    const { container } = await mountWorkbench(port);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="recall-partition"]')!.click();
+    });
+    await flushUi();
+
+    // Import 525 same-day posts on 2025-12-31 with strictly increasing Twitter archive timestamps (#1..#525)
+    const rawTweets = Array.from({ length: 525 }, (_, i) => {
+      const idx1 = i + 1;
+      const hh = String(Math.floor(i / 60)).padStart(2, '0');
+      const mm = String(i % 60).padStart(2, '0');
+      return {
+        tweet: {
+          id_str: String(900000 + idx1),
+          created_at: `Wed Dec 31 ${hh}:${mm}:00 +0800 2025`,
+          full_text: `同日525条压测样本 #${idx1} [SYNTH_525_${idx1}]`,
+          entities: { urls: [] },
+        },
+      };
+    });
+
+    const accountFile = new File(
+      [
+        'window.YTD.account.part0 = [{"account":{"accountId":"88001","username":"mori","accountDisplayName":"Mori"}}];',
+      ],
+      'account.js',
+      { type: 'application/javascript' },
+    );
+    const tweetsFile = new File(
+      [`window.YTD.tweets.part0 = ${JSON.stringify(rawTweets)};`],
+      'tweets.js',
+      { type: 'application/javascript' },
+    );
+
+    const fileInput = container.querySelector<HTMLInputElement>('[data-testid="recall-files"]')!;
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      value: [accountFile, tweetsFile],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flushUi();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="recall-import"]')!.click();
+    });
+    await flushUi();
+
+    // 1. Right after import finishes, Page 1 (20 items) is rendered and `seen` is ALREADY committed:
+    // immediately clicking "加载更多" MUST append Page 2 (40 items) without resetting back to Page 1!
+    expect(container.querySelectorAll('[data-testid="recall-list"] [data-post-id]')).toHaveLength(20);
+    const firstLoadMore = Array.from(container.querySelectorAll('button')).find(
+      b => b.textContent === '加载更多',
+    )!;
+    expect(firstLoadMore.disabled).toBe(false);
+    await act(async () => {
+      firstLoadMore.click();
+    });
+    await flushUi();
+    expect(container.querySelectorAll('[data-testid="recall-list"] [data-post-id]')).toHaveLength(40);
+
+    // 2. Paginate to Page 26 (520 items loaded, including item #514 `900514`, leaving Page 27 with #521..#525)
+    for (let page = 3; page <= 26; page += 1) {
+      const btn = Array.from(container.querySelectorAll('button')).find(
+        b => b.textContent === '加载更多',
+      )!;
+      await act(async () => {
+        btn.click();
+      });
+      await flushUi();
+    }
+    expect(container.querySelectorAll('[data-testid="recall-list"] [data-post-id]')).toHaveLength(520);
+
+    const scroller = container.querySelector<HTMLElement>('.xh-recall-scroll')!;
+    scroller.scrollTop = 640;
+
+    // 3. Click "查看当月" on item #514 (`900514`) -> Month View MUST load ALL 525 posts (NOT 37!)
+    const targetPostId = '900514';
+    const card514 = container.querySelector<HTMLElement>(`[data-post-id="${targetPostId}"]`)!;
+    const jumpBtn514 = Array.from(card514.querySelectorAll('button')).find(
+      b => b.textContent === '查看当月',
+    )!;
+    await act(async () => {
+      jumpBtn514.click();
+    });
+    await flushUi();
+
+    expect(monthRequests.length).toBe(11);
+    expect(monthRequests.every(r => r.postId === undefined)).toBe(true);
+    expect(container.querySelectorAll('[data-month-anchor^="post:"]')).toHaveLength(525);
+    expect(container.textContent).toContain('[SYNTH_525_1]');
+    expect(container.textContent).toContain('[SYNTH_525_514]');
+    expect(container.textContent).toContain('[SYNTH_525_525]');
+    expect(
+      container.querySelector(`[data-post-id="${targetPostId}"]`)?.getAttribute('aria-current'),
+    ).toBe('true');
+
+    // 4. Return to Recall View (`‹ 返回那年今日`) -> restores all 520 items (Pages 1..26), zero false disappeared banner,
+    // restores focus & scrollTop to #514, AND preserves `nextCursor` continuation for Page 27 (#521..#525)!
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find(b => b.textContent === '‹ 返回那年今日')!
+        .click();
+    });
+    await flushUi();
+
+    expect(container.textContent).not.toContain('这条记录已不可用');
+    expect(container.querySelectorAll('[data-testid="recall-list"] [data-post-id]')).toHaveLength(520);
+    expect(scroller.scrollTop).toBe(640);
+
+    const restoredCard514 = container.querySelector<HTMLElement>(`[data-post-id="${targetPostId}"]`)!;
+    const restoredJumpBtn514 = Array.from(restoredCard514.querySelectorAll('button')).find(
+      b => b.textContent === '查看当月',
+    )!;
+    expect(document.activeElement).toBe(restoredJumpBtn514);
+
+    // Click "加载更多" for Page 27 -> loads remaining 5 tail posts (#521..#525) cleanly!
+    const page27Btn = Array.from(container.querySelectorAll('button')).find(
+      b => b.textContent === '加载更多',
+    );
+    expect(page27Btn).toBeDefined();
+    await act(async () => {
+      page27Btn!.click();
+    });
+    await flushUi();
+
+    expect(container.querySelectorAll('[data-testid="recall-list"] [data-post-id]')).toHaveLength(525);
+    expect(container.textContent).toContain('[SYNTH_525_525]');
+    expect(
+      Array.from(container.querySelectorAll('button')).find(b => b.textContent === '加载更多'),
+    ).toBeUndefined();
   });
 });
