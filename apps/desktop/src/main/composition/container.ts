@@ -16,7 +16,10 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { desktopDataset, effectiveSelectedPartitionId, reconcileEffectivePartitionSwitch } from './library-state';
 import { testData } from './data-mode';
-import { createElectronRecallNotificationAdapter } from '../core/notifications/recall';
+import {
+  createElectronRecallNotificationAdapter,
+  extractMacLaunchNotificationToken,
+} from '../core/notifications/recall';
 import { buildTrayIcon } from '../core/tray/icon';
 import {
   isRecallRequest,
@@ -125,19 +128,37 @@ export function startDesktop() {
     onWorkbenchFocus: () => {
       if (!isQuittingApp) {
         recallController.checkClockOnWindowFocus();
+        void recallNotifications.isPermissionGranted();
       }
     },
   });
   const { coordinator } = windows;
   const shortcuts = createShortcuts(() => coordinator.summonPalette('global_shortcut', nowMs()));
 
+  let pendingLaunchNotificationToken: string | null = null;
+  const onAppReadyLaunchInfo = (_event: unknown, launchInfo: unknown) => {
+    if (!isMac || isQuittingApp) return;
+    const launchToken = extractMacLaunchNotificationToken(launchInfo);
+    if (launchToken) {
+      pendingLaunchNotificationToken = launchToken;
+    }
+  };
+  app.on('ready', onAppReadyLaunchInfo);
+
+  function dispatchNotificationClick(token: string): void {
+    if (isQuittingApp) return;
+    void recallController.handleNotificationClick(token).then(outcome => {
+      if (outcome.status !== 'select_partition') {
+        void recallNotifications.withdraw(token);
+      }
+    });
+  }
+
   const recallNotifications = createElectronRecallNotificationAdapter({
     isPackaged: app.isPackaged,
     isTestMode,
     onClick: token => {
-      if (!isQuittingApp) {
-        void recallController.handleNotificationClick(token);
-      }
+      dispatchNotificationClick(token);
     },
     onPermissionRevoked: () => {
       if (!isQuittingApp) {
@@ -205,6 +226,9 @@ export function startDesktop() {
         activeWorkbenchSection = 'recall';
       }
       coordinator.openWorkbench();
+      if (isMac) {
+        app.focus?.({ steal: true });
+      }
     },
   });
 
@@ -720,7 +744,12 @@ export function startDesktop() {
 
   const onPowerWakeup = () => {
     if (!isQuittingApp) {
-      void recallController.notifySystemWakeup();
+      void recallController.notifySystemWakeup().then(() => {
+        if (!isQuittingApp) {
+          return recallNotifications.attachDeliveredHistory?.();
+        }
+        return undefined;
+      });
     }
   };
 
@@ -736,6 +765,7 @@ export function startDesktop() {
   }, async () => {
     if (refreshTimer) clearTimeout(refreshTimer);
     isQuittingApp = true;
+    app.removeListener?.('ready', onAppReadyLaunchInfo);
     powerMonitor.removeListener('resume', onPowerWakeup);
     powerMonitor.removeListener('unlock-screen', onPowerWakeup);
     recallController.dispose();
@@ -843,6 +873,12 @@ export function startDesktop() {
 
     if (process.env.XHELPER_OPEN_WORKBENCH_ON_START !== '0') {
       coordinator.openWorkbench();
+    }
+
+    if (pendingLaunchNotificationToken && !isQuittingApp) {
+      const launchToken = pendingLaunchNotificationToken;
+      pendingLaunchNotificationToken = null;
+      dispatchNotificationClick(launchToken);
     }
   }
 }

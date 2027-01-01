@@ -15,6 +15,7 @@ import {
   createElectronRecallNotificationAdapter,
   createMockRecallNotificationAdapter,
   isValidOpaqueNotificationToken,
+  normalizeSystemPermissionStatus,
   resolveMacAppBundlePath,
   type NativeNotificationClassPort,
   type NativeNotificationConstructOptions,
@@ -60,11 +61,13 @@ class FakeNativeNotification extends EventEmitter implements NativeNotificationI
 
 function makeFakeNotificationClass(config: {
   supported?: boolean;
+  autoEmitShow?: boolean;
   failMessage?: string | null;
-  history?: readonly NativeNotificationInstancePort[];
+  history?: () => readonly NativeNotificationInstancePort[];
 }) {
   const created: FakeNativeNotification[] = [];
   const removedIds: Array<string | string[]> = [];
+  let getHistoryCalls = 0;
 
   class FakeClass extends FakeNativeNotification {
     static isSupported(): boolean {
@@ -74,17 +77,26 @@ function makeFakeNotificationClass(config: {
       removedIds.push(id);
     }
     static async getHistory(): Promise<readonly NativeNotificationInstancePort[]> {
-      return config.history ?? [];
+      getHistoryCalls += 1;
+      return config.history ? config.history() : [];
     }
     constructor(options: NativeNotificationConstructOptions) {
       super(options);
+      this.autoEmitShow = config.autoEmitShow ?? true;
       this.failMessage = config.failMessage ?? null;
       created.push(this);
     }
   }
 
   const NotificationClass: NativeNotificationClassPort = FakeClass;
-  return { NotificationClass, created, removedIds };
+  return {
+    NotificationClass,
+    created,
+    removedIds,
+    get getHistoryCalls() {
+      return getHistoryCalls;
+    },
+  };
 }
 
 function makeControlledSystemPermission(initial: SystemNotificationPermissionStatus = 'granted'): {
@@ -104,11 +116,19 @@ function makeControlledSystemPermission(initial: SystemNotificationPermissionSta
 }
 
 describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 & AC-F05-13/17/18)', () => {
-  it('validates opaque tokens and rejects partition IDs or unsafe identifiers', () => {
+  it('validates opaque tokens and normalizes unknown or provisional OS permission values fail-closed', () => {
     expect(isValidOpaqueNotificationToken('9f8c7b6a5d4e3c2b1a009988')).toBe(true);
     expect(isValidOpaqueNotificationToken('part_01mori_secret')).toBe(false);
     expect(isValidOpaqueNotificationToken('@mori_123456')).toBe(false);
     expect(isValidOpaqueNotificationToken('short')).toBe(false);
+
+    expect(normalizeSystemPermissionStatus('granted')).toBe('granted');
+    expect(normalizeSystemPermissionStatus('denied')).toBe('denied');
+    expect(normalizeSystemPermissionStatus('undetermined')).toBe('undetermined');
+    expect(normalizeSystemPermissionStatus('unsupported')).toBe('unsupported');
+    expect(normalizeSystemPermissionStatus('provisional')).toBe('unknown');
+    expect(normalizeSystemPermissionStatus('ephemeral')).toBe('unknown');
+    expect(normalizeSystemPermissionStatus(undefined)).toBe('unknown');
   });
 
   it('resolves macOS .app bundle path only for packaged app executables', () => {
@@ -147,8 +167,8 @@ describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 
     expect(created).toHaveLength(0);
   });
 
-  it('never equates runtime Notification.isSupported() or macOS code signature with OS permission when OS permission cannot be reliably queried', async () => {
-    const { NotificationClass, created } = makeFakeNotificationClass({ supported: true });
+  it('never equates runtime Notification.isSupported() or macOS code signature with OS permission, and rejects unknown or hanging permission states', async () => {
+    const { NotificationClass, created, removedIds } = makeFakeNotificationClass({ supported: true });
 
     // 1. Missing systemPermission verifier -> unsupported & closed even when formalDeliveryEnabled=true and signed
     const missingVerifier = createElectronRecallNotificationAdapter({
@@ -166,15 +186,17 @@ describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 
     await missingVerifier.syncSavedPlanState?.(true);
     expect(await missingVerifier.isPermissionGranted()).toBe(false);
 
-    // 2. systemPermission returns 'unknown' / 'unsupported' / throws -> unsupported & closed
+    // 2. systemPermission returns 'unknown' / 'unsupported' / throws / hangs past timeout -> unsupported & refuses delivery
     for (const status of ['unknown', 'unsupported'] as const) {
       const unknownOs = makeControlledSystemPermission(status);
       const adapter = createElectronRecallNotificationAdapter({
-        platform: 'win32',
+        platform: 'darwin',
         isPackaged: true,
         isTestMode: false,
         formalDeliveryEnabled: true,
+        execPath: '/Applications/X-Helper.app/Contents/MacOS/X-Helper',
         NotificationClass,
+        verifyMacCodeSignature: async () => true,
         systemPermission: unknownOs.verifier,
         onClick: () => {},
       });
@@ -182,7 +204,31 @@ describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 
       expect(await adapter.requestPermission()).toBe(false);
       await adapter.syncSavedPlanState?.(true);
       expect(await adapter.isPermissionGranted()).toBe(false);
+      expect(await adapter.deliver('tok_unknown_refused_01')).toEqual({
+        accepted: false,
+        error: 'NOTIFICATION_UNSUPPORTED',
+      });
     }
+
+    const hangingVerifier: SystemNotificationPermissionVerifier = {
+      queryPermission: () => new Promise<SystemNotificationPermissionStatus>(() => {}),
+      requestPermission: () => new Promise<SystemNotificationPermissionStatus>(() => {}),
+    };
+    const hangingAdapter = createElectronRecallNotificationAdapter({
+      platform: 'darwin',
+      isPackaged: true,
+      isTestMode: false,
+      formalDeliveryEnabled: true,
+      permissionQueryTimeoutMs: 25,
+      execPath: '/Applications/X-Helper.app/Contents/MacOS/X-Helper',
+      NotificationClass,
+      verifyMacCodeSignature: async () => true,
+      systemPermission: hangingVerifier,
+      onClick: () => {},
+    });
+    expect(await hangingAdapter.getSupportStatus()).toBe('unsupported');
+    expect(await hangingAdapter.requestPermission()).toBe(false);
+    expect((await hangingAdapter.deliver('tok_hanging_refused_01')).accepted).toBe(false);
 
     // 3. systemPermission returns 'denied' or 'undetermined' -> denied & closed
     for (const status of ['denied', 'undetermined'] as const) {
@@ -204,7 +250,7 @@ describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 
       expect(await adapter.isPermissionGranted()).toBe(false);
     }
 
-    // 4. Unpackaged macOS, ad-hoc unsigned macOS, unsupported OS, or headless Linux remain unsupported even if verifier says granted
+    // 4. Ad-hoc / unsigned macOS never calls Notification.remove or Notification.getHistory even if withdraw() is invoked
     const grantedOs = makeControlledSystemPermission('granted');
     const adhocMac = createElectronRecallNotificationAdapter({
       platform: 'darwin',
@@ -219,6 +265,8 @@ describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 
     });
     expect(await adhocMac.getSupportStatus()).toBe('unsupported');
     expect(await adhocMac.requestPermission()).toBe(false);
+    await adhocMac.withdraw('tok_adhoc_never_calls_uncenter');
+    expect(removedIds).toHaveLength(0);
 
     const headlessLinux = createElectronRecallNotificationAdapter({
       platform: 'linux',
@@ -236,19 +284,90 @@ describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 
     expect(created).toHaveLength(0);
   });
 
-  it('preserves real NotificationClass call wiring under controlled permission verifier without invoking real OS notifications, and revokes on OS denial or native failure', async () => {
+  it('evaluates live signature & live OS authorization, handles revocation via getSupportStatus/isPermissionGranted/syncSavedPlanState, and cancels in-flight deliver on dispose', async () => {
+    let signatureValid = true;
+    let revokedCount = 0;
+    const osPerm = makeControlledSystemPermission('granted');
+    const fake = makeFakeNotificationClass({ supported: true });
+
+    const adapter = createElectronRecallNotificationAdapter({
+      platform: 'darwin',
+      isPackaged: true,
+      isTestMode: false,
+      formalDeliveryEnabled: true,
+      execPath: '/Applications/X-Helper.app/Contents/MacOS/X-Helper',
+      NotificationClass: fake.NotificationClass,
+      verifyMacCodeSignature: async () => signatureValid,
+      systemPermission: osPerm.verifier,
+      onClick: () => {},
+      onPermissionRevoked: () => {
+        revokedCount += 1;
+      },
+    });
+
+    expect(await adapter.requestPermission()).toBe(true);
+    expect(await adapter.isPermissionGranted()).toBe(true);
+
+    // Transitioning OS permission to 'unknown' immediately revokes local authorization even via getSupportStatus()
+    osPerm.setStatus('unknown');
+    expect(await adapter.getSupportStatus()).toBe('unsupported');
+    expect(revokedCount).toBe(1);
+    expect(await adapter.isPermissionGranted()).toBe(false);
+    expect((await adapter.deliver('tok_after_unknown_01')).accepted).toBe(false);
+    expect(fake.created).toHaveLength(0);
+
+    // Re-granting in System Settings does NOT auto-enable without explicit requestPermission() or saved plan sync
+    osPerm.setStatus('granted');
+    expect(await adapter.isPermissionGranted()).toBe(false);
+    expect(await adapter.requestPermission()).toBe(true);
+    expect(await adapter.isPermissionGranted()).toBe(true);
+
+    // Live signature invalidation immediately revokes without stale signature cache
+    signatureValid = false;
+    expect(await adapter.isPermissionGranted()).toBe(false);
+    expect(revokedCount).toBe(2);
+    expect((await adapter.deliver('tok_invalid_sig_01')).accepted).toBe(false);
+
+    // Restore signature + saved plan on restart, then revoke while sleeping -> syncSavedPlanState(true) revokes cleanly
+    signatureValid = true;
+    await adapter.syncSavedPlanState?.(true);
+    expect(await adapter.isPermissionGranted()).toBe(true);
+    osPerm.setStatus('denied');
+    await adapter.syncSavedPlanState?.(true);
+    expect(await adapter.isPermissionGranted()).toBe(false);
+    expect(revokedCount).toBe(3);
+
+    // Disposing while deliver() is waiting for 'show' settles immediately as ADAPTER_DISPOSED
+    osPerm.setStatus('granted');
+    const slowFake = makeFakeNotificationClass({ supported: true, autoEmitShow: false });
+    const slowAdapter = createElectronRecallNotificationAdapter({
+      platform: 'darwin',
+      isPackaged: true,
+      isTestMode: false,
+      formalDeliveryEnabled: true,
+      settleShowTimeoutMs: 5000,
+      execPath: '/Applications/X-Helper.app/Contents/MacOS/X-Helper',
+      NotificationClass: slowFake.NotificationClass,
+      verifyMacCodeSignature: async () => true,
+      systemPermission: osPerm.verifier,
+      onClick: () => {},
+    });
+    expect(await slowAdapter.requestPermission()).toBe(true);
+    const inFlightDeliver = slowAdapter.deliver('tok_dispose_inflight_01');
+    await vi.waitFor(() => expect(slowFake.created).toHaveLength(1));
+    slowAdapter.dispose();
+    expect(await inFlightDeliver).toEqual({ accepted: false, error: 'ADAPTER_DISPOSED' });
+  });
+
+  it('supports same-host repeated clicks 1:1 without duplicate history listener accumulation, detaches on withdraw, and revokes on native failure', async () => {
     const clicked: string[] = [];
     let revokedCount = 0;
     const osPerm = makeControlledSystemPermission('granted');
 
-    const historyNote = new FakeNativeNotification({
-      id: 'restored_token_20270101',
-      title: RECALL_NOTIFICATION_TITLE,
-      body: RECALL_NOTIFICATION_BODY,
-    });
+    let currentHistoryItems: NativeNotificationInstancePort[] = [];
     const fake = makeFakeNotificationClass({
       supported: true,
-      history: [historyNote],
+      history: () => currentHistoryItems,
     });
 
     const adapter = createElectronRecallNotificationAdapter({
@@ -295,17 +414,43 @@ describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 
     });
     expect(JSON.stringify(sent.options)).not.toMatch(/mori|alice|202|条|@/);
 
-    // Closing notification releases handle without triggering click
-    sent.close();
-    expect(clicked).toHaveLength(0);
+    // Same-host repeated clicks on an active delivered notification fire 1:1 per user click
+    sent.emit('click');
+    sent.emit('click');
+    expect(clicked).toEqual([token, token]);
 
-    // Re-attach history forwards click and supports withdraw removal
+    // Re-attaching Notification Center history across multiple sleep/wakeups replaces old wrapper cleanly without double-firing
+    currentHistoryItems = [sent];
     await adapter.attachDeliveredHistory?.();
-    historyNote.emit('click');
-    expect(clicked).toEqual(['restored_token_20270101']);
-    await adapter.withdraw('restored_token_20270101');
-    expect(historyNote.closed).toBe(true);
-    expect(fake.removedIds).toContain('restored_token_20270101');
+    sent.emit('click');
+    expect(clicked).toEqual([token, token, token]);
+
+    const refreshedHistoryWrapper = new FakeNativeNotification({
+      id: token,
+      title: RECALL_NOTIFICATION_TITLE,
+      body: RECALL_NOTIFICATION_BODY,
+    });
+    const ignoredUnrelatedNote = new FakeNativeNotification({
+      id: 'part_01mori_unsafe',
+      title: RECALL_NOTIFICATION_TITLE,
+      body: 'ignored',
+    });
+    currentHistoryItems = [refreshedHistoryWrapper, ignoredUnrelatedNote];
+    await adapter.attachDeliveredHistory?.();
+    await adapter.attachDeliveredHistory?.();
+
+    // Old wrapper is detached; new wrapper fires click once per click
+    sent.emit('click');
+    expect(clicked).toEqual([token, token, token]);
+    refreshedHistoryWrapper.emit('click');
+    expect(clicked).toEqual([token, token, token, token]);
+
+    // Withdrawing immediately detaches click listeners and removes from Notification Center
+    await adapter.withdraw(token);
+    expect(refreshedHistoryWrapper.closed).toBe(true);
+    expect(fake.removedIds).toContain(token);
+    refreshedHistoryWrapper.emit('click');
+    expect(clicked).toEqual([token, token, token, token]);
 
     // OS-level permission revocation in System Settings immediately revokes local permission
     osPerm.setStatus('denied');
@@ -314,7 +459,7 @@ describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 
     expect((await adapter.deliver('tok_after_os_revoke_1')).accepted).toBe(false);
     expect(fake.created).toHaveLength(1);
 
-    // Native 'failed' event during show() also permanently revokes runtime permission
+    // Native 'failed' event during show() permanently revokes runtime permission once without duplicate callback spam
     const osPerm2 = makeControlledSystemPermission('granted');
     const failingFake = makeFakeNotificationClass({
       supported: true,
@@ -337,6 +482,7 @@ describe('desktop recall system notification adapter (QUALITY-AND-RELEASE §5.2 
     expect(await revokingAdapter.requestPermission()).toBe(true);
     const failedOutcome = await revokingAdapter.deliver('tok_native_denied_001');
     expect(failedOutcome.accepted).toBe(false);
+    failingFake.created[0]?.emit('failed', {}, 'duplicate native failure');
     expect(revokedCount).toBe(2);
     expect(await revokingAdapter.isPermissionGranted()).toBe(false);
   });

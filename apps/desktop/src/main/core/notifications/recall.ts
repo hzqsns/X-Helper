@@ -1,5 +1,15 @@
 import { Notification } from 'electron';
-import { execFile } from 'node:child_process';
+import {
+  defaultVerifyMacCodeSignature,
+  extractMacLaunchNotificationToken,
+  resolveMacAppBundlePath,
+} from './macos-preflight';
+
+export {
+  defaultVerifyMacCodeSignature,
+  extractMacLaunchNotificationToken,
+  resolveMacAppBundlePath,
+};
 
 export const RECALL_NOTIFICATION_TITLE = '那年今日';
 export const RECALL_NOTIFICATION_BODY = '往年的今天，你留下过记录。点开看看吧。';
@@ -25,6 +35,16 @@ export type SystemNotificationPermissionStatus =
   | 'undetermined'
   | 'unsupported'
   | 'unknown';
+
+export function normalizeSystemPermissionStatus(
+  raw: unknown,
+): SystemNotificationPermissionStatus {
+  if (raw === 'granted') return 'granted';
+  if (raw === 'denied' || raw === 'undetermined') return raw;
+  if (raw === 'unsupported') return 'unsupported';
+  // Any unrecognized or provisional/ephemeral/missing status fails closed as 'unknown'.
+  return 'unknown';
+}
 
 export interface SystemNotificationPermissionVerifier {
   /**
@@ -61,6 +81,10 @@ export interface NativeNotificationInstancePort {
   on(event: 'failed', listener: (_event: unknown, error: string) => void): this;
   once(event: 'show' | 'click' | 'close', listener: () => void): this;
   once(event: 'failed', listener: (_event: unknown, error: string) => void): this;
+  removeListener?(event: 'show' | 'click' | 'close', listener: () => void): this;
+  removeListener?(event: 'failed', listener: (_event: unknown, error: string) => void): this;
+  off?(event: 'show' | 'click' | 'close', listener: () => void): this;
+  off?(event: 'failed', listener: (_event: unknown, error: string) => void): this;
   show(): void;
   close(): void;
 }
@@ -78,33 +102,6 @@ export interface NativeNotificationClassPort {
   isSupported(): boolean;
   remove?: (id: string | string[]) => void;
   getHistory?: () => Promise<readonly NativeNotificationInstancePort[]>;
-}
-
-export function resolveMacAppBundlePath(execPath: string): string | null {
-  const normalized = execPath.replace(/\\/g, '/');
-  const marker = '.app/Contents/MacOS/';
-  const idx = normalized.indexOf(marker);
-  if (idx <= 0) return null;
-  return normalized.slice(0, idx + 4);
-}
-
-export function defaultVerifyMacCodeSignature(bundlePath: string): Promise<boolean> {
-  return new Promise(resolve => {
-    execFile('codesign', ['-dv', '--verbose=2', bundlePath], { timeout: 2500 }, (error, stdout, stderr) => {
-      if (error) {
-        resolve(false);
-        return;
-      }
-      const combined = `${stdout ?? ''}\n${stderr ?? ''}`;
-      if (/not signed at all/i.test(combined) || /Signature=adhoc/i.test(combined)) {
-        resolve(false);
-        return;
-      }
-      const hasAuthority = /^Authority=.+$/m.test(combined);
-      const hasTeam = /^TeamIdentifier=(?!not set$).+$/m.test(combined);
-      resolve(hasAuthority || hasTeam);
-    });
-  });
 }
 
 export interface CreateElectronRecallNotificationOptions {
@@ -128,10 +125,56 @@ export interface CreateElectronRecallNotificationOptions {
   readonly execPath?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly settleShowTimeoutMs?: number;
+  readonly permissionQueryTimeoutMs?: number;
   readonly NotificationClass?: NativeNotificationClassPort;
   readonly verifyMacCodeSignature?: (bundlePath: string) => Promise<boolean>;
   readonly onClick: (token: string) => void;
   readonly onPermissionRevoked?: () => void;
+}
+
+function withBoundedTimeout<T>(
+  work: () => Promise<T>,
+  timeoutMs: number,
+  fallback: T,
+): Promise<T> {
+  return new Promise<T>(resolve => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(fallback);
+    }, timeoutMs);
+    timer.unref?.();
+
+    let pending: Promise<T>;
+    try {
+      pending = work();
+    } catch {
+      clearTimeout(timer);
+      resolve(fallback);
+      return;
+    }
+
+    pending.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
+}
+
+interface BoundNotificationEntry {
+  readonly instance: NativeNotificationInstancePort;
+  detach(): void;
 }
 
 /**
@@ -140,6 +183,10 @@ export interface CreateElectronRecallNotificationOptions {
  * - Never equates `Notification.isSupported()` or code-signing with OS authorization: without a reliable
  *   `systemPermission` verifier returning `'granted'`, `explicitlyAuthorized` is NEVER set to `true` and
  *   `getSupportStatus()` reports `'unsupported'` (or `'denied'` when OS explicitly denies).
+ * - Evaluates live code signature and live OS authorization state on every eligibility check; unknown or
+ *   unverifiable states strictly refuse delivery.
+ * - Deduplicates Notification Center history re-attachment so same-host repeated clicks fire 1:1 per user click
+ *   without duplicate listener accumulation, while `withdraw()` immediately detaches listeners and removes OS items.
  * - Strictly fixed desensitized title & body with opaque random `id`; zero account, year, count, or post fields.
  * - Closing a notification never marks recall items as seen.
  */
@@ -160,15 +207,37 @@ export function createElectronRecallNotificationAdapter(
   const formalDeliveryEnabled = options.formalDeliveryEnabled === true;
   const systemPermission = options.systemPermission;
   const settleShowTimeoutMs = Math.max(20, options.settleShowTimeoutMs ?? 250);
+  const permissionQueryTimeoutMs = Math.max(20, options.permissionQueryTimeoutMs ?? 2500);
   const NotificationClass: NativeNotificationClassPort = options.NotificationClass ?? Notification;
   const verifySignature = options.verifyMacCodeSignature ?? defaultVerifyMacCodeSignature;
 
   let explicitlyAuthorized = false;
   let runtimeRevoked = false;
   let disposed = false;
-  let cachedMacSignatureOk: Promise<boolean> | null = null;
-  const activeByToken = new Map<string, NativeNotificationInstancePort>();
-  const attachedHistoryTokens = new Set<string>();
+  let inFlightMacSignatureCheck: Promise<boolean> | null = null;
+  const activeByToken = new Map<string, BoundNotificationEntry>();
+  const pendingSettleCancels = new Set<() => void>();
+
+  async function checkCurrentMacSignedBundle(): Promise<boolean> {
+    if (!options.isPackaged) return false;
+    const bundlePath = resolveMacAppBundlePath(execPath);
+    if (!bundlePath) return false;
+    if (!inFlightMacSignatureCheck) {
+      const tracked = withBoundedTimeout(
+        () => verifySignature(bundlePath),
+        permissionQueryTimeoutMs,
+        false,
+      )
+        .then(ok => ok === true)
+        .finally(() => {
+          if (inFlightMacSignatureCheck === tracked) {
+            inFlightMacSignatureCheck = null;
+          }
+        });
+      inFlightMacSignatureCheck = tracked;
+    }
+    return await inFlightMacSignatureCheck;
+  }
 
   async function hasEligibleRuntimeEnvironment(): Promise<boolean> {
     if (disposed || runtimeRevoked || !formalDeliveryEnabled || !systemPermission) {
@@ -176,18 +245,14 @@ export function createElectronRecallNotificationAdapter(
     }
     let supported: boolean;
     try {
-      supported = NotificationClass.isSupported();
+      supported = NotificationClass.isSupported() === true;
     } catch {
       return false;
     }
     if (!supported) return false;
 
     if (platform === 'darwin') {
-      if (!options.isPackaged) return false;
-      const bundlePath = resolveMacAppBundlePath(execPath);
-      if (!bundlePath) return false;
-      cachedMacSignatureOk ??= verifySignature(bundlePath).catch(() => false);
-      return await cachedMacSignatureOk;
+      return await checkCurrentMacSignedBundle();
     }
 
     if (platform === 'linux') {
@@ -201,39 +266,88 @@ export function createElectronRecallNotificationAdapter(
     if (!(await hasEligibleRuntimeEnvironment()) || !systemPermission) {
       return 'unsupported';
     }
-    try {
-      return await systemPermission.queryPermission();
-    } catch {
-      return 'unknown';
-    }
+    const raw = await withBoundedTimeout<unknown>(
+      () => systemPermission.queryPermission(),
+      permissionQueryTimeoutMs,
+      'unknown',
+    );
+    return normalizeSystemPermissionStatus(raw);
   }
 
   function revokeLocalAuthorization(notifyHost: boolean): void {
     const wasAuthorized = explicitlyAuthorized;
     explicitlyAuthorized = false;
-    if (notifyHost && wasAuthorized) {
+    if (notifyHost && wasAuthorized && !disposed) {
       options.onPermissionRevoked?.();
     }
   }
 
+  function detachTokenEntry(token: string): BoundNotificationEntry | undefined {
+    const existing = activeByToken.get(token);
+    if (existing) {
+      activeByToken.delete(token);
+      existing.detach();
+    }
+    return existing;
+  }
+
   function bindClickAndClose(token: string, instance: NativeNotificationInstancePort): void {
-    instance.on('click', () => {
-      if (disposed) return;
-      options.onClick(token);
-    });
-    instance.on('close', () => {
-      // Closing an OS notification MUST NOT mark recall as seen; only release in-memory handle.
-      if (activeByToken.get(token) === instance) {
-        activeByToken.delete(token);
+    const existing = activeByToken.get(token);
+    if (existing) {
+      if (existing.instance === instance) {
+        return;
       }
-    });
+      existing.detach();
+      activeByToken.delete(token);
+    }
+
+    let detached = false;
+    const onClick = () => {
+      if (detached || disposed) return;
+      options.onClick(token);
+    };
+    const onClose = () => {
+      if (detached) return;
+      // Closing an OS notification MUST NOT mark recall as seen; only release in-memory handle.
+      const cur = activeByToken.get(token);
+      if (cur && cur.instance === instance) {
+        activeByToken.delete(token);
+        cur.detach();
+      }
+    };
+
+    const detach = () => {
+      if (detached) return;
+      detached = true;
+      try {
+        if (typeof instance.removeListener === 'function') {
+          instance.removeListener('click', onClick);
+          instance.removeListener('close', onClose);
+        } else if (typeof instance.off === 'function') {
+          instance.off('click', onClick);
+          instance.off('close', onClose);
+        }
+      } catch {
+        /* ignore native listener detachment errors */
+      }
+    };
+
+    instance.on('click', onClick);
+    instance.on('close', onClose);
+    activeByToken.set(token, { instance, detach });
   }
 
   return {
     async getSupportStatus(): Promise<DesktopNotificationSupportStatus> {
       if (disposed) return 'unsupported';
-      if (runtimeRevoked) return 'denied';
+      if (runtimeRevoked) {
+        revokeLocalAuthorization(true);
+        return 'denied';
+      }
       const osStatus = await queryReliableOsPermission();
+      if (osStatus !== 'granted') {
+        revokeLocalAuthorization(true);
+      }
       if (osStatus === 'granted') {
         return explicitlyAuthorized ? 'granted' : 'denied';
       }
@@ -262,18 +376,18 @@ export function createElectronRecallNotificationAdapter(
         explicitlyAuthorized = false;
         return false;
       }
-      let requestedStatus: SystemNotificationPermissionStatus;
-      try {
-        requestedStatus = await systemPermission.requestPermission();
-      } catch {
-        requestedStatus = 'unknown';
-      }
+      const rawRequested = await withBoundedTimeout<unknown>(
+        () => systemPermission.requestPermission(),
+        permissionQueryTimeoutMs,
+        'unknown',
+      );
+      const requestedStatus = normalizeSystemPermissionStatus(rawRequested);
       if (requestedStatus !== 'granted') {
         explicitlyAuthorized = false;
         return false;
       }
       const verifiedStatus = await queryReliableOsPermission();
-      if (verifiedStatus !== 'granted') {
+      if (verifiedStatus !== 'granted' || disposed || runtimeRevoked) {
         explicitlyAuthorized = false;
         return false;
       }
@@ -282,12 +396,16 @@ export function createElectronRecallNotificationAdapter(
     },
 
     async syncSavedPlanState(hasEnabledHostPlan: boolean): Promise<void> {
-      if (disposed || !hasEnabledHostPlan) {
+      if (disposed || runtimeRevoked || !hasEnabledHostPlan) {
         explicitlyAuthorized = false;
         return;
       }
       const osStatus = await queryReliableOsPermission();
-      explicitlyAuthorized = osStatus === 'granted' && !runtimeRevoked;
+      if (osStatus !== 'granted') {
+        revokeLocalAuthorization(true);
+        return;
+      }
+      explicitlyAuthorized = !disposed && !runtimeRevoked;
     },
 
     async attachDeliveredHistory(): Promise<void> {
@@ -296,15 +414,18 @@ export function createElectronRecallNotificationAdapter(
       }
       if (!(await this.isPermissionGranted())) return;
       try {
-        const delivered = await NotificationClass.getHistory();
+        const delivered = await withBoundedTimeout(
+          () => NotificationClass.getHistory!(),
+          permissionQueryTimeoutMs,
+          [] as readonly NativeNotificationInstancePort[],
+        );
+        if (disposed) return;
         for (const item of delivered) {
           if (
+            item &&
             item.title === RECALL_NOTIFICATION_TITLE &&
-            isValidOpaqueNotificationToken(item.id) &&
-            !attachedHistoryTokens.has(item.id)
+            isValidOpaqueNotificationToken(item.id)
           ) {
-            attachedHistoryTokens.add(item.id);
-            activeByToken.set(item.id, item);
             bindClickAndClose(item.id, item);
           }
         }
@@ -344,65 +465,62 @@ export function createElectronRecallNotificationAdapter(
         };
       }
 
-      activeByToken.set(token, instance);
       bindClickAndClose(token, instance);
 
       return await new Promise<DesktopNotificationDeliverResult>(resolve => {
         let settled = false;
-        const timer = setTimeout(() => {
+        const finish = (result: DesktopNotificationDeliverResult) => {
           if (settled) return;
           settled = true;
-          resolve({ accepted: true });
+          clearTimeout(timer);
+          pendingSettleCancels.delete(cancelOnDispose);
+          resolve(result);
+        };
+        const cancelOnDispose = () => {
+          finish({ accepted: false, error: 'ADAPTER_DISPOSED' });
+        };
+        pendingSettleCancels.add(cancelOnDispose);
+
+        const timer = setTimeout(() => {
+          finish({ accepted: true });
         }, settleShowTimeoutMs);
         timer.unref?.();
 
         instance.once('show', () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve({ accepted: true });
+          finish({ accepted: true });
         });
 
         instance.on('failed', (_event: unknown, errorMessage: string) => {
-          if (activeByToken.get(token) === instance) {
-            activeByToken.delete(token);
+          if (activeByToken.get(token)?.instance === instance) {
+            detachTokenEntry(token);
           }
           runtimeRevoked = true;
-          explicitlyAuthorized = false;
-          options.onPermissionRevoked?.();
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            resolve({ accepted: false, error: errorMessage || 'NOTIFICATION_FAILED' });
-          }
+          revokeLocalAuthorization(true);
+          finish({ accepted: false, error: errorMessage || 'NOTIFICATION_FAILED' });
         });
 
         try {
           instance.show();
         } catch (err) {
-          clearTimeout(timer);
-          activeByToken.delete(token);
-          runtimeRevoked = true;
-          explicitlyAuthorized = false;
-          options.onPermissionRevoked?.();
-          if (!settled) {
-            settled = true;
-            resolve({
-              accepted: false,
-              error: err instanceof Error ? err.message : 'NOTIFICATION_SHOW_FAILED',
-            });
+          if (activeByToken.get(token)?.instance === instance) {
+            detachTokenEntry(token);
           }
+          runtimeRevoked = true;
+          revokeLocalAuthorization(true);
+          finish({
+            accepted: false,
+            error: err instanceof Error ? err.message : 'NOTIFICATION_SHOW_FAILED',
+          });
         }
       });
     },
 
     async withdraw(token: string): Promise<void> {
       if (!isValidOpaqueNotificationToken(token)) return;
-      const live = activeByToken.get(token);
-      activeByToken.delete(token);
-      if (live) {
+      const liveEntry = detachTokenEntry(token);
+      if (liveEntry) {
         try {
-          live.close();
+          liveEntry.instance.close();
         } catch {
           /* ignore already closed notification */
         }
@@ -411,8 +529,7 @@ export function createElectronRecallNotificationAdapter(
         !disposed &&
         platform === 'darwin' &&
         typeof NotificationClass.remove === 'function' &&
-        options.isPackaged &&
-        resolveMacAppBundlePath(execPath) !== null
+        (await checkCurrentMacSignedBundle())
       ) {
         try {
           NotificationClass.remove(token);
@@ -425,8 +542,14 @@ export function createElectronRecallNotificationAdapter(
     dispose(): void {
       disposed = true;
       explicitlyAuthorized = false;
+      for (const cancel of [...pendingSettleCancels]) {
+        cancel();
+      }
+      pendingSettleCancels.clear();
+      for (const entry of activeByToken.values()) {
+        entry.detach();
+      }
       activeByToken.clear();
-      attachedHistoryTokens.clear();
     },
   };
 }
