@@ -113,6 +113,14 @@ export function validPatchPersonalMessage(value: unknown): value is PatchPersona
   return true;
 }
 
+declare const __XH_LOCAL_HISTORY__: boolean;
+declare const __XH_TEST__: boolean;
+
+// Daily history in a regular WXT build starts paused. Synthetic fixtures
+// retain their independent storage namespace and explicit test switch.
+export const localHistoryBuild = typeof __XH_LOCAL_HISTORY__ !== 'undefined' && __XH_LOCAL_HISTORY__;
+export const localHistoryAvailable = localHistoryBuild || (typeof __XH_TEST__ !== 'undefined' && __XH_TEST__);
+
 export const actions = [
   'list',
   'create',
@@ -124,6 +132,11 @@ export const actions = [
   'search',
   'save',
   'markRead',
+  'markUnread',
+  'archive',
+  'deleteBookmark',
+  'restoreBookmark',
+  'createVerified',
   'reconcile',
   'media',
   'cancelMigration',
@@ -150,6 +163,14 @@ export interface ForwardMigrationPreview {
   inFlight: boolean;
 }
 
+export type BookmarkEdit = 'markRead' | 'markUnread' | 'archive' | 'deleteBookmark';
+export type ReadingAction = BookmarkEdit | 'restoreBookmark' | 'createVerified';
+
+export function isReadingAction(action: LibraryRequest['action']): action is ReadingAction {
+  return action === 'markRead' || action === 'markUnread' || action === 'archive' ||
+    action === 'deleteBookmark' || action === 'restoreBookmark' || action === 'createVerified';
+}
+
 export type LibraryRequest = {
   type: 'library';
   viewer: string;
@@ -160,23 +181,36 @@ export type LibraryRequest = {
   confirmMigration?: boolean;
   sourceTabId?: number;
 } & (
-  | { action: Exclude<typeof actions[number], 'markRead'> }
+  | { action: Exclude<typeof actions[number], ReadingAction> }
+  | { action: 'createVerified'; sourceTabId: number }
   | {
-      action: 'markRead';
+      action: 'restoreBookmark';
+      sourceTabId: number;
+      partitionId: string;
+      authorityEpoch: number;
+      postId: string;
+      deletedSaveId: string;
+    }
+  | {
+      action: BookmarkEdit;
       sourceTabId: number;
       partitionId: string;
       authorityEpoch: number;
       postId: string;
       saveId: string;
-      expectedStatus: 'unread' | 'archived';
+      expectedStatus: 'unread' | 'read' | 'archived';
     }
 );
 export interface LibraryReply {
+  code?: 'STALE_CONTEXT' | 'CORE_UNAVAILABLE';
   ok: boolean;
   message: string;
   createdPartitionId?: string;
+  requiresExplicitSelection?: boolean;
   saveOutcome?: LibrarySaveOutcome;
+  dailyDigest?: NonNullable<LibraryReply['items']>;
   savedPostId?: string;
+  restoreTarget?: { postId: string; deletedSaveId: string; authorityEpoch: number };
   reconciledPostId?: string;
   requiresMigrationConfirm?: boolean;
   requiresRecallGrant?: boolean;
@@ -189,6 +223,7 @@ export interface LibraryReply {
     partitionId: string;
     displayHandle: string;
     mode: string;
+    verified?: boolean;
     paired?: boolean;
     pendingMedia?: number;
     failedMedia?: string[];
@@ -196,6 +231,7 @@ export interface LibraryReply {
   }[];
   items?: {
     text: string;
+    isExcerpt?: boolean;
     postId: string;
     saveId?: string;
     read: boolean;
@@ -210,20 +246,32 @@ export function isValidOptionalTabId(value: unknown): value is number | undefine
   return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
 }
 
-const MARK_READ_KEYS = new Set([
+const EDIT_KEYS = new Set([
   'type', 'action', 'viewer', 'sourceTabId', 'partitionId', 'authorityEpoch', 'postId', 'saveId', 'expectedStatus',
 ]);
+const RESTORE_KEYS = new Set([
+  'type', 'action', 'viewer', 'sourceTabId', 'partitionId', 'authorityEpoch', 'postId', 'deletedSaveId',
+]);
+const VERIFIED_KEYS = new Set(['type', 'action', 'viewer', 'sourceTabId']);
+const validGeneration = (v: unknown) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v);
 
 export function validLibraryMessage(value: unknown): value is LibraryRequest {
   if (!value || typeof value !== 'object') return false;
   const p = value as Partial<LibraryRequest>;
-  if (p.action === 'markRead') {
-    return hasOnlyAllowedPlainKeys(value, MARK_READ_KEYS) &&
-      p.type === 'library' && typeof p.viewer === 'string' && /^[a-z0-9_]{1,15}$/.test(p.viewer) &&
-      p.sourceTabId !== undefined && isValidOptionalTabId(p.sourceTabId) &&
-      isValidPartitionId(p.partitionId) && isPositiveSafeInteger(p.authorityEpoch) &&
-      (p.expectedStatus === 'unread' || p.expectedStatus === 'archived') &&
-      isValidPostId(p.postId) && typeof p.saveId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(p.saveId);
+  if (p.action === 'markRead' || p.action === 'markUnread' || p.action === 'archive' ||
+      p.action === 'deleteBookmark' || p.action === 'restoreBookmark' || p.action === 'createVerified') {
+    if (p.type !== 'library' || typeof p.viewer !== 'string' || !/^[a-z0-9_]{1,15}$/.test(p.viewer) ||
+        p.sourceTabId === undefined || !isValidOptionalTabId(p.sourceTabId)) return false;
+    if (p.action === 'createVerified') return hasOnlyAllowedPlainKeys(value, VERIFIED_KEYS);
+    if (!('authorityEpoch' in p) || !isValidPartitionId(p.partitionId) || !isPositiveSafeInteger(p.authorityEpoch) ||
+        !isValidPostId(p.postId)) return false;
+    if (p.action === 'restoreBookmark') {
+      return hasOnlyAllowedPlainKeys(value, RESTORE_KEYS) && validGeneration(p.deletedSaveId);
+    }
+    return 'saveId' in p && hasOnlyAllowedPlainKeys(value, EDIT_KEYS) && validGeneration(p.saveId) &&
+      ((p.expectedStatus === 'unread' && p.action !== 'markUnread') ||
+       (p.expectedStatus === 'archived' && p.action !== 'archive') ||
+       (p.expectedStatus === 'read' && p.action !== 'markRead'));
   }
   return p.type === 'library' && typeof p.viewer === 'string' && p.viewer.length <= 15 &&
     !!p.action && actions.includes(p.action) &&
@@ -451,6 +499,7 @@ export type InsightsBookmarkRatesReply =
       readonly ok: true;
       readonly querySeq: number;
       readonly authorityEpoch: number;
+      readonly historyEligible?: boolean;
       readonly summary: InsightsFixed30DaySummaryPayload;
     }
   | {

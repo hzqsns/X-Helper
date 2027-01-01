@@ -16,14 +16,18 @@ import {
 import { handleOf } from '@xh/domain';
 import {
   isValidPartitionId,
+  isValidRecallAccountId,
   type RecallContext,
+  type StorageResult,
   type RecallHostState,
   type RecallReply,
   type RecallRequest,
 } from '@xh/contracts';
 import {
   actions,
+  isReadingAction,
   validLibraryMessage,
+  validInsightsHistoryMessage,
   validLibraryWatchMessage,
   type InsightsLocalInvalidationEvent,
   type LibraryRequest,
@@ -38,7 +42,7 @@ import { binding } from '../core/storage/bindings';
 import { createIndexedDbExtensionBackend, isInsightsHistoryAcceptanceEnabled } from '../core/storage/idb-backend';
 import { checkLedgerAndViewerGate } from '../core/storage/insights-history';
 import { getIdbRecallHost, runIdbRecall } from '../core/storage/recall';
-import { createExtensionIdbProvider, type ExtensionDbBackend } from '../core/storage/repositories';
+import { confirmVerifiedLibrary, createExtensionIdbProvider, type ExtensionDbBackend } from '../core/storage/repositories';
 import { createSharedCoreRpcClient } from '../core/native-messaging/core-rpc-client';
 import { connectNative } from '../core/native-messaging/port';
 import { activePost, activeTab, verifiedInsightsAccountId } from '../core/active-tab';
@@ -50,7 +54,8 @@ import {
 } from '../core/recall-delivery';
 import type { DownloadCache, SharedCoreRpcClient } from '../core/ports';
 
-const failure = (message: string): LibraryReply => ({ ok: false, message });
+const failure = (message: string, code?: LibraryReply['code']): LibraryReply =>
+  ({ ok: false, message, ...(code ? { code } : {}) });
 const unavailable = '桌面服务已退出，本机未保存。启动 X-Helper 后可重试';
 
 export interface AssembleLibraryDeps {
@@ -223,7 +228,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   }
   const verifyOwner = deps.verifyInsightsOwner ?? verifiedInsightsAccountId;
   const historyEnabled = isInsightsHistoryAcceptanceEnabled({ acceptanceEnabled: deps.insightsHistoryExperimentEnabled });
-  const insights = createExtensionInsightsService({
+  const service = createExtensionInsightsService({
     verifyOwner,
     backend,
     activeTabFn,
@@ -297,6 +302,17 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   });
   const router = createRouter();
   const busy = new Set<string>();
+  const insights: ExtensionInsightsService = {
+    ...service,
+    async runHistory(input) {
+      if (!validInsightsHistoryMessage(input) || input.command.op === 'read') return service.runHistory(input);
+      // Do not let a save started while paused count after opt-in or repopulate a just-cleared window.
+      const key = input.command.partitionId;
+      if (busy.has(key)) return { ok: false, code: 'UNAVAILABLE' };
+      busy.add(key);
+      try { return await service.runHistory(input); } finally { busy.delete(key); }
+    },
+  };
   const sendRefCard = createExtensionRefCardSender({
     extIdb,
     sharedRpc,
@@ -307,18 +323,47 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   async function perform(input: LibraryRequest): Promise<LibraryReply> {
     const { action, viewer, partitionId } = input;
     if (!actions.includes(action) || !viewer || viewer !== handleOf(viewer)) return failure('请求无效');
-    if (action === 'markRead' && (!historyEnabled || !validLibraryMessage(input))) return failure('请求无效');
+    if (isReadingAction(action) && (!historyEnabled || !validLibraryMessage(input))) return failure('请求无效');
     const sourceTab = await activeTabFn(viewer, input.sourceTabId);
-    if (action === 'create' || action === 'list') {
+    if (action === 'create' || action === 'createVerified' || action === 'list') {
       let createdPartitionId: string | undefined;
+      let reverified = false;
       if (action === 'create') {
         createdPartitionId = createPartitionId();
-        await router.ensurePartition({
-          partitionId: createdPartitionId,
-          displayHandle: viewer,
-        });
+        await router.ensurePartition({ partitionId: createdPartitionId, displayHandle: viewer });
+      } else if (action === 'createVerified') {
+        const owner = await verifyOwner(viewer, sourceTab);
+        if (sourceTab !== input.sourceTabId || !owner || !isValidRecallAccountId(owner)) {
+          return failure('未能核实账号，请检查 X 登录状态。仍可使用普通本机资料库。');
+        }
+        const partitions = await extIdb.listPartitions();
+        const existing = partitions.filter(row => row.stableAccountId === owner || row.recall?.ownerAccountId === owner);
+        const original = existing[0];
+        if (existing.length > 1 || (original?.stableAccountId === owner && original.displayHandle === viewer)) {
+          return failure('此账号已有绑定的资料库，请选择原资料库。');
+        }
+        if (await activeTabFn(viewer, sourceTab) !== sourceTab || await verifyOwner(viewer, sourceTab) !== owner) {
+          return failure('账号已变化，请重新打开工作台');
+        }
+        const target = original?.partitionId ?? createPartitionId();
+        if (busy.has(target)) return failure('资料库正在处理上一项操作，请稍后重试');
+        busy.add(target);
+        try {
+          if (!await confirmVerifiedLibrary(backend, owner, viewer, target, original, now())) {
+            return failure('资料库已变化或正在迁移，请稍后重试');
+          }
+          createdPartitionId = target;
+          reverified = !!original;
+        } finally { busy.delete(target); }
       }
-      const partitions = (await extIdb.listPartitions()).filter(p => p.displayHandle === viewer);
+      const candidates = (await extIdb.listPartitions()).filter(p => p.displayHandle === viewer);
+      const owner = candidates.some(p => p.stableAccountId != null || p.recall?.ownerAccountId)
+        ? await verifyOwner(viewer, sourceTab) : null;
+      const partitions = candidates.filter(p => {
+        const expected = p.stableAccountId ?? p.recall?.ownerAccountId;
+        return expected == null || (owner && isValidRecallAccountId(owner) && expected === owner &&
+          (!p.recall?.ownerAccountId || p.recall.ownerAccountId === owner));
+      });
       const status = await Promise.all(partitions.map(async ledger => {
         const { partitionId, displayHandle, mode } = ledger;
         const link = await bindingStore(partitionId);
@@ -331,51 +376,105 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
           displayHandle,
           mode,
           paired: Boolean(link),
+          ...(ledger.stableAccountId ? { verified: true } : {}),
           pendingMedia: link?.media?.queue.length ?? 0,
           failedMedia: link?.media?.failed?.map(item => item.postId),
           canCancel: ledger.migrationPhase === 'FWD_COPY_VERIFY',
         };
       }));
+      if (owner && await verifyOwner(viewer, sourceTab) !== owner) {
+        return failure('账号已变化，请重新打开工作台', 'STALE_CONTEXT');
+      }
       return {
         ok: true,
         ...(createdPartitionId ? { createdPartitionId } : {}),
-        message: createdPartitionId ? '已创建新的账号资料库' : '请选择本次操作的账号分区',
+        message: !partitions.length && candidates.length ? '请先核实 X 账号后再选择资料库' :
+          reverified ? '已重新核实原资料库' : createdPartitionId ? '已创建新的账号资料库' : '请选择本次操作的账号分区',
         partitions: status,
+        ...(partitions.length < candidates.length ? { requiresExplicitSelection: true } : {}),
       };
     }
     if (!isValidPartitionId(partitionId)) return failure('请先选择分区');
     const ledger = await extIdb.getAuthorityState(partitionId);
-    if (!ledger || ledger.displayHandle !== viewer) return failure('账号已变更，请重新打开面板');
-    if (action === 'markRead') {
-      if (ledger.mode !== 'EXT_IDB') return failure('仅可在浏览器本机资料库标为已读');
-      if (ledger.migrationPhase !== 'IDLE') return failure('正在迁移本机资料，写入已临时冻结，请稍后重试');
+    if (!ledger || ledger.displayHandle !== viewer) return failure('账号已变更，请重新打开面板', 'STALE_CONTEXT');
+    const boundOwner = ledger.stableAccountId;
+    const knownOwner = boundOwner ?? ledger.recall?.ownerAccountId;
+    const stale = failure('无法核实当前账号，请重新打开工作台', 'STALE_CONTEXT');
+    const matchesOwner = async () => !!knownOwner && isValidRecallAccountId(knownOwner) &&
+      (!ledger.recall?.ownerAccountId || ledger.recall.ownerAccountId === knownOwner) &&
+      await verifyOwner(viewer, sourceTab) === knownOwner;
+    if (action === 'markRead' || action === 'markUnread' || action === 'archive' ||
+        action === 'deleteBookmark' || action === 'restoreBookmark') {
+      if (ledger.migrationPhase !== 'IDLE') return failure('正在迁移资料，写入已临时冻结，请稍后重试');
       if (ledger.authorityEpoch !== input.authorityEpoch) return failure('资料库已切换，请重新搜索核对');
-      const stale = failure('无法核实当前账号，请重新打开工作台');
-      if (sourceTab !== input.sourceTabId || !ledger.stableAccountId) return stale;
-      const verifiedAccountId = await verifyOwner(viewer, sourceTab);
-      if (!verifiedAccountId ||
-          checkLedgerAndViewerGate(ledger, partitionId, input.authorityEpoch, viewer, verifiedAccountId) ||
-          await activeTabFn(viewer, sourceTab) !== sourceTab ||
-          await verifyOwner(viewer, sourceTab) !== verifiedAccountId) return stale;
-
-      // This acceptance-only action must never follow a changing route into Shared Core.
-      // IDB verifies the live ledger, generation and the state displayed at click time together.
+      if (!boundOwner || sourceTab !== input.sourceTabId || !await matchesOwner()) return stale;
+      const shared = ledger.mode === 'SHARED_SQLITE';
+      const sharedLink = shared ? await bindingStore(partitionId) : undefined;
+      if (shared && (!sharedLink || sharedLink.token.partitionId !== partitionId ||
+          sharedLink.pendingMutation || sharedLink.migration)) return failure('请先核对共享资料库授权与上次操作');
+      const post = action === 'restoreBookmark' ? await activePostFn(viewer, sourceTab, input.postId) : undefined;
+      if (await activeTabFn(viewer, sourceTab) !== sourceTab || !await matchesOwner()) return stale;
       const local = createExtensionIdbProvider(backend, {
-        verifiedAccountId, timeZone, markRead: { viewer, expectedStatus: input.expectedStatus },
+        verifiedAccountId: boundOwner, verifiedViewer: viewer, timeZone,
       });
       const nowMs = now();
-      const out = await local.bookmarkUpdateState({
-        partitionId, authorityEpoch: input.authorityEpoch, postId: input.postId, saveId: input.saveId,
-        status: 'read', mutationId: createMutationId(), requestCreatedAtMs: nowMs, nowMs,
-      });
-      if (!out.ok) return failure(out.error);
-      if (out.superseded || out.status !== 'read') return failure('收藏状态已变化，请重新搜索核对');
-      notifyInsightsWatchers();
-      if (await verifyOwner(viewer, sourceTab) !== verifiedAccountId) {
-        return failure('账号已变化，请重新打开工作台核对已读状态');
+      const request = { partitionId, authorityEpoch: input.authorityEpoch, mutationId: createMutationId() };
+      // Keep the selected authority fixed. Persist the exact ID before sending a shared
+      // write so a worker restart, lost reply or grant rotation can be reconciled read-only.
+      const commit = async <T extends object>(send: () => Promise<StorageResult<T>>) => {
+        if (sharedLink) {
+          sharedLink.pendingMutation = request.mutationId;
+          await bindingStore(partitionId, sharedLink);
+        }
+        const result = await send();
+        if (sharedLink && (result.ok || result.code !== 'TIMEOUT_UNCONFIRMED')) {
+          delete sharedLink.pendingMutation;
+          await bindingStore(partitionId, sharedLink);
+        }
+        return result;
+      };
+      const failed = (res: { code: string; error: string }) =>
+        failure(res.code === 'TIMEOUT_UNCONFIRMED' ? '收藏状态待核对，请在配对设置中核对上次操作' :
+          res.code === 'CORE_UNAVAILABLE' ? '桌面服务已退出，未修改收藏状态' : res.error);
+      let message: string;
+      if (action === 'restoreBookmark') {
+        if (!post || post.postId !== input.postId) return failure('原帖已变化，请重新打开后再试');
+        const mutation = { ...request, post, trigger: 'manual', nowMs, requestCreatedAtMs: nowMs,
+          clearTombstone: true, deletedSaveId: input.deletedSaveId } as const;
+        const out = await commit(() => sharedLink ? sharedRpc.bookmarkUpsert(sharedLink.token, mutation)
+          : local.bookmarkUpsert(mutation));
+        if (!out.ok) return failed(out);
+        if (out.superseded || !out.saveId || out.postId !== input.postId || out.saveId === input.deletedSaveId) {
+          return failure('收藏已变化，请重新搜索核对');
+        }
+        message = '已重新保存到本机';
+      } else if (action === 'deleteBookmark') {
+        const mutation = { ...request, postId: input.postId, saveId: input.saveId,
+          expectedStatus: input.expectedStatus, nowMs };
+        const out = await commit(() => sharedLink ? sharedRpc.bookmarkDelete(sharedLink.token, mutation)
+          : local.bookmarkDelete(mutation));
+        if (!out.ok) return failed(out);
+        if (out.superseded || out.postId !== input.postId || out.deletedSaveId !== input.saveId) {
+          return failure('收藏已变化，请重新搜索核对');
+        }
+        message = '已删除本机收藏，X 上的书签不受影响';
+      } else {
+        const status = action === 'markRead' ? 'read' : action === 'markUnread' ? 'unread' : 'archived';
+        const mutation = { ...request, postId: input.postId, saveId: input.saveId,
+          expectedStatus: input.expectedStatus, status, requestCreatedAtMs: nowMs, nowMs } as const;
+        const out = await commit(() => sharedLink ? sharedRpc.bookmarkUpdateState(sharedLink.token, mutation)
+          : local.bookmarkUpdateState(mutation));
+        if (!out.ok) return failed(out);
+        if (out.superseded || out.status !== status || out.saveId !== input.saveId || out.postId !== input.postId) {
+          return failure('收藏状态已变化，请重新搜索核对');
+        }
+        message = status === 'read' ? '已标为已读' : status === 'unread' ? '已恢复未读' : '已归档';
       }
-      return { ok: true, message: '已标为已读' };
+      notifyInsightsWatchers();
+      if (!await matchesOwner()) return failure('账号已变化，请重新打开工作台核对收藏状态');
+      return { ok: true, message };
     }
+    if (knownOwner != null && !await matchesOwner()) return stale;
     const linked = await bindingStore(partitionId);
     if (linked) {
       router.setPairingAuth(linked.token);
@@ -418,19 +517,20 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         message: '已在桌面确认「那年今日」回顾管理权限',
       };
     }
-    if (linked?.media?.queue.length && ['pair', 'reverse', 'migrate', 'previewMigrate'].includes(action)) {
+    if (linked?.media?.queue.length && ['reverse', 'migrate', 'previewMigrate'].includes(action)) {
       return failure('请先完成归档媒体迁移');
     }
     if (action === 'pair') {
-      if (linked?.migration || linked?.pendingMutation) return failure('请先核对未完成的操作');
+      if (linked?.migration || (linked && linked.token.partitionId !== partitionId)) return failure('请先核对未完成的操作');
       const recallCheck = await recall.reconcilePendingSharedRecall(partitionId);
       if (!recallCheck.ok) return failure(recallCheck.error);
       const out = await router.pairWithSharedCore({ profileLabel: input.profileLabel?.trim() ?? '',
+        ...(knownOwner ? { incomingStableAccountId: knownOwner, confirmVerifiedRename: true } : {}),
         incomingHandle: viewer, requestedPartitionId: partitionId });
       if (!out.ok || out.token.partitionId !== partitionId) return failure('未获授权，请检查本机 Host、桌面确认和账号分区');
       await bindingStore(partitionId, { ...linked, token: out.token });
       notifyRecallChanged();
-      return { ok: true, message: '已配对，存储位置保持不变' };
+      return { ok: true, message: linked?.pendingMutation ? '已重新配对，请核对上次操作' : '已配对，存储位置保持不变' };
     }
     if (action === 'previewMigrate') {
       if (linked?.pendingMutation) return failure('请先核对未完成的保存请求');
@@ -544,44 +644,73 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         query: input.query?.slice(0, 1024) ?? '',
         scope: 'bookmarks',
       });
-      if (!out.ok) return failure('本地数据服务暂时不可读，无法执行检索');
-      let allowMarkRead = false;
-      if (historyEnabled && ledger.mode === 'EXT_IDB' && ledger.stableAccountId) {
+      if (!out.ok) {
+        if (knownOwner && !await matchesOwner()) return stale;
+        return out.code === 'CORE_UNAVAILABLE'
+          ? failure('本地数据服务暂时不可读，无法执行检索', 'CORE_UNAVAILABLE')
+          : failure('请核对当前账号和资料库授权', 'STALE_CONTEXT');
+      }
+      let canManage = false;
+      if (knownOwner && !boundOwner && !await matchesOwner()) return stale;
+      if (ledger.stableAccountId) {
         const owner = await verifyOwner(viewer, sourceTab);
         const current = await extIdb.getAuthorityState(partitionId);
         const gate = checkLedgerAndViewerGate(current, partitionId, out.sourceEpochSnapshot.authorityEpoch,
           viewer, owner ?? undefined);
-        if (owner !== ledger.stableAccountId || (gate && gate !== 'MIGRATION_FROZEN')) {
-          return failure('无法核实当前账号或资料库，请重新打开工作台');
+        const shared = ledger.mode === 'SHARED_SQLITE' && gate === 'SHARED_DESKTOP_ONLY' &&
+          current?.mode === ledger.mode && current.authorityEpoch === out.sourceEpochSnapshot.authorityEpoch;
+        if (owner !== ledger.stableAccountId || (gate && gate !== 'MIGRATION_FROZEN' && !shared)) {
+          return failure('无法核实当前账号或资料库，请重新打开工作台', 'STALE_CONTEXT');
         }
-        allowMarkRead = !gate && sourceTab === input.sourceTabId;
+        canManage = historyEnabled && (!gate || shared) && sourceTab === input.sourceTabId;
       }
-      const bookmarkItems = out.items.filter(row => row.memoryBadges.bookmarkStatus !== undefined);
+      if (out.partitionId !== partitionId) return failure('资料库已变化，请重新搜索');
+      const bookmarkItems = out.items.filter(row =>
+        row.partitionId === partitionId && row.memoryBadges.bookmarkStatus !== undefined);
+      const present = (row: typeof out.items[number]) => ({
+        text: row.text,
+        isExcerpt: row.isExcerpt,
+        postId: row.postId,
+        ...(canManage ? { saveId: row.saveId } : {}),
+        read: row.memoryBadges.bookmarkStatus === 'read',
+        bookmarkStatus: row.memoryBadges.bookmarkStatus,
+        authorHandle: row.authorHandle,
+        publishedDate: row.publishedDate,
+        postUrl: row.postUrl,
+      });
+      const showDigest = canManage && !input.query?.trim() && ledger.dailyDigestEnabled;
       return {
         ok: true,
-        ...(allowMarkRead ? { authorityEpoch: out.sourceEpochSnapshot.authorityEpoch } : {}),
+        ...(canManage ? { authorityEpoch: out.sourceEpochSnapshot.authorityEpoch } : {}),
         ...(out.partitionRevision !== undefined ? { partitionRevision: out.partitionRevision } : {}),
+        ...(showDigest ? { dailyDigest: out.dailyDigest.filter(row =>
+          row.partitionId === partitionId && row.memoryBadges.bookmarkStatus === 'unread' && row.saveId)
+          .slice(0, 3).map(present) } : {}),
         message: bookmarkItems.length ? '当前账号的收藏结果' : '未找到匹配的收藏',
-        items: bookmarkItems.slice(0, 30).map(row => ({
-          text: row.text.slice(0, 360),
-          postId: row.postId,
-          ...(allowMarkRead && row.partitionId === partitionId ? { saveId: row.saveId } : {}),
-          read: row.memoryBadges.bookmarkStatus === 'read',
-          bookmarkStatus: row.memoryBadges.bookmarkStatus,
-          authorHandle: row.authorHandle,
-          publishedDate: row.publishedDate,
-          postUrl: row.postUrl,
-        })),
+        items: bookmarkItems.slice(0, 30).map(present),
       };
     }
     if (linked?.pendingMutation) {
       const check = await sharedRpc.reconcileMutation(linked.token, linked.pendingMutation);
       if (!check.ok) {
+        if (check.code === 'UNPAIRED' || check.code === 'FORBIDDEN') {
+          return { ok: false, saveOutcome: 'pending_unconfirmed', message: '授权已失效，请重新配对后核对上次操作' };
+        }
         return { ok: false, saveOutcome: 'pending_unconfirmed', message: '保存状态待核对' };
       }
       delete linked.pendingMutation;
       await bindingStore(partitionId, linked);
-      if (check.applied && 'superseded' in check.applied && check.applied.superseded) {
+      if (check.applied?.operation === 'delete' || check.applied?.operation === 'state') {
+        const op = check.applied.operation === 'delete' ? '删除' : '状态变更';
+        return {
+          ok: action === 'reconcile',
+          saveOutcome: check.applied.superseded ? 'reconciled_superseded' : 'reconciled_applied',
+          reconciledPostId: check.applied.postId,
+          message: '已核对，上次' + op + '曾生效' + (check.applied.superseded ? '，此后收藏已变化' : '') +
+            (action === 'save' ? '。当前原帖本次未保存，请再次点击' : ''),
+        };
+      }
+      if (check.applied?.superseded) {
         return {
           ok: action === 'reconcile',
           saveOutcome: 'reconciled_superseded',
@@ -616,6 +745,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       return { ok: true, saveOutcome: 'reconcile_none', message: '没有待核对的保存请求' };
     }
     const post = await activePostFn(viewer, input.sourceTabId, input.expectedPostId);
+    if (knownOwner && !await matchesOwner()) return stale;
     const mutationId = createMutationId();
     if (ledger.mode === 'SHARED_SQLITE' && linked) {
       linked.pendingMutation = mutationId;
@@ -624,10 +754,9 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     let saveRouter = router;
     if (ledger.mode === 'EXT_IDB' && ledger.stableAccountId && historyEnabled) {
       // Scope the proof to this one operation; parallel tabs must not share it.
-      const verifiedAccountId = await verifyOwner(viewer, sourceTab).catch(() => null);
-      if (verifiedAccountId && verifiedAccountId === ledger.stableAccountId) {
-        saveRouter = createRouter(createExtensionIdbProvider(backend, { verifiedAccountId, timeZone }));
-      }
+      saveRouter = createRouter(createExtensionIdbProvider(backend, {
+        verifiedAccountId: ledger.stableAccountId, verifiedViewer: viewer, timeZone,
+      }));
     }
     const out = await saveRouter.bookmarkUpsert({ partitionId, post, mutationId, authorityEpoch: ledger.authorityEpoch,
       trigger: 'manual', requestCreatedAtMs: now() });
@@ -640,6 +769,11 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         return { ok: false, saveOutcome: 'superseded', message: '该次收藏已失效' };
       }
       return { ok: true, saveOutcome: 'saved_current', savedPostId: post.postId, message: '已保存到本机' };
+    }
+    if (out.code === 'TOMBSTONE_SUPPRESSED' && historyEnabled && boundOwner &&
+        sourceTab === input.sourceTabId && out.deletedSaveId && await matchesOwner()) {
+      return { ...failure('此帖曾从本机删除。确认后将创建一条新收藏。'),
+        restoreTarget: { postId: post.postId, deletedSaveId: out.deletedSaveId, authorityEpoch: ledger.authorityEpoch } };
     }
     if (out.code === 'TIMEOUT_UNCONFIRMED' && linked) {
       return { ok: false, saveOutcome: 'pending_unconfirmed', message: '保存状态待核对' };
@@ -658,10 +792,10 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       if (error instanceof Error && error.message.startsWith('IDB_')) {
         return failure('本机资料库打开或升级失败。请关闭其他扩展页面后重试，仍失败请保留原库并从备份恢复');
       }
-      if (input.action === 'markRead') {
-        return failure('无法确认已读状态，请重新打开工作台核对');
+      if (isReadingAction(input.action)) {
+        return failure('无法确认收藏操作结果，请重新打开工作台核对');
       }
-      return failure('无法确认当前账号或原帖，请在原帖详情页重试');
+      return failure('无法确认当前账号或原帖，请在原帖详情页重试', 'STALE_CONTEXT');
     }
   };
 
@@ -673,7 +807,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     if (busy.has(key)) return failure('当前分区正在处理上一项操作');
     busy.add(key);
     const shouldBroadcastLocalChange =
-      input.action === 'create' ||
+      input.action === 'create' || input.action === 'createVerified' ||
       input.action === 'pair' ||
       input.action === 'grantRecall' ||
       input.action === 'migrate' ||
@@ -741,8 +875,9 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         if (raw.viewer !== handleOf(raw.viewer)) {
           return;
         }
+        let tabId: number;
         try {
-          await activeTabFn(raw.viewer, raw.sourceTabId);
+          tabId = await activeTabFn(raw.viewer, raw.sourceTabId);
         } catch {
           return;
         }
@@ -759,6 +894,10 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         ) {
           return;
         }
+        const owner = ledger.stableAccountId ?? ledger.recall?.ownerAccountId;
+        if (owner != null && (!isValidRecallAccountId(owner) ||
+            (ledger.recall?.ownerAccountId && ledger.recall.ownerAccountId !== owner) ||
+            await verifyOwner(raw.viewer, tabId) !== owner)) return;
         const linked = await bindingStore(raw.partitionId);
         if (closed || mySeq !== watchSeq || !linked || linked.token.partitionId !== raw.partitionId) {
           return;

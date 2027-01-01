@@ -92,6 +92,15 @@ describe('extension privileged UI sender allowlist & content sender validation',
       partitionId: 'part_alice', authorityEpoch: 2, postId: '10001', saveId: 'save-123', expectedStatus: 'unread' };
     expect(validLibraryMessage(valid)).toBe(true);
     expect(validLibraryMessage({ ...valid, expectedStatus: 'archived' })).toBe(true);
+    for (const action of ['archive', 'markUnread', 'deleteBookmark']) {
+      expect(validLibraryMessage({ ...valid, action, expectedStatus: 'read' })).toBe(true);
+      expect(validLibraryMessage({ ...valid, action, verifiedAccountId: '10001' })).toBe(false);
+    }
+    const restore = { type: 'library', action: 'restoreBookmark', viewer: 'alice', partitionId: valid.partitionId,
+      authorityEpoch: 2, sourceTabId: 12, postId: valid.postId, deletedSaveId: valid.saveId };
+    expect(validLibraryMessage(restore)).toBe(true);
+    expect(validLibraryMessage({ ...restore, deletedSaveId: undefined })).toBe(false);
+    expect(validLibraryMessage({ ...restore, saveId: valid.saveId })).toBe(false);
     for (const extra of [
       { expectedStatus: undefined }, { expectedStatus: 'read' }, { expectedStatus: 'other' },
       { sourceTabId: undefined }, { sourceTabId: -1 }, { viewer: 'Alice' }, { authorityEpoch: 0 },

@@ -8,7 +8,7 @@ import { createMemoryExtensionDbBackend } from '../../../../../../tests/fixtures
 import { createIndexedDbExtensionBackend } from '../../core/storage/idb-backend';
 import { createExtensionIdbProvider } from '../../core/storage/repositories';
 import { installIdbHarness } from '../core/storage/idb-harness';
-import type { AuthRequestToken, PartitionMigrationBundle } from '@xh/contracts';
+import { createDefaultRecallState, type AuthRequestToken, type PartitionMigrationBundle } from '@xh/contracts';
 
 function createStubSharedRpc(overrides: Partial<SharedCoreRpcClient> = {}): SharedCoreRpcClient {
   const base = createSharedCoreRpcClient({
@@ -43,9 +43,11 @@ describe('F06/F08 explicit workbench mark read', () => {
     const verify = vi.fn(async (): Promise<string | null> => '10001');
     const activeTab = vi.fn(async () => context.sourceTabId);
     const rpc = vi.fn<SharedCoreRpcClient['bookmarkUpdateState']>();
+    let clock = nowMs;
     const runtime = assembleExtensionRuntime({
-      backend, now: () => nowMs, timeZone: () => 'UTC', bindingStore: async () => undefined,
+      backend, now: () => clock++, timeZone: () => 'UTC', bindingStore: async () => undefined,
       activeTabFn: activeTab, verifyInsightsOwner: verify, insightsHistoryExperimentEnabled: enabled,
+      activePostFn: async () => save.post,
       sharedRpc: createStubSharedRpc({ bookmarkUpdateState: rpc }),
     });
     const mark = { ...context, action: 'markRead', authorityEpoch: 1, postId, saveId: saved.saveId,
@@ -146,13 +148,117 @@ describe('F06/F08 explicit workbench mark read', () => {
     expect(rpc).not.toHaveBeenCalled();
   });
 
+  it('guards every bound operation, including paired metadata, against a recycled handle', async () => {
+    const { backend } = await setup();
+    const bindingStore = vi.fn(async () => undefined);
+    const runtime = assembleExtensionRuntime({ backend, bindingStore, activeTabFn: async () => 7,
+      verifyInsightsOwner: async () => '20002' });
+    expect(await runtime.library({ ...context, action: 'list' })).toMatchObject({
+      ok: true, requiresExplicitSelection: true, partitions: [],
+    });
+    expect(await runtime.insights.listPartitions({ type: 'insights.listPartitions', viewer: 'alice', sourceTabId: 7 }))
+      .toMatchObject({ ok: true, partitions: [] });
+    for (const action of ['pair', 'search', 'previewMigrate', 'migrate', 'cancelMigration', 'reverse',
+      'grantRecall', 'save', 'reconcile', 'media'] as const) {
+      expect(await runtime.library({ ...context, action })).toMatchObject({ ok: false, code: 'STALE_CONTEXT' });
+    }
+    expect(bindingStore).not.toHaveBeenCalled();
+  });
+
+  it('reconfirms a changed handle by ID without creating a second library or adopting a namesake', async () => {
+    const { library, db } = await setup();
+    const request = { type: 'library', viewer: 'alice_new', sourceTabId: 7, action: 'createVerified' } as const;
+    expect(await library(request)).toMatchObject({ ok: true, createdPartitionId: partitionId });
+    expect(await db.listPartitions()).toMatchObject([{ partitionId, displayHandle: 'alice_new', stableAccountId: '10001' }]);
+    expect((await library(search)).ok).toBe(false);
+    expect((await library({ ...search, viewer: 'alice_new' })).items?.[0]?.postId).toBe(postId);
+    expect((await library(request)).ok).toBe(false);
+  });
+
+  it('requires explicit proof before confirming an archive owner and never duplicates a binding', async () => {
+    const { backend, db, library, verify } = await setup();
+    await backend.transact(s => {
+      s.ledgers.set(partitionId, { ...s.ledgers.get(partitionId)!, stableAccountId: null,
+        recall: createDefaultRecallState('10001') });
+    });
+    const request = { type: 'library', viewer: 'alice', sourceTabId: 7, action: 'createVerified' } as const;
+    verify.mockResolvedValueOnce(null);
+    expect(await library({ ...context, action: 'list' })).toMatchObject({ partitions: [], requiresExplicitSelection: true });
+    expect((await library(search)).authorityEpoch).toBeUndefined();
+    expect(await library(request)).toMatchObject({ createdPartitionId: partitionId });
+    expect((await library(search)).authorityEpoch).toBe(1);
+    expect(await db.listPartitions()).toHaveLength(1);
+  });
+
+  it('requires the displayed status for edits and tombstone generation for restoration', async () => {
+    const { library, mark, db, readCount } = await setup();
+    expect((await library({ ...mark, action: 'archive' })).ok).toBe(true);
+    expect((await library(mark)).ok).toBe(false);
+    expect((await library({ ...mark, action: 'deleteBookmark' })).ok).toBe(false);
+    expect((await library({ ...mark, action: 'markUnread', expectedStatus: 'archived' })).ok).toBe(true);
+    expect(await readCount()).toBeNull();
+    expect((await library({ ...mark, action: 'deleteBookmark' })).ok).toBe(true);
+    expect(await library({ ...context, action: 'save' })).toMatchObject({ ok: false,
+      restoreTarget: { deletedSaveId: mark.saveId, postId } });
+    const restore = { ...context, action: 'restoreBookmark', authorityEpoch: 1, postId, deletedSaveId: mark.saveId } as const;
+    expect((await library({ ...restore, deletedSaveId: 'wrong' })).ok).toBe(false);
+    expect((await library(restore)).ok).toBe(true);
+    expect((await db.getBookmark(partitionId, postId))?.saveId).not.toBe(mark.saveId);
+    expect((await library(mark)).ok).toBe(false);
+  });
+
+  it('retains the original shared mutation through re-pairing and reconciles without writing again', async () => {
+    const { backend, db, mark } = await setup();
+    const migration = { partitionId, migrationId: 'mig-repair' };
+    await db.freezeForForwardMigration(migration);
+    await db.confirmForwardMigrationCommitted({ ...migration, newAuthorityEpoch: 2 });
+    const token = { pairingId: 'pair_old', partitionId, sessionEpoch: 1, authRev: 1 };
+    let link: Binding = { token };
+    const write = vi.fn<SharedCoreRpcClient['bookmarkDelete']>(async () =>
+      ({ ok: false, code: 'TIMEOUT_UNCONFIRMED', error: 'timeout' }));
+    const reconcile = vi.fn<SharedCoreRpcClient['reconcileMutation']>(async auth =>
+      auth.pairingId === token.pairingId ? { ok: false, code: 'UNPAIRED', error: 'revoked' }
+        : { ok: true, applied: null });
+    const invokeRaw = vi.fn<SharedCoreRpcClient['invokeRaw']>(async () => ({
+      ok: true, data: { grant: { ...token, pairingId: 'pair_new', capabilities: ['write_bookmarks'] } },
+    }));
+    const library = assembleLibrary({ backend, activeTabFn: async () => 7, verifyInsightsOwner: async () => '10001',
+      bindingStore: async (_id, value) => { if (value) link = value; return link; },
+      sharedRpc: createStubSharedRpc({ invokeRaw, bookmarkDelete: write, reconcileMutation: reconcile }) });
+    const remove = { ...mark, authorityEpoch: 2, action: 'deleteBookmark' } as const;
+    expect((await library(remove)).ok).toBe(false);
+    const pending = link.pendingMutation;
+    expect(pending).toBeTruthy();
+    expect((await library(remove)).ok).toBe(false);
+    expect((await library({ ...context, action: 'reconcile' })).message).toContain('重新配对');
+    expect((await library({ ...context, action: 'pair', profileLabel: 'test' })).ok).toBe(true);
+    expect(invokeRaw).toHaveBeenCalledWith('core.pairProfile', expect.objectContaining({ incomingStableAccountId: '10001' }));
+    expect(link.pendingMutation).toBe(pending);
+    expect((await library({ ...context, action: 'reconcile' })).ok).toBe(true);
+    expect(reconcile).toHaveBeenLastCalledWith(expect.objectContaining({ pairingId: 'pair_new' }), pending);
+    expect(link.pendingMutation).toBeUndefined();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect((await db.getBookmark(partitionId, postId))?.saveId).toBe(mark.saveId);
+  });
+
+  it('serializes opt-in and clear against an in-flight change to the same library', async () => {
+    const { library, mark, runtime } = await setup();
+    const change = library(mark);
+    for (const op of ['clear', 'setEnabled']) {
+      const result = await runtime.insights.runHistory({ ...history, command: { ...history.command,
+        op, expectedRev: 1, mutationId: 'ihm-test-busy', ...(op === 'setEnabled' ? { enabled: false } : {}) } });
+      expect(result).toEqual({ ok: false, code: 'UNAVAILABLE' });
+    }
+    expect((await change).ok).toBe(true);
+  });
+
   it('hides the action and rejects direct requests with the acceptance gate disabled', async () => {
     const { library, mark, verify, db } = await setup(false);
     const result = await library(search);
     expect(result.authorityEpoch).toBeUndefined();
     expect(result.items?.[0]?.saveId).toBeUndefined();
     expect((await library(mark)).ok).toBe(false);
-    expect(verify).not.toHaveBeenCalled();
+    expect(verify).toHaveBeenCalledTimes(2);
     expect((await db.getBookmark(partitionId, postId))?.status).toBe('unread');
   });
 });
@@ -1216,6 +1322,7 @@ describe('extension library composition (P1-01 & P1-02)', () => {
           return bindings.get(id);
         },
         activeTabFn: async () => 9,
+        verifyInsightsOwner: async () => '88001',
         sharedRpc: createStubSharedRpc({
           async invokeRaw(op, payload, auth) {
             if (op === 'core.pairProfile') {
@@ -1518,6 +1625,7 @@ describe('extension library composition (P1-01 & P1-02)', () => {
           return bindings.get(id);
         },
         activeTabFn: async () => 5,
+        verifyInsightsOwner: async () => '99001',
         sharedRpc: createStubSharedRpc({
           async invokeRaw(op, _payload, auth) {
             calledOps.push(op);
@@ -1841,6 +1949,7 @@ describe('extension library composition (P1-01 & P1-02)', () => {
             return bindings.get(id);
           },
           activeTabFn: async () => 7,
+          verifyInsightsOwner: async () => '88001',
           sharedRpc: createStubSharedRpc({
             async getAuthorityState(partitionId) {
               return {

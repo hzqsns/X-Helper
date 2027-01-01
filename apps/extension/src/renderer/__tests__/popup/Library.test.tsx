@@ -117,6 +117,206 @@ describe('F06/F08 explicit read action in bookmark details', () => {
   });
 });
 
+const digestSelector = '[data-testid="xh-library-daily-digest"]';
+const digestItem = (postId: string) => ({
+  postId, text: `未读正文 ${postId}`, authorHandle: 'mori', read: false,
+  bookmarkStatus: 'unread' as const, saveId: `save_${postId}`,
+});
+
+it('AC-F06-05 scopes the digest to a verified empty search and opens off-page items without changing their state', async () => {
+  const local = 'part_alice_local';
+  const legacy = 'part_alice_legacy';
+  const requests: LibraryRequest[] = [];
+  let archived = false;
+  const sendMessage = async (req: LibraryRequest): Promise<LibraryReply> => {
+    requests.push(req);
+    if (req.action === 'list') return { ok: true, message: 'ok', partitions: [
+      { partitionId: local, displayHandle: 'alice', mode: 'EXT_IDB', verified: true },
+      { partitionId: legacy, displayHandle: 'alice', mode: 'EXT_IDB' },
+    ] };
+    if (req.action === 'archive') {
+      archived = true;
+      return { ok: true, message: 'ok' };
+    }
+    if (req.action !== 'search') throw Error('Unexpected action');
+    // Even a stale or overlong queue must not expose unrelated items.
+    return { ok: true, message: 'ok', authorityEpoch: 3,
+      items: [digestItem('101')],
+      dailyDigest: archived ? [] : [
+        { ...digestItem('100'), read: true, bookmarkStatus: 'read' },
+        ...['101', '102', '103', '104'].map(digestItem),
+      ] };
+  };
+  vi.stubGlobal('chrome', { runtime: { sendMessage } });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const digest = () => host.querySelector<HTMLDetailsElement>(digestSelector);
+  const detail = () => host.querySelector('[aria-label="收藏详情"]')!;
+  const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label);
+  const choose = (value: string) => act(async () => {
+    const select = host.querySelector('select')!;
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const type = (value: string) => act(async () => {
+    const input = host.querySelector('input')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const search = () => act(async () => {
+    host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  await act(async () => root.render(<Library viewer="alice" sourceTabId={7} />));
+  expect(digest()).toBeNull();
+  expect(host.querySelector('form')).toBeNull();
+  await act(async () => button('新建已核实的本机资料库')!.click());
+  expect(host.textContent).toContain('账号改名或已导入同一账号的档案时会重新关联原资料库，不会合并其他资料库');
+  await choose(local);
+  expect(digest()).toBeNull();
+  expect(requests.map(r => r.action)).toEqual(['list']);
+  await search();
+  expect(digest()!.open).toBe(false);
+  expect(digest()!.querySelector('summary')!.textContent).toContain('每日回顾');
+  await act(async () => digest()!.querySelector('summary')!.click());
+  expect(digest()!.open).toBe(true);
+  const rows = digest()!.querySelectorAll('button');
+  expect(rows).toHaveLength(3);
+  expect(rows[0]!.textContent).toContain('101');
+  expect(rows[2]!.textContent).toContain('103');
+  await act(async () => button('删除收藏')!.click());
+  expect(button('确认删除')).toBeTruthy();
+  const narrow = window.matchMedia('(max-width: 820px)');
+  vi.spyOn(narrow, 'matches', 'get').mockReturnValue(true);
+  vi.spyOn(window, 'matchMedia').mockReturnValue(narrow);
+  const scroll = vi.spyOn(detail(), 'scrollIntoView');
+  await act(async () => rows[1]!.click());
+  expect(button('确认删除')).toBeUndefined();
+  expect(detail().textContent).toContain('未读正文 102');
+  expect(document.activeElement).toBe(detail());
+  expect(scroll).toHaveBeenCalledOnce();
+  expect(requests.map(r => r.action)).toEqual(['list', 'search']);
+  await type('private draft');
+  await act(async () => button('归档')!.click());
+  expect(requests[2]).toMatchObject({ action: 'archive', viewer: 'alice', partitionId: local,
+    postId: '102', saveId: 'save_102', expectedStatus: 'unread', authorityEpoch: 3, sourceTabId: 7 });
+  expect(requests[3]).toMatchObject({ action: 'search', partitionId: local, query: '' });
+  expect(digest()).toBeNull();
+  expect(detail().textContent).not.toContain('102');
+  archived = false;
+  await search();
+  expect(digest()).toBeNull();
+  await choose(legacy);
+  expect(host.querySelector('input')!.value).toBe('');
+  expect(host.textContent).not.toContain('未读正文');
+  await search();
+  expect(digest()).toBeNull();
+  await choose(local);
+  await search();
+  expect(digest()).toBeTruthy();
+  await type('private draft');
+  await act(async () => root.render(<Library viewer="alice" sourceTabId={8} />));
+  expect(digest()).toBeNull();
+  expect(host.textContent).not.toContain('未读正文');
+  await choose(local);
+  expect(host.querySelector('input')!.value).toBe('');
+  await act(async () => root.unmount());
+});
+
+it.each(['focus', 'visibilitychange'])('masks verified local content on %s until owner verification, rejecting stale replies from the same tab', async event => {
+  const partitionId = 'part_alice_local';
+  const item = digestItem('103');
+  const data: LibraryReply = { ok: true, message: 'ok', authorityEpoch: 3, items: [item], dailyDigest: [item] };
+  let searches = 0;
+  let delayed!: (reply: LibraryReply) => void;
+  const sendMessage = async (req: LibraryRequest): Promise<LibraryReply> => {
+    if (req.action === 'list') return { ok: true, message: 'ok', partitions: [
+      { partitionId, displayHandle: 'alice', mode: 'EXT_IDB', verified: true },
+    ] };
+    if (req.action !== 'search') throw Error('Unexpected action');
+    searches++;
+    if (searches === 1) return data;
+    if (searches === 2) return new Promise(resolve => { delayed = resolve; });
+    if (searches === 3) throw Error('Transport interrupted');
+    return { ok: false, message: '无法核实当前账号', code: 'STALE_CONTEXT' };
+  };
+  vi.stubGlobal('chrome', { runtime: { sendMessage } });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label)!;
+  await act(async () => root.render(<Library viewer="alice" sourceTabId={7} />));
+  await act(async () => {
+    host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  await act(async () => button('删除收藏').click());
+  expect(button('确认删除')).toBeTruthy();
+  expect(host.textContent).toContain(item.text);
+  if (event === 'visibilitychange') {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await act(async () => { document.dispatchEvent(new Event(event)); });
+    expect(searches).toBe(1);
+    expect(host.textContent).not.toContain(item.text);
+    visibility.mockReturnValue('visible');
+    await act(async () => { document.dispatchEvent(new Event(event)); });
+  } else {
+    await act(async () => { window.dispatchEvent(new Event(event)); });
+  }
+  expect(searches).toBe(2);
+  expect(host.textContent).toContain('正在核实当前账号');
+  expect(host.textContent).not.toContain(item.text);
+  expect(button('确认删除')).toBeUndefined();
+  expect(host.querySelector(digestSelector)).toBeNull();
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(host.textContent).not.toContain(item.text);
+  await act(async () => button('重试').click());
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('无法核实当前账号');
+  expect(host.querySelector('select')!.value).toBe('');
+  await act(async () => delayed(data));
+  expect(host.textContent).not.toContain(item.text);
+  expect(host.querySelector(digestSelector)).toBeNull();
+  await act(async () => root.unmount());
+});
+
+it('requires a fresh restore prompt after returning from X and only confirms the latest deleted save', async () => {
+  const partitionId = 'part_alice_local';
+  const requests: LibraryRequest[] = [];
+  let delayed!: (reply: LibraryReply) => void;
+  const restore = (deletedSaveId: string): LibraryReply => ({ ok: false, message: '已删除',
+    restoreTarget: { postId: '1234', deletedSaveId, authorityEpoch: 3 } });
+  const sendMessage = async (req: LibraryRequest): Promise<LibraryReply> => {
+    requests.push(req);
+    if (req.action === 'list') return { ok: true, message: 'ok', partitions: [
+      { partitionId, displayHandle: 'alice', mode: 'EXT_IDB', verified: true },
+    ] };
+    if (req.action === 'save') return requests.length === 2
+      ? new Promise(resolve => { delayed = resolve; }) : restore('latest');
+    if (req.action === 'restoreBookmark') return { ok: true, message: '已重新保存到本机' };
+    throw Error('Unexpected action');
+  };
+  vi.stubGlobal('chrome', { runtime: { sendMessage } });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label)!;
+  await act(async () => root.render(<Library viewer="alice" sourceTabId={7} />));
+  await act(async () => button('保存当前原帖').click());
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  await act(async () => delayed(restore('old')));
+  expect(button('重新保存到本机')).toBeUndefined();
+  await act(async () => button('保存当前原帖').click());
+  expect(button('重新保存到本机')).toBeTruthy();
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(button('重新保存到本机')).toBeUndefined();
+  await act(async () => button('保存当前原帖').click());
+  await act(async () => button('重新保存到本机').click());
+  expect(requests.filter(req => req.action === 'restoreBookmark')).toEqual([
+    { type: 'library', viewer: 'alice', sourceTabId: 7, partitionId, action: 'restoreBookmark',
+      postId: '1234', deletedSaveId: 'latest', authorityEpoch: 3 },
+  ]);
+  await act(async () => root.unmount());
+});
+
 describe('Library first-migration disclosure & confirmation dialog (P1-05)', () => {
   it('displays verified scope disclosure before first migration, makes zero migrate calls on cancel, and sends confirmMigration:true on confirm', async () => {
     const requests: LibraryRequest[] = [];
@@ -201,6 +401,7 @@ describe('Library first-migration disclosure & confirmation dialog (P1-05)', () 
     expect(dialog.textContent).toContain('7');
     expect(dialog.textContent).toContain('7 天自动到期');
     expect(dialog.textContent).toContain('清除旧扩展足迹副本');
+    expect(dialog.textContent).toContain('成功切换到桌面共享后将清除本机使用历史，回迁后默认暂停统计');
     expect(dialog.textContent).toContain('暂停新增网页共享收藏与足迹');
 
     // Cancel -> closes disclosure with 0 migrate calls
@@ -465,6 +666,113 @@ describe('Library visible shared workbench auto-refresh, partition isolation, vi
       rootB.unmount();
       rootC.unmount();
     });
+  });
+
+  it('confirms shared deletion for one generation, keeps an unknown result visible and requires explicit restore', async () => {
+    const partitionId = 'part_shared_alice';
+    const requests: LibraryRequest[] = [];
+    const item = digestItem('101');
+    let resolveDelete!: (reply: LibraryReply) => void;
+    let resolveRefresh!: (reply: LibraryReply) => void;
+    let searches = 0;
+    const ports = installWatchableChromeMock(async req => {
+      requests.push(req);
+      if (req.action === 'list') return { ok: true, message: 'ok', partitions: [
+        { partitionId, displayHandle: 'alice', verified: true, mode: 'SHARED_SQLITE' },
+      ] };
+      if (req.action === 'search') {
+        searches++;
+        if (searches === 3) return new Promise(resolve => { resolveRefresh = resolve; });
+        return { ok: true, message: 'ok', authorityEpoch: 2,
+          items: [{ ...item, saveId: searches === 1 ? 'old' : 'latest' }] };
+      }
+      if (req.action === 'deleteBookmark') return new Promise(resolve => { resolveDelete = resolve; });
+      if (req.action === 'save') return { ok: false, message: '此帖已删除',
+        restoreTarget: { postId: item.postId, authorityEpoch: 2, deletedSaveId: 'latest' } };
+      if (req.action === 'restoreBookmark') return { ok: true, message: '已重新保存到本机' };
+      throw Error('Unexpected action');
+    });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label)!;
+    const invalidate = (revision: number) => act(async () => {
+      ports[0]!.emitServerEvent({ type: 'library.partitionInvalidated', partitionId, revision });
+    });
+    await act(async () => root.render(<Library viewer="alice" sourceTabId={11} />));
+    await act(async () => {
+      host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await act(async () => button('删除收藏').click());
+    expect(host.textContent).toContain('浏览器和桌面端都会移除此收藏，X 上的书签不受影响');
+    await invalidate(2);
+    expect(button('确认删除')).toBeUndefined();
+    await invalidate(3);
+    await act(async () => button('删除收藏').click());
+    await act(async () => button('确认删除').click());
+    expect(requests.at(-1)).toMatchObject({ action: 'deleteBookmark', partitionId, authorityEpoch: 2,
+      expectedStatus: 'unread', postId: item.postId, saveId: 'latest' });
+    await invalidate(4);
+    await act(async () => resolveDelete({ ok: false, message: '收藏状态待核对' }));
+    await act(async () => resolveRefresh({ ok: true, message: 'old', items: [item] }));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(searches).toBe(3);
+    expect(host.textContent).toContain('收藏状态待核对');
+    expect(host.textContent).not.toContain(item.text);
+    await act(async () => button('保存当前原帖').click());
+    expect(host.textContent).toContain('浏览器和桌面端都能看到此收藏');
+    expect(requests.at(-1)?.action).toBe('save');
+    await act(async () => button('重新保存到本机').click());
+    expect(requests.at(-1)).toMatchObject({ action: 'restoreBookmark', partitionId, authorityEpoch: 2,
+      postId: item.postId, deletedSaveId: 'latest' });
+    await act(async () => root.unmount());
+  });
+
+  it('does not resurrect an unread digest after a mark-read or keep private results on a rejected refresh', async () => {
+    const partitionId = 'part_alice_shared';
+    const item = digestItem('101');
+    const before: LibraryReply = { ok: true, message: 'ok', authorityEpoch: 2,
+      items: [item], dailyDigest: [item], partitionRevision: 1 };
+    let searches = 0;
+    let resolveStale!: (reply: LibraryReply) => void;
+    const ports = installWatchableChromeMock(async req => {
+      if (req.action === 'list') return { ok: true, message: 'ok', partitions: [
+        { partitionId, displayHandle: 'alice', verified: true, mode: 'SHARED_SQLITE' },
+      ] };
+      if (req.action === 'markRead') return { ok: true, message: 'ok' };
+      if (req.action !== 'search') throw Error('Unexpected action');
+      searches++;
+      if (searches === 1) return before;
+      if (searches === 2) return new Promise(resolve => { resolveStale = resolve; });
+      if (searches === 3) return { ...before, partitionRevision: 3,
+        items: [{ ...item, bookmarkStatus: 'read', read: true }], dailyDigest: [] };
+      if (searches === 4) return { ok: false, message: '桌面服务暂时不可用', code: 'CORE_UNAVAILABLE' };
+      return { ok: false, message: '无法核实当前账号', code: 'STALE_CONTEXT' };
+    });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Library viewer="alice" sourceTabId={11} />));
+    await act(async () => {
+      host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(host.querySelector(digestSelector)).toBeTruthy();
+    const invalidate = (revision: number) => act(async () => {
+      ports[0]!.emitServerEvent({ type: 'library.partitionInvalidated', partitionId, revision });
+    });
+    await invalidate(2);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="xh-library-mark-read"]')!.click());
+    expect(host.querySelector(digestSelector)).toBeNull();
+    await act(async () => resolveStale(before));
+    expect(host.querySelector(digestSelector)).toBeNull();
+    expect(host.textContent).toContain('已读收藏');
+    await invalidate(4);
+    expect(host.textContent).toContain('上次搜索结果');
+    expect(host.textContent).toContain('已读收藏');
+    await invalidate(5);
+    expect(host.textContent).not.toContain(item.text);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('无法核实当前账号');
+    await act(async () => root.unmount());
   });
 
   it('prevents stale in-flight auto-refresh from overwriting a newer manual search or switched viewer account', async () => {

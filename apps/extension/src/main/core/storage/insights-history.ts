@@ -1,3 +1,4 @@
+import { localHistoryBuild } from '../../../messaging/registry';
 import {
   isValidPartitionId,
   isValidRecallAccountId,
@@ -504,7 +505,7 @@ function applyAuthorityDeltaInBookmarkTx(params: {
       const created = createInsightsPartitionState({
         partitionId: params.ledger.partitionId,
         timeZone: tz,
-        enabled: true,
+        enabled: !localHistoryBuild,
         insightsRev: INSIGHTS_INITIAL_REV,
         formatVersion: INSIGHTS_FORMAT_VERSION,
         lastAdminReceipt: null,
@@ -615,7 +616,7 @@ export function recordBookmarkMarkedReadInsightsInTx(params: {
 
 /**
  * Seals isolated acceptance insights atomically upon `EXT_IDB -> SHARED_SQLITE` commit.
- * Sealed pre-switch buckets remain isolated in local storage without ever entering migration bundles or shared writes.
+ * Local-only history is discarded on confirmed handoff. The acceptance build preserves its sealed fixture.
  */
 export function sealPartitionInsightsOnForwardCommitInTx(
   snapshot: ExtensionStoreSnapshot,
@@ -627,16 +628,17 @@ export function sealPartitionInsightsOnForwardCommitInTx(
     return;
   }
   const kv = (snapshot.insightsAcceptance ??= new Map<string, unknown>());
-  const seal: StoredAcceptanceInsightsSeal = {
-    partitionId,
-    sealedAtEpoch: newAuthorityEpoch,
-  };
+  if (localHistoryBuild) {
+    const prefix = partitionPrefix(partitionId);
+    for (const key of kv.keys()) if (key.startsWith(prefix)) kv.delete(key);
+  }
+  const seal: StoredAcceptanceInsightsSeal = { partitionId, sealedAtEpoch: newAuthorityEpoch };
   kv.set(partitionSealKey(partitionId), seal);
 }
 
 /**
- * Purges pre-switch isolated buckets & retains the migration seal upon `SHARED_SQLITE -> EXT_IDB` reverse commit
- * so unmigrated acceptance counts never pollute the returned library and never re-enable post-migration.
+ * A confirmed reverse commit starts local history paused, with no buckets from the previous epoch.
+ * Keep the permanent seal only for the separate acceptance-only keyspace.
  */
 export function sealAndPurgePartitionInsightsOnReverseCommitInTx(
   snapshot: ExtensionStoreSnapshot,
@@ -654,6 +656,10 @@ export function sealAndPurgePartitionInsightsOnReverseCommitInTx(
     if (key.startsWith(prefix) && key !== sealKey) {
       kv.delete(key);
     }
+  }
+  if (localHistoryBuild) {
+    kv.delete(sealKey);
+    return;
   }
   const seal: StoredAcceptanceInsightsSeal = {
     partitionId,
@@ -801,7 +807,7 @@ export async function runInsightsHistory(
             const initRes = createInsightsPartitionState({
               partitionId,
               timeZone: contextTzCheck.timeZone,
-              enabled: true,
+              enabled: !localHistoryBuild,
               insightsRev: INSIGHTS_INITIAL_REV,
               formatVersion: INSIGHTS_FORMAT_VERSION,
               lastAdminReceipt: null,
@@ -892,7 +898,7 @@ export async function runInsightsHistory(
           const initRes = createInsightsPartitionState({
             partitionId,
             timeZone: contextTzCheck.timeZone,
-            enabled: true,
+            enabled: !localHistoryBuild,
             insightsRev: INSIGHTS_INITIAL_REV,
             formatVersion: INSIGHTS_FORMAT_VERSION,
             lastAdminReceipt: null,

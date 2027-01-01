@@ -141,6 +141,81 @@ describe('Popup quickSaveCurrentPost partition safety & reconciliation truth (P1
     await act(async () => root.unmount());
   });
 
+  it('never creates or saves when the only same-handle library was filtered out', async () => {
+    env.listReply = { ok: true, message: 'ok', requiresExplicitSelection: true, partitions: [] };
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Popup />));
+    const save = [...host.querySelectorAll('button')].find(b => b.textContent === '保存当前原帖')!;
+    await act(async () => save.click());
+    expect(env.requests.map(r => r.action)).toEqual(['list', 'list']);
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('请先核实 X 账号');
+    expect(host.querySelector('select')).toBeNull();
+    expect(save.textContent).toBe('保存当前原帖');
+    await act(async () => root.unmount());
+  });
+
+  it('requires explicit selection even for a single remaining candidate and rechecks it on confirmation', async () => {
+    const candidate = { partitionId: 'part_alice_local', displayHandle: 'alice', mode: 'EXT_IDB' };
+    env.listReply = { ok: true, message: 'ok', requiresExplicitSelection: true, partitions: [candidate] };
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Popup />));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label)!;
+    const choose = async () => {
+      await act(async () => button('保存当前原帖').click());
+      const select = host.querySelector<HTMLSelectElement>('select[aria-label="选择目标资料库"]')!;
+      expect(select.value).toBe('');
+      expect(button('确认保存').disabled).toBe(true);
+      await act(async () => {
+        select.value = candidate.partitionId;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(button('确认保存').disabled).toBe(false);
+      expect(env.requests.every(r => r.action === 'list')).toBe(true);
+    };
+    await choose();
+    env.listReply.partitions = [];
+    await act(async () => button('确认保存').click());
+    expect(host.querySelector('select')).toBeNull();
+    expect(host.textContent).toContain('请先核实 X 账号');
+    env.listReply.partitions = [candidate];
+    await choose();
+    await act(async () => button('确认保存').click());
+    expect(env.requests.map(r => r.action)).toEqual(['list', 'list', 'list', 'list', 'list', 'save']);
+    expect(env.requests.at(-1)?.partitionId).toBe(candidate.partitionId);
+    expect(host.textContent).toContain('已保存到本机');
+    await act(async () => root.unmount());
+  });
+
+  it('guides a deleted post to the library for explicit confirmation without forwarding a restore capability', async () => {
+    env.listReply = { ok: true, message: 'ok', partitions: [
+      { partitionId: 'part_alice_local', displayHandle: 'alice', mode: 'EXT_IDB', verified: true },
+    ] };
+    env.saveHandler = () => ({ ok: false, message: '需要确认',
+      restoreTarget: { postId: '1234', authorityEpoch: 1, deletedSaveId: 'old_generation' } });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Popup />));
+    const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label)!;
+    await act(async () => button('保存当前原帖').click());
+    expect(host.textContent).toContain('此帖已从本机删除');
+    expect(host.textContent).toContain('再确认「重新保存到本机」');
+    expect(host.textContent).not.toContain('已保存到本机');
+    await act(async () => button('工作台「我的收藏」').click());
+    expect(chrome.tabs.create).toHaveBeenCalledWith({
+      url: 'chrome-extension://testext/workbench.html?tabId=11&viewer=alice&section=library',
+    });
+    expect(env.requests.map(r => r.action)).toEqual(['list', 'list', 'save']);
+    env.post = null;
+    await act(async () => button('保存当前原帖').click());
+    expect(host.textContent).not.toContain('重新保存到本机');
+    await act(async () => root.unmount());
+  });
+
   it('requires explicit partition selection on multiple same-handle partitions regardless of order, supports cancel, and aborts on account/post switch (P1-01)', async () => {
     const part1 = { partitionId: 'part_01alice_aaaa1111', displayHandle: 'alice', mode: 'EXT_IDB' };
     const part2 = { partitionId: 'part_02alice_bbbb2222', displayHandle: 'alice', mode: 'SHARED_SQLITE' };

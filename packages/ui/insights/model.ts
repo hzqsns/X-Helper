@@ -398,7 +398,7 @@ export function classifyHistoryError(code: string): ClassifiedHistoryError {
         code,
         tone: 'warn',
         title: '操作结果待核对，重新连接后将检查状态',
-        detail: '完成只读状态核对前，暂不允许重复提交清空操作。',
+        detail: '请先只读核对最新状态，再更改开关或清空历史。',
         canRetry: true,
         requiresReadRecheck: true,
       };
@@ -450,8 +450,8 @@ export function classifyHistoryError(code: string): ClassifiedHistoryError {
       return {
         code,
         tone: 'notice',
-        title: '创建或选定资料库并确认账号后，开始记录使用统计',
-        detail: '确认账号前不会记录使用情况。',
+        title: '选择资料库并核实账号后，可在「管理统计」开启记录',
+        detail: '默认暂停，开启前的操作不会补记。',
         canRetry: false,
         requiresReadRecheck: false,
       };
@@ -461,7 +461,7 @@ export function classifyHistoryError(code: string): ClassifiedHistoryError {
       return {
         code,
         tone: 'notice',
-        title: '当前验收版仅在扩展独立资料库启用历史趋势',
+        title: '仅扩展本机资料库支持历史趋势',
         detail: '该资料库已共享或封存。扩展已停止读写原来的统计。',
         canRetry: false,
         requiresReadRecheck: false,

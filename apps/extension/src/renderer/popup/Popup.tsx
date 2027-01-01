@@ -14,6 +14,7 @@ import { readSettings } from '../runtime/settings';
 import './popup.css';
 
 const lines = (list: string[]) => list.map(name => '@' + name).join('\n');
+const verifyBeforeSaving = '未保存，请先核实 X 账号';
 
 type PartitionOption = NonNullable<LibraryReply['partitions']>[number];
 
@@ -34,6 +35,7 @@ export function Popup() {
   const [candidatePartitions, setCandidatePartitions] = useState<PartitionOption[]>([]);
   const [chosenPartitionId, setChosenPartitionId] = useState('');
   const [pendingIntent, setPendingIntent] = useState<PendingSaveIntent | null>(null);
+  const [showRestoreHelp, setShowRestoreHelp] = useState(false);
   const [pairedMode, setPairedMode] = useState(false);
   const [status, setStatus] = useState('正在读取本地设置…');
   const [busy, setBusy] = useState(false);
@@ -142,7 +144,9 @@ export function Popup() {
     });
     if (seq !== opSeqRef.current) return;
     clearPartitionSelectionPrompt();
-    setStatus(saved.message);
+    const needsRestore = !saved.ok && saved.restoreTarget?.postId === livePost.postId;
+    setShowRestoreHelp(needsRestore);
+    setStatus(needsRestore ? '此帖已从本机删除' : saved.message);
     if (saved.ok && saved.saveOutcome === 'saved_current' && saved.savedPostId === livePost.postId) {
       setSavedRecord({ viewer: expectedViewer, partitionId: targetPartitionId, postId: livePost.postId });
     } else {
@@ -153,6 +157,7 @@ export function Popup() {
   async function quickSaveCurrentPost() {
     if (!viewer || !postPreview || busy) return;
     const seq = ++opSeqRef.current;
+    setShowRestoreHelp(false);
     setBusy(true);
     setStatus('');
     try {
@@ -191,6 +196,12 @@ export function Popup() {
 
       const candidates = listReply.partitions;
       if (candidates.length === 0) {
+        if (listReply.requiresExplicitSelection) {
+          clearPartitionSelectionPrompt();
+          setSavedRecord(null);
+          setStatus(verifyBeforeSaving);
+          return;
+        }
         const created = await libraryRequest({
           type: 'library',
           action: 'create',
@@ -198,16 +209,17 @@ export function Popup() {
           sourceTabId: liveCtx.tabId,
         });
         if (seq !== opSeqRef.current) return;
-        if (!created.ok || !created.createdPartitionId) {
+        if (!created.ok || !created.createdPartitionId || created.requiresExplicitSelection) {
+          clearPartitionSelectionPrompt();
           setSavedRecord(null);
-          setStatus(created.message || '无法初始化本地资料库');
+          setStatus(created.requiresExplicitSelection ? verifyBeforeSaving : created.message || '无法初始化本地资料库');
           return;
         }
         await executeSaveToPartition(created.createdPartitionId, viewer, liveCtx.tabId, livePost, seq);
         return;
       }
 
-      if (candidates.length === 1) {
+      if (candidates.length === 1 && !listReply.requiresExplicitSelection) {
         await executeSaveToPartition(candidates[0]!.partitionId, viewer, liveCtx.tabId, livePost, seq);
         return;
       }
@@ -221,7 +233,7 @@ export function Popup() {
         authorHandle: livePost.authorHandle,
       });
       setSavedRecord(null);
-      setStatus('当前账号存在多个资料库，请先选择要保存的目标资料库');
+      setStatus(listReply.requiresExplicitSelection ? '请核实账号并选择目标资料库' : '当前账号存在多个资料库，请先选择要保存的目标资料库');
     } catch {
       if (seq === opSeqRef.current) {
         clearPartitionSelectionPrompt();
@@ -272,7 +284,7 @@ export function Popup() {
       if (!verifyList.ok || !verifyList.partitions?.some(p => p.partitionId === chosenPartitionId)) {
         clearPartitionSelectionPrompt();
         setSavedRecord(null);
-        setStatus(verifyList.message || '所选资料库不可用，请重新选择');
+        setStatus(verifyList.requiresExplicitSelection ? verifyBeforeSaving : verifyList.message || '所选资料库不可用，请重新选择');
         return;
       }
       await executeSaveToPartition(chosenPartitionId, pendingIntent.viewer, liveCtx.tabId, livePost, seq);
@@ -399,7 +411,17 @@ export function Popup() {
               {postSaved ? '已保存到本机' : '保存当前原帖'}
             </button>
           </div>
-          {candidatePartitions.length >= 2 && (
+          {showRestoreHelp && (
+            <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.65 }}>
+              请在
+              <button type="button" className="xh-ext-link-btn"
+                onClick={() => void openExtensionWorkbench({ tabId, viewer, section: 'library' })}>
+                工作台「我的收藏」
+              </button>
+              选择原资料库，点击「保存当前原帖」，再确认「重新保存到本机」。
+            </p>
+          )}
+          {candidatePartitions.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 4, borderTop: '1px solid var(--xh-border)' }}>
               <select
                 aria-label="选择目标资料库"

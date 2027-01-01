@@ -1,5 +1,6 @@
 import {
   isValidPartitionId,
+  isValidRecallAccountId,
   type AuthorityLedgerRecord,
   type AuthorityMode,
   type StoredBookmarkRecord,
@@ -24,11 +25,11 @@ import {
   type InsightsListPartitionsReply,
   type InsightsListPartitionsRequest,
   type InsightsPartitionOption,
+  localHistoryAvailable,
 } from '../../../messaging/registry';
 import { runInsightsHistory } from '../../core/storage/insights-history';
 import type { ExtensionDbBackend } from '../../core/storage/repositories';
 
-declare const __XH_TEST__: boolean;
 
 export type RunInsightsHistoryFn = (
   backend: ExtensionDbBackend,
@@ -222,7 +223,7 @@ function mapHistoryErrorCode(rawCode: unknown): InsightsHistoryErrorCode {
 export function createExtensionInsightsService(
   deps: ExtensionInsightsDeps,
 ): ExtensionInsightsService {
-  const isHistoryEnabled = typeof __XH_TEST__ !== 'undefined' && __XH_TEST__ && (deps.historyExperimentEnabled ?? true);
+  const isHistoryEnabled = localHistoryAvailable && (deps.historyExperimentEnabled ?? true);
   const runHistoryStorage: RunInsightsHistoryFn =
     deps.runInsightsHistoryFn ?? runInsightsHistory;
   async function listPartitions(
@@ -242,6 +243,7 @@ export function createExtensionInsightsService(
     }
 
     try {
+      const liveOwner = await deps.verifyOwner?.(cleanViewer, initialTabId);
       const readResult = await deps.backend.read<
         | { readonly ok: true; readonly partitions: readonly InsightsPartitionOption[] }
         | { readonly ok: false; readonly code: 'STORAGE_ERROR'; readonly message: string }
@@ -249,7 +251,10 @@ export function createExtensionInsightsService(
         state => {
           const partitions: InsightsPartitionOption[] = [];
           for (const ledger of state.ledgers.values()) {
-            if (!ledger || ledger.displayHandle !== cleanViewer) {
+            const owner = ledger?.stableAccountId ?? ledger?.recall?.ownerAccountId;
+            if (!ledger || ledger.displayHandle !== cleanViewer ||
+                (owner != null && (!liveOwner || !isValidRecallAccountId(liveOwner) || owner !== liveOwner ||
+                  (ledger.recall?.ownerAccountId && ledger.recall.ownerAccountId !== liveOwner)))) {
               continue;
             }
             if (
@@ -279,7 +284,8 @@ export function createExtensionInsightsService(
 
       // Re-verify the exact original `(cleanViewer, initialTabId)` after awaiting IndexedDB.
       const finalTabId = await verifyLiveTabId(deps.activeTabFn, cleanViewer, initialTabId);
-      if (finalTabId !== initialTabId) {
+      if (finalTabId !== initialTabId ||
+          (liveOwner && await deps.verifyOwner?.(cleanViewer, initialTabId) !== liveOwner)) {
         return { ok: false, code: 'STALE_CONTEXT', message: STALE_CONTEXT_MESSAGE };
       }
 
@@ -368,6 +374,13 @@ export function createExtensionInsightsService(
         return preGate;
       }
       const lockedEpoch = preLedger!.authorityEpoch;
+      const owner = preLedger!.stableAccountId;
+      const knownOwner = owner ?? preLedger!.recall?.ownerAccountId;
+      const unauthorized = {
+        ok: false, code: 'FORBIDDEN', message: '无法核实当前账号，请重新选择资料库', querySeq,
+      } as const;
+      if (knownOwner != null && (!isValidRecallAccountId(knownOwner) || await deps.verifyOwner?.(cleanViewer, initialTabId) !== knownOwner ||
+          (preLedger!.recall?.ownerAccountId && preLedger!.recall.ownerAccountId !== knownOwner))) return unauthorized;
 
       // 2. Single atomic read-only snapshot of `[ledgers, bookmarks]` scoped strictly to `rawPartitionId`.
       const snapshotResult = await deps.backend.read<InsightsBookmarkRatesReply>(
@@ -377,6 +390,9 @@ export function createExtensionInsightsService(
           if (gate) {
             return gate;
           }
+
+          if (snapshotLedger?.stableAccountId !== owner ||
+              snapshotLedger?.recall?.ownerAccountId !== preLedger?.recall?.ownerAccountId) return unauthorized;
 
           const activeBookmarks: Pick<StoredBookmarkRecord, 'savedAtMs' | 'status'>[] = [];
           const keyPrefix = `${rawPartitionId}:`;
@@ -464,7 +480,10 @@ export function createExtensionInsightsService(
         };
       }
 
-      return snapshotResult;
+      if (postLedger?.stableAccountId !== owner ||
+          postLedger?.recall?.ownerAccountId !== preLedger?.recall?.ownerAccountId ||
+          (knownOwner && await deps.verifyOwner?.(cleanViewer, finalTabId) !== knownOwner)) return unauthorized;
+      return { ...snapshotResult, historyEligible: Boolean(owner && isHistoryEnabled) };
     } catch (error) {
       return mapStorageError(error, querySeq);
     }

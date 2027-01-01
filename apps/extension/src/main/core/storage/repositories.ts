@@ -83,7 +83,7 @@ export interface ExtensionStoreSnapshot {
   >;
   /** Host-local reminder singleton (`key = 'host'`), never exported in partition snapshots or bundles. */
   recallHost?: Map<string, RecallHostState>;
-  /** Acceptance-only isolated F08 daily insights KV (`__XH_TEST__` gate only), never exported or broadcast. */
+  /** Partition-scoped daily aggregates, never exported or broadcast. */
   insightsAcceptance?: Map<string, unknown>;
 }
 
@@ -185,8 +185,59 @@ export interface ExtensionIdbProvider extends StorageProvider {
 
 export interface ExtensionIdbProviderOptions extends InsightsHistoryAcceptanceOptions {
   readonly timeZone?: () => string;
-  /** Restrict one workbench click to the verified viewer and the displayed state. */
-  readonly markRead?: { readonly viewer: string; readonly expectedStatus: 'unread' | 'archived' };
+  /** Ephemeral live proof for a single action, never shared across tabs. */
+  readonly verifiedViewer?: string;
+}
+
+function createLedger(input: Parameters<StorageProvider['ensurePartition']>[0]): AuthorityLedgerRecord {
+  if (!isValidPartitionId(input.partitionId)) {
+    throw new Error(`Invalid partitionId: ${input.partitionId}`);
+  }
+  const cleanHandle = handleOf(input.displayHandle);
+  if (!cleanHandle) {
+    throw new Error(`Invalid displayHandle: ${input.displayHandle}`);
+  }
+  const nowMs = input.nowMs ?? Date.now();
+  return {
+    partitionId: input.partitionId,
+    displayHandle: cleanHandle,
+    displayName: input.displayName ?? `@${cleanHandle}`,
+    stableAccountId: input.stableAccountId ?? null,
+    mode: 'EXT_IDB',
+    authorityEpoch: 1,
+    activeMigrationId: null,
+    migrationPhase: 'IDLE',
+    footprintState: input.footprintState ?? 'off',
+    dailyDigestEnabled: input.dailyDigestEnabled ?? true,
+    clearEpoch: 1,
+    footprintMutationRev: 0,
+    updatedAtMs: nowMs,
+  };
+}
+
+// Explicit confirmation only. Never adopt an unbound namesake. Recheck uniqueness
+// inside the transaction because another tab may have confirmed the same ID.
+export function confirmVerifiedLibrary(backend: ExtensionDbBackend, owner: string, viewer: string,
+    partitionId: string, original: AuthorityLedgerRecord | undefined, nowMs: number) {
+  return backend.transact(s => {
+    const same = [...s.ledgers.values()].filter(p =>
+      p.stableAccountId === owner || p.recall?.ownerAccountId === owner);
+    const current = s.ledgers.get(partitionId);
+    if (!original) {
+      if (current || same.length) return false;
+      s.ledgers.set(partitionId, createLedger({ partitionId, displayHandle: viewer, stableAccountId: owner, nowMs }));
+      return true;
+    }
+    if (!current || same.length !== 1 || same[0]?.partitionId !== original.partitionId ||
+        current.displayHandle !== original.displayHandle || current.authorityEpoch !== original.authorityEpoch ||
+        current.migrationPhase !== 'IDLE' || hasCorruptRecallField(current) ||
+        (current.stableAccountId != null && current.stableAccountId !== owner) ||
+        (current.recall?.ownerAccountId && current.recall.ownerAccountId !== owner)) return false;
+    // Only the browser's label and verified binding change. Never merge or move records.
+    s.ledgers.set(partitionId, { ...current, displayHandle: viewer, stableAccountId: owner, updatedAtMs: nowMs,
+      displayName: current.displayName === '@' + current.displayHandle ? '@' + viewer : current.displayName });
+    return true;
+  }, { tables: ['ledgers'], allLedgers: true });
 }
 
 export function createExtensionIdbProvider(
@@ -239,6 +290,11 @@ export function createExtensionIdbProvider(
 
   function checkWritableInExtMode(ledger: AuthorityLedgerRecord | undefined, epoch: number) {
     return writeGate(ledger, epoch, 'EXT_IDB');
+  }
+
+  function ownerChanged(ledger: AuthorityLedgerRecord, partitionId: string, epoch: number) {
+    return options?.verifiedViewer !== undefined &&
+      checkLedgerAndViewerGate(ledger, partitionId, epoch, options.verifiedViewer, options.verifiedAccountId) !== null;
   }
 
   function hasRecallMutationConflict(ledger: AuthorityLedgerRecord | undefined, mutationId: string): boolean {
@@ -303,32 +359,10 @@ export function createExtensionIdbProvider(
     },
 
     ensurePartition(input) {
-      if (!isValidPartitionId(input.partitionId)) {
-        throw new Error(`Invalid partitionId: ${input.partitionId}`);
-      }
-      const cleanHandle = handleOf(input.displayHandle);
-      if (!cleanHandle) {
-        throw new Error(`Invalid displayHandle: ${input.displayHandle}`);
-      }
-      const nowMs = input.nowMs ?? Date.now();
+      const created = createLedger(input);
       return backend.transact(s => {
         const existing = s.ledgers.get(input.partitionId);
         if (existing) return existing;
-        const created: AuthorityLedgerRecord = {
-          partitionId: input.partitionId,
-          displayHandle: cleanHandle,
-          displayName: input.displayName ?? `@${cleanHandle}`,
-          stableAccountId: input.stableAccountId ?? null,
-          mode: 'EXT_IDB',
-          authorityEpoch: 1,
-          activeMigrationId: null,
-          migrationPhase: 'IDLE',
-          footprintState: input.footprintState ?? 'off',
-          dailyDigestEnabled: input.dailyDigestEnabled ?? true,
-          clearEpoch: 1,
-          footprintMutationRev: 0,
-          updatedAtMs: nowMs,
-        };
         s.ledgers.set(created.partitionId, created);
         return created;
       }, { partitionId: input.partitionId, tables: ['ledgers'] });
@@ -372,6 +406,9 @@ export function createExtensionIdbProvider(
           if (!gate.ok) return gate;
           if (hasRecallMutationConflict(gate.ledger, input.mutationId)) return mutationConflict;
 
+          if (ownerChanged(gate.ledger, input.partitionId, input.authorityEpoch)) {
+            return { ok: false, code: 'STALE_CONTEXT', error: '账号已变化，请重新打开工作台' };
+          }
           const mutKey = `${input.partitionId}:${input.mutationId}`;
           const prevMut = s.appliedMutations.get(mutKey);
           if (prevMut && (prevMut.deletedAtMs !== undefined || prevMut.operation === 'state' ||
@@ -440,17 +477,10 @@ export function createExtensionIdbProvider(
         const itemKey = `${input.partitionId}:${input.postId}`;
         const mutationKey = input.partitionId + ':' + input.mutationId;
         const existingBookmark = s.bookmarks.get(itemKey);
-        if (options?.markRead) {
-          if (!acceptanceEnabled || input.status !== 'read' ||
-              checkLedgerAndViewerGate(gate.ledger, input.partitionId, input.authorityEpoch,
-                options.markRead.viewer, options.verifiedAccountId)) {
-            return { ok: false, code: 'STALE_CONTEXT', error: '无法核实当前账号，请重新打开工作台' };
-          }
-          if (existingBookmark?.partitionId !== input.partitionId || existingBookmark.postId !== input.postId ||
-              existingBookmark.saveId !== input.saveId || existingBookmark.status !== options.markRead.expectedStatus ||
-              s.tombstones.has(itemKey)) {
-            return { ok: false, code: 'STALE_CONTEXT', error: '收藏状态已变化，请重新搜索核对' };
-          }
+        if (ownerChanged(gate.ledger, input.partitionId, input.authorityEpoch) ||
+            (options?.verifiedViewer && (existingBookmark?.partitionId !== input.partitionId ||
+              existingBookmark.postId !== input.postId || s.tombstones.has(itemKey)))) {
+          return { ok: false, code: 'STALE_CONTEXT', error: '收藏状态或账号已变化，请重新搜索核对' };
         }
         const previous = s.appliedMutations.get(mutationKey);
         if (previous && (previous.operation !== 'state' || previous.postId !== input.postId ||
@@ -508,6 +538,11 @@ export function createExtensionIdbProvider(
             ok: true, deletedSaveId: previous.saveId, postId: previous.postId, deletedAtMs: previous.deletedAtMs,
             superseded: s.tombstones.get(itemKey)?.deletedSaveId !== previous.saveId,
           };
+          const target = s.bookmarks.get(itemKey);
+          if (ownerChanged(gate.ledger, input.partitionId, input.authorityEpoch) ||
+              (options?.verifiedViewer && (target?.partitionId !== input.partitionId || target.postId !== input.postId))) {
+            return { ok: false, code: 'STALE_CONTEXT', error: '收藏状态或账号已变化，请重新搜索核对' };
+          }
           const prior = s.tombstones.get(itemKey);
           if (prior?.mutationId === input.mutationId) return { ok: true, ...prior };
           const plan = planDelete(input, s.bookmarks.get(itemKey), nowMs);

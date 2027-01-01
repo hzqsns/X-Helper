@@ -9,6 +9,7 @@ import {
   validInsightsHistoryMessage,
   validInsightsListPartitionsMessage,
   validLibraryMessage,
+  isReadingAction,
   validPassiveTimelineMessage,
   validPatchPersonalMessage,
   validRecallGrantMessage,
@@ -19,13 +20,13 @@ import {
   validSendRefCardMessage,
   type ProtectedFilterReason,
   type SaveRequest,
+  localHistoryAvailable,
 } from './registry';
 import { assembleExtensionRuntime } from '../main/composition/library';
 import { activeTab } from '../main/core/active-tab';
 import { RECALL_ALARM_NAME, isRecallNotificationId } from '../main/core/recall-delivery';
 import { patchPersonalSettings, saveSettings } from '../main/business/filtering/settings';
 
-declare const __XH_TEST__: boolean;
 
 export interface RegisterMessagesOptions {
   readonly historyExperimentEnabled?: boolean;
@@ -94,7 +95,7 @@ export function registerMessages(
   runtimeFactory: () => ReturnType<typeof assembleExtensionRuntime> = assembleExtensionRuntime,
   options?: RegisterMessagesOptions,
 ) {
-  const isHistoryEnabled = typeof __XH_TEST__ !== 'undefined' && __XH_TEST__ && (options?.historyExperimentEnabled ?? true);
+  const isHistoryEnabled = localHistoryAvailable && (options?.historyExperimentEnabled ?? true);
   let runtime: ReturnType<typeof assembleExtensionRuntime> | undefined;
   let notificationClickBound = false;
   let notificationLevelBound = false;
@@ -458,9 +459,9 @@ export function registerMessages(
         reply({ ok: false, message: '请求参数无效' });
         return;
       }
-      if (message.action === 'markRead' && (!isHistoryEnabled ||
+      if (isReadingAction(message.action) && (!isHistoryEnabled ||
           !isTrustedWorkbenchTopFrameSender(sender, chrome.runtime.id, page => chrome.runtime.getURL(page)))) {
-        reply({ ok: false, message: '此处不可标为已读' });
+        reply({ ok: false, message: '请在工作台管理收藏' });
         return;
       }
       void getRuntime().library(message).then(reply);

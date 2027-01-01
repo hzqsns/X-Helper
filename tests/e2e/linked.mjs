@@ -69,7 +69,7 @@ async function openChrome(withHost = true) {
             .cls-op { opacity: 0; }
             .cls-cv { content-visibility: hidden; }
           </style>
-          <a data-testid="AppTabBar_Profile_Link" href="/alice">Alice</a>
+          <a data-testid="AppTabBar_Profile_Link" href="/alice" data-user-id="10001">Alice</a>
           <main data-testid="primaryColumn">
             <nav role="tablist">
               <button role="tab" aria-selected="true">为你推荐</button>
@@ -105,7 +105,7 @@ async function openChrome(withHost = true) {
           </main>` });
       }
       return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
-      <a data-testid="AppTabBar_Profile_Link" href="/alice">Alice</a>
+      <a data-testid="AppTabBar_Profile_Link" href="/alice" data-user-id="10001">Alice</a>
       <main data-testid="primaryColumn">
         <article data-testid="tweet" id="focal-1234">
           <div data-testid="User-Name"><a href="/mori/status/1234"><time datetime="2026-12-26">1h</time></a></div>
@@ -155,10 +155,45 @@ try {
   const firstCreated = await send('create');
   assert.equal(firstCreated.ok, true, firstCreated.message);
   const siblingId = firstCreated.createdPartitionId;
-  const created = await send('create');
+  // Keep an unbound same-handle sibling and exercise verified ownership on the shared partition.
+  const sourceTabId = await chromeSession.popup.evaluate(async () =>
+    (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id);
+  assert.ok(Number.isSafeInteger(sourceTabId));
+  const setupWb = await chromeSession.context.newPage();
+  await setupWb.goto('chrome-extension://' + chromeSession.extId + '/workbench.html');
+  const created = await setupWb.evaluate(sourceTabId => chrome.runtime.sendMessage({
+    type: 'library', action: 'createVerified', sourceTabId, viewer: 'alice',
+  }), sourceTabId);
   assert.equal(created.ok, true, created.message);
   const id = created.createdPartitionId;
   assert.notEqual(id, siblingId);
+  const initialLedger = (await snapshot(chromeSession.popup, id)).ledger;
+  assert.equal(initialLedger.stableAccountId, '10001');
+  const readHistory = async (wb, authorityEpoch) => {
+    const result = await wb.evaluate(message => chrome.runtime.sendMessage(message), {
+      type: 'insights.history', viewer: 'alice', sourceTabId,
+      command: { op: 'read', partitionId: id, authorityEpoch, windowDays: 30, querySeq: 1 },
+    });
+    assert.equal(result.ok, true, result.code);
+    return result.report;
+  };
+  const enableFreshHistory = async (wb, authorityEpoch) => {
+    await wb.getByTestId('xh-wb-nav-insights').click();
+    await wb.getByTestId('xh-insights-partition-select').selectOption(id);
+    await wb.getByTestId('xh-history-paused-banner').waitFor();
+    const paused = await readHistory(wb, authorityEpoch);
+    assert.equal(paused.insightsEnabled, false);
+    assert.equal(paused.metrics.bookmarks_added_count.summary.total, null);
+    await wb.getByTestId('xh-history-manage-btn').click();
+    await wb.getByTestId('xh-history-enabled-switch').click();
+    await wb.getByTestId('xh-history-paused-banner').waitFor({ state: 'hidden' });
+    await wb.getByTestId('xh-history-dashboard').waitFor();
+    const enabled = await readHistory(wb, authorityEpoch);
+    assert.equal(enabled.insightsEnabled, true);
+    assert.equal(enabled.metrics.bookmarks_added_count.summary.total ?? 0, 0);
+  };
+  await enableFreshHistory(setupWb, initialLedger.authorityEpoch);
+  await setupWb.close();
 
   // P1-01: Two same-handle (@alice) partitions -> clicking Popup "保存当前原帖" MUST require explicit choice, never write [0]!
   await chromeSession.page.bringToFront();
@@ -374,6 +409,9 @@ try {
   assert.equal(await extWb.getByTestId('xh-insights-card').count(), 1);
   assert.equal(await extWb.getByTestId('xh-insights-unread-count').locator('.xh-ext-insights-stat-val').innerText(), '1');
   assert.equal(await extWb.getByTestId('xh-insights-read-count').locator('.xh-ext-insights-stat-val').innerText(), '0');
+  const beforeMigration = await readHistory(extWb, initialLedger.authorityEpoch);
+  assert.equal(beforeMigration.insightsEnabled, true);
+  assert.equal(beforeMigration.metrics.bookmarks_added_count.summary.total, 1);
   await extWb.getByRole('button', { name: '设置与存储' }).click();
   const wbSelect = extWb.getByRole('combobox', { name: '资料库选择' });
   await wbSelect.waitFor();
@@ -413,6 +451,11 @@ try {
   assert.equal(oldIdbFootprintsAfterCommit, 0, 'Old IDB footprints must be purged immediately upon forward commit');
   await extWb.getByRole('button', { name: '导回浏览器本地存储' }).click();
   await extWb.getByText(/已回迁至扩展/).waitFor();
+  const localAgain = (await snapshot(chromeSession.popup, id)).ledger;
+  assert.equal(localAgain.mode, 'EXT_IDB');
+  assert.ok(localAgain.authorityEpoch > initialLedger.authorityEpoch);
+  await enableFreshHistory(extWb, localAgain.authorityEpoch);
+  console.log('PASS F08 migration clears local counts, reverse starts paused and allows fresh opt-in');
   await extWb.close();
 
   // Fixture setup in the disposable extension origin: 5,000 bookmarks + 20,000 timelines + 390 KB OPFS image
@@ -508,6 +551,30 @@ try {
   await workbench.locator('[role="option"][aria-selected="true"]').filter({ hasText: 'Local bridge example repository' }).waitFor({ timeout: 5000 });
   await workbench.getByRole('button', { name: '置顶参考窗' }).waitFor({ timeout: 5000 });
   console.log('PASS F08 live bookmark usage insights across Extension & Desktop');
+  const sharedBookmark = desktopScopedCheck.items.find(row => row.postId === '1234');
+  assert.equal(sharedBookmark.saveId, original.post.saveId);
+  const assertExtensionStatus = async status => {
+    const result = await send('search', id, { query: 'bridge' });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(result.items.find(row => row.postId === '1234')?.bookmarkStatus, status);
+  };
+  const changeDesktopStatus = async (action, badge, status) => {
+    await workbench.getByRole('button', { name: action, exact: true }).click();
+    await workbench.getByTestId('desktop-bookmark-status').filter({ hasText: badge }).waitFor({ timeout: 5000 });
+    await assertExtensionStatus(status);
+  };
+  await changeDesktopStatus('归档', '已归档', 'archived');
+  // An earlier view of the same save and epoch must not overwrite a newer status.
+  const staleWrite = await workbench.evaluate(change => window.xhelperDesktop.updateBookmarkStatus(change), {
+    partitionId: id, postId: sharedBookmark.postId, saveId: sharedBookmark.saveId,
+    authorityEpoch: desktopScopedCheck.sourceEpochSnapshot.authorityEpoch, expectedStatus: 'unread', status: 'read',
+  });
+  assert.equal(staleWrite.ok, false);
+  assert.match(staleWrite.error, /收藏状态已变化/);
+  await assertExtensionStatus('archived');
+  await changeDesktopStatus('标为已读', '已读', 'read');
+  await changeDesktopStatus('恢复未读', '未读', 'unread');
+  console.log('PASS F06 desktop archive, stale update rejection, read and unread via shared Core and Chrome');
   const progress = await send('media', id);
   assert.equal(progress.pendingMedia, 1, progress.message);
   assert.equal(progress.ok, true, progress.message);
@@ -594,6 +661,8 @@ try {
   const restored = await snapshot(chromeSession.popup, id);
   assert.deepEqual(restored.post.verifiedMedia, [hash]);
   assert.equal(restored.ledger.mode, 'EXT_IDB');
+  assert.equal(restored.ledger.stableAccountId, '10001');
+  assert.equal(restored.post.status, 'unread');
   assert.equal(restored.post.saveId, original.post.saveId);
   assert.equal(restored.post.text, 'Local bridge example repository');
   assert.equal(restored.last.text, '离线样本 69999');
@@ -655,6 +724,52 @@ try {
   assert.equal(extSaved77002.items.length, 1);
   assert.equal(extSaved77002.items[0].postId, '77002');
 
+  const selected77002 = workbench.getByRole('option', { name: /网页盾牌直发桌面并主动保存收藏闭环 77002/ });
+  await selected77002.click();
+  await workbench.getByRole('button', { name: '删除收藏', exact: true }).click();
+  const confirmDelete = workbench.getByRole('group', { name: '确认删除收藏' });
+  await confirmDelete.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal((await chromeSession.send('search', id, { query: '77002' })).items.length, 1);
+  await workbench.getByRole('button', { name: '删除收藏', exact: true }).click();
+  await confirmDelete.getByRole('button', { name: '确认删除', exact: true }).click();
+  await selected77002.waitFor({ state: 'hidden' });
+  assert.equal((await chromeSession.send('search', id, { query: '77002' })).items.length, 0);
+
+  // The reference card is also a recovery path for libraries without an extension owner binding.
+  await sharedRefWin.locator('footer button').nth(1).click();
+  const restoreConfirm = sharedRefWin.getByRole('group', { name: '确认重新收藏' });
+  await restoreConfirm.getByRole('button', { name: '重新保存到本机' }).click();
+  await selected77002.waitFor();
+  const restored77002 = await workbench.evaluate(partitionId =>
+    window.xhelperDesktop.searchPartition({ partitionId, query: '77002', querySeq: 203, scope: 'bookmarks' }), id);
+  assert.equal(restored77002.items[0]?.postId, '77002');
+  assert.notEqual(restored77002.items[0].saveId, desktopSaved77002.items[0].saveId);
+
+  // Exercise shared deletion from the other client and restore only after revisiting the exact post.
+  await chromeSession.page.goto('https://x.com/mori/status/1234');
+  const restoreWb = await chromeSession.context.newPage();
+  await restoreWb.goto('chrome-extension://' + chromeSession.extId + '/workbench.html');
+  const button = name => restoreWb.getByRole('button', { name, exact: true });
+  await button('我的收藏').click();
+  await restoreWb.getByLabel('资料库选择').selectOption(id);
+  await restoreWb.getByLabel('搜索本地收藏').fill('bridge');
+  await button('搜索').click();
+  await button('删除收藏').click();
+  await restoreWb.getByText(/浏览器和桌面端都会移除此收藏/).waitFor();
+  await button('确认删除').click();
+  await restoreWb.getByText('未找到匹配的收藏', { exact: true }).waitFor();
+  const inspectBridge = () => workbench.evaluate(partitionId =>
+    window.xhelperDesktop.searchPartition({ partitionId, query: 'bridge', querySeq: 202, scope: 'bookmarks' }), id);
+  assert.equal((await inspectBridge()).items.length, 0);
+  await button('保存当前原帖').click();
+  await button('重新保存到本机').click();
+  await restoreWb.getByText('已重新保存到本机', { exact: true }).waitFor();
+  const fresh = (await inspectBridge()).items.find(row => row.postId === '1234');
+  assert.ok(fresh?.saveId && fresh.saveId !== sharedBookmark.saveId);
+  assert.equal(fresh.memoryBadges.bookmarkStatus, 'unread');
+  await restoreWb.close();
+  await chromeSession.page.goto('https://x.com/home');
+  console.log('PASS F06 shared desktop and extension delete, cancel and explicit new-generation restoration');
   const sealed = await snapshot(chromeSession.popup, id);
   assert.equal(sealed.ledger.mode, 'SHARED_SQLITE');
   await app.close();

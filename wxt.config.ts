@@ -7,7 +7,7 @@ export default defineConfig({
   alias: aliases,
   modules: ['@wxt-dev/module-react'],
   imports: false,
-  vite: () => ({ define: { __XH_TEST__: 'false' } }),
+  vite: () => ({ define: { __XH_TEST__: 'false', __XH_LOCAL_HISTORY__: 'true' } }),
   zip: { artifactTemplate: filename('chrome-mv3') },
   manifest: {
     name: product,

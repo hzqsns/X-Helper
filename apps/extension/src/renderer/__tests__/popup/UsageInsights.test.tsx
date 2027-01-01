@@ -218,7 +218,9 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
 
     expect(container.textContent).toContain('使用洞察');
     expect(container.textContent).toContain('近 30 天新增且仍保留的收藏');
-    expect(container.textContent).toContain('本机历史统计（验收版）');
+    expect(container.textContent).toContain('本机使用历史');
+    expect(container.textContent).toContain('默认暂停');
+    expect(container.textContent).not.toContain('验收版');
     expect(container.querySelector('[data-testid="xh-insights-date-range"]')!.textContent).toContain(
       '2026-11-29 至 2026-12-28',
     );
@@ -694,7 +696,84 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
     await act(async () => root.unmount());
   });
 
-  it('wires HistoryDashboard in EXT_IDB mode (pause, clear with focus preservation, stale receipt rejection, SHARED_SQLITE disable) and completely hides history when production gate is off (AC-F08-04/05/07/08/11)', async () => {
+  it('keeps an unbound library snapshot visible without opening or querying history', async () => {
+    const partitionId = 'part_01alice_legacy';
+    const sendMessage = vi.fn(async (req: InsightsListPartitionsRequest | InsightsBookmarkRatesRequest) =>
+      req.type === 'insights.listPartitions'
+        ? { ok: true, partitions: [{ partitionId, authorityEpoch: 1, mode: 'EXT_IDB' }] }
+        : { ok: true, querySeq: req.querySeq, authorityEpoch: 1, historyEligible: false, summary: sampleSummary() });
+    (globalThis as { chrome?: unknown }).chrome = { runtime: { sendMessage } };
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () => root.render(<UsageInsights viewer="alice" sourceTabId={9} />));
+    try {
+      const select = container.querySelector<HTMLSelectElement>('[data-testid="xh-insights-partition-select"]')!;
+      await act(async () => {
+        select.value = partitionId;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await flush();
+      expect(container.querySelector('[data-testid="xh-insights-history-unbound"]')?.textContent)
+        .toContain('使用历史需要核实账号');
+      expect(container.querySelector('[data-testid="xh-insights-card"]')?.textContent).toContain('37.5%');
+      expect(container.querySelector('[data-testid="xh-history-dashboard"]')).toBeNull();
+      expect(sendMessage.mock.calls.map(([req]) => req.type))
+        .toEqual(['insights.listPartitions', 'insights.readBookmarkRates']);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('keeps the refusal visible, ignores a mismatched snapshot, and ends refresh if revalidation disconnects', async () => {
+    const partitionId = 'part_01alice_aaaa1111';
+    let response: 'forbidden' | 'epoch' | 'disconnect' = 'forbidden';
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        sendMessage: vi.fn(async (req: InsightsListPartitionsRequest | InsightsBookmarkRatesRequest) => {
+          if (req.type === 'insights.listPartitions') {
+            if (response === 'disconnect') throw Error('Unavailable');
+            return { ok: true, partitions: [{ partitionId, authorityEpoch: 1, mode: 'EXT_IDB' }] };
+          }
+          if (response === 'epoch') {
+            return { ok: true, querySeq: req.querySeq, authorityEpoch: 4, summary: sampleSummary() };
+          }
+          return response === 'forbidden'
+            ? { ok: false, code: 'FORBIDDEN', message: '无法核实当前账号', querySeq: req.querySeq }
+            : { ok: false, code: 'EPOCH_MISMATCH', message: '重新核对', querySeq: req.querySeq };
+        }),
+      },
+    };
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () => root.render(<UsageInsights viewer="alice" sourceTabId={9} historyExperimentEnabled={false} />));
+    try {
+      const select = container.querySelector<HTMLSelectElement>('[data-testid="xh-insights-partition-select"]')!;
+      const choose = async () => {
+        await act(async () => {
+          select.value = partitionId;
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await flush();
+      };
+      await choose();
+      expect(container.textContent).toContain('无法核实当前账号');
+      expect(container.querySelector('[data-testid="xh-insights-card"]')).toBeNull();
+      response = 'epoch';
+      await choose();
+      expect(container.querySelector('[data-testid="xh-insights-card"]')).toBeNull();
+      expect(container.querySelector('[data-testid="xh-insights-error"]')).toBeTruthy();
+      response = 'disconnect';
+      await choose();
+      expect(container.textContent).toContain('连接中断');
+      expect(container.querySelector('[data-testid="xh-insights-refresh"]')?.hasAttribute('aria-busy')).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('wires HistoryDashboard in EXT_IDB mode (pause, clear with focus preservation, stale receipt rejection, SHARED_SQLITE disable) and completely hides history when explicitly disabled (AC-F08-04/05/07/08/11)', async () => {
     const partExt = 'part_01alice_hist1111';
     const partShared = 'part_02alice_shrd2222';
     let currentMode: 'EXT_IDB' | 'SHARED_SQLITE' = 'EXT_IDB';
@@ -794,7 +873,7 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
     document.body.append(container);
     const root = createRoot(container);
 
-    // 1. Production mode (`historyExperimentEnabled={false}`): keeps original disclosure, mounts 0 HistoryDashboard, sends 0 `insights.history`
+    // 1. Disabled history (`historyExperimentEnabled={false}`): keeps original disclosure, mounts 0 HistoryDashboard, sends 0 `insights.history`
     await act(async () => {
       root.render(
         <UsageInsights viewer="alice" sourceTabId={9} historyExperimentEnabled={false} />,
@@ -810,14 +889,14 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
     });
     await flush();
     expect(container.textContent).toContain('仅在本机即时计算，未记录使用历史');
-    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeNull();
+    expect(container.querySelector('[data-testid="xh-history-local-badge"]')).toBeNull();
     expect(container.querySelector('[data-testid="xh-insights-card"]')).toBeTruthy();
     expect(sentHistoryOps).toEqual([]);
     for (const jargon of ['SHARED_SQLITE', 'EXT_IDB', '权威', '日桶', '720']) {
       expect(container.textContent).not.toContain(jargon);
     }
 
-    // 2. Experimental slice enabled: mounts HistoryDashboard above preserved fixed 30-day live card
+    // 2. Local history enabled: mounts HistoryDashboard above preserved fixed 30-day live card
     await act(async () => {
       root.render(<UsageInsights viewer="alice" sourceTabId={9} />);
     });
@@ -831,8 +910,10 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
     });
     await flush();
 
-    expect(container.textContent).toContain('本机历史统计（验收版）');
-    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeTruthy();
+    expect(container.textContent).toContain('本机使用历史');
+    expect(container.textContent).toContain('默认暂停');
+    expect(container.textContent).not.toContain('验收版');
+    expect(container.querySelector('[data-testid="xh-history-local-badge"]')).toBeTruthy();
     expect(container.querySelector('[data-testid="xh-history-recording-badge"]')!.textContent).toContain(
       '统计中',
     );
@@ -926,7 +1007,7 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
     await flush();
-    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeNull();
+    expect(container.querySelector('[data-testid="xh-history-local-badge"]')).toBeNull();
     expect(container.querySelector('[data-testid="xh-insights-shared-notice"]')).toBeTruthy();
     expect(sentHistoryOps.length).toBe(opsBeforeShared);
 
@@ -936,14 +1017,14 @@ describe('UsageInsights Workbench UI (F08 · AC-F08-04/07/08)', () => {
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
     await flush();
-    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="xh-history-local-badge"]')).toBeTruthy();
 
     currentMode = 'SHARED_SQLITE';
     await act(async () => {
       for (const fn of portListeners) fn({ type: 'insights.changed' });
     });
     await flush();
-    expect(container.querySelector('[data-testid="xh-history-acceptance-badge"]')).toBeNull();
+    expect(container.querySelector('[data-testid="xh-history-local-badge"]')).toBeNull();
     expect(container.querySelector('[data-testid="xh-insights-shared-notice"]')).toBeTruthy();
 
     await act(async () => root.unmount());

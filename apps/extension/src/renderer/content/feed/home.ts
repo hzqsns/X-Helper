@@ -769,7 +769,7 @@ export function startHome() {
       }
       return reply(feed?.control(action) ?? null);
     }
-    if (typeof __XH_TEST__ !== 'undefined' && __XH_TEST__ && msg?.type === 'insights.verifyOwner') {
+    if (msg?.type === 'insights.verifyOwner') {
       const identity = window.top === window && location.origin === 'https://x.com'
         ? resolveVerifiedViewerIdentity() : null;
       reply(identity && 'viewer' in msg && identity.handle === msg.viewer &&
@@ -833,5 +833,3 @@ export function startHome() {
     navigation?.removeEventListener('currententrychange', onNavigate);
   };
 }
-
-declare const __XH_TEST__: boolean;

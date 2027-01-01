@@ -50,12 +50,9 @@ export async function activePost(viewer: string, sourceTabId?: number, expectedP
   return current;
 }
 
-declare const __XH_TEST__: boolean;
-
-// Only the isolated acceptance build requests this evidence. Never cache the
+// Never cache the
 // answer across saves, workbench commands or service worker lifetimes.
 export async function verifiedInsightsAccountId(viewer: string, tabId: number): Promise<string | null> {
-  if (typeof __XH_TEST__ === 'undefined' || !__XH_TEST__) return null;
   try {
     const tab = await chrome.tabs.get(tabId);
     // Chrome may withhold tab.url without the tabs permission. In that case

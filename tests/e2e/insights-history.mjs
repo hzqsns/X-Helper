@@ -8,7 +8,8 @@ import { chromium } from 'playwright-core';
 const root = await mkdtemp(join(tmpdir(), 'xh-insights-'));
 const production = resolve('.output/chrome-mv3');
 const experiment = join(root, 'acceptance');
-const prefix = 'xh_f08_acc_v1:';
+const fixturePrefix = 'xh_f08_acc_v1:';
+const localPrefix = 'xh_local_history_v1:';
 
 async function buildIsolatedExperiment() {
   await cp(production, experiment, { recursive: true });
@@ -49,7 +50,7 @@ async function seedOwners(popup, ids) {
   }), ids);
 }
 
-async function keys(popup) {
+async function keys(popup, prefix) {
   return popup.evaluate(prefix => new Promise((ok, fail) => {
     const open = indexedDB.open('xhelper_ext_v1');
     open.onerror = () => fail(open.error);
@@ -99,17 +100,14 @@ async function exercise(enabled) {
     const send = (action, partitionId) => popup.evaluate(([action, partitionId]) =>
       chrome.runtime.sendMessage({ type: 'library', action, partitionId, viewer: 'alice' }),
     [action, partitionId]);
-    const a = (await send('create')).createdPartitionId;
+    const unbound = (await send('create')).createdPartitionId;
     const b = (await send('create')).createdPartitionId;
-    assert.ok(a && b && a !== b);
-    await seedOwners(popup, [[a, '10001'], [b, '20002']]);
+    await seedOwners(popup, [[b, '20002']]);
     const save = async pid => {
       const result = await send('save', pid);
       assert.ok(result.ok, result.message);
     };
-    await save(a);
-    await save(a);
-    await save(b);
+    assert.equal((await send('save', b)).ok, false);
     const sourceTabId = await popup.evaluate(async () =>
       (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id);
     const wb = await context.newPage();
@@ -119,6 +117,40 @@ async function exercise(enabled) {
       command: { op: 'read', partitionId: pid, authorityEpoch: 1, windowDays: 30, querySeq: 1 } });
     const history = msg => wb.evaluate(msg => chrome.runtime.sendMessage(msg), msg);
     assert.ok(Number.isSafeInteger(sourceTabId));
+    const click = name => wb.getByRole('button', { name, exact: true }).click();
+    const goLibrary = () => click('我的收藏');
+    const goInsights = async pid => {
+      await wb.getByTestId('xh-wb-nav-insights').click();
+      await wb.getByTestId('xh-insights-partition-select').selectOption(pid);
+    };
+    await goLibrary();
+    await click('新建已核实的本机资料库');
+    await click('确认新建');
+    const select = wb.getByLabel('资料库选择');
+    await wb.waitForFunction(previous => {
+      const next = document.querySelector('[aria-label="资料库选择"]')?.value;
+      return next && next !== previous;
+    }, unbound);
+    const a = await select.inputValue();
+    assert.ok(a && b && unbound && a !== b && a !== unbound);
+    assert.equal((await history({ type: 'library', action: 'createVerified', sourceTabId, viewer: 'alice' })).ok, false);
+    await goInsights(unbound);
+    await wb.getByTestId('xh-insights-history-unbound').waitFor();
+    assert.equal(await testId('dashboard').count(), 0);
+    if (!enabled) {
+      await wb.getByTestId('xh-insights-partition-select').selectOption(a);
+      await testId('paused-banner').waitFor();
+      assert.equal((await history(message(a))).report.insightsEnabled, false);
+      assert.deepEqual(await keys(popup, localPrefix), []);
+      await testId('manage-btn').click();
+      await testId('enabled-switch').click();
+      await testId('paused-banner').waitFor({ state: 'hidden' });
+      await testId('dashboard').waitFor();
+      assert.equal((await history(message(a))).report.insightsEnabled, true);
+      console.log('PASS WXT: verified owner, unbound isolation and explicit local history opt-in');
+    }
+    await save(a);
+    await save(a);
     const library = { type: 'library', viewer: 'alice', partitionId: a, sourceTabId };
     const search = () => history({ ...library, action: 'search', query: '' });
     const before = await search();
@@ -129,18 +161,14 @@ async function exercise(enabled) {
     await wb.getByLabel('资料库选择').selectOption(a);
     await wb.getByRole('button', { name: '搜索', exact: true }).click();
     await wb.getByText('未读收藏', { exact: true }).waitFor();
+    const digest = wb.getByTestId('xh-library-daily-digest');
+    await digest.locator('summary').click();
+    await digest.getByRole('button').first().click();
+    assert.equal((await search()).items[0].bookmarkStatus, 'unread');
     const button = wb.getByRole('button', { name: '标为已读', exact: true });
-    if (!enabled) {
-      assert.equal(await button.count(), 0);
-      assert.equal(before.items[0].saveId, undefined);
-      assert.equal((await history(mark)).ok, false);
-      assert.equal((await search()).items[0].bookmarkStatus, 'unread');
-      assert.equal((await history(message(a))).code, 'UNAVAILABLE');
-      assert.deepEqual(await keys(popup), []);
-      console.log('PASS production: no persisted counters, history endpoint closed');
-      return;
-    }
-    const rows = await keys(popup);
+    const prefix = enabled ? fixturePrefix : localPrefix;
+    assert.deepEqual(await keys(popup, enabled ? localPrefix : fixturePrefix), []);
+    const rows = await keys(popup, prefix);
     assert.ok(rows.length && rows.every(k => k.startsWith(prefix + a + ':')));
     const report = await history(message(a));
     assert.ok(report.ok, report.code);
@@ -163,6 +191,12 @@ async function exercise(enabled) {
     await owner.evaluate(a => a.setAttribute('data-user-id', '10001'));
     assert.equal((await search()).items[0].bookmarkStatus, 'unread');
     assert.equal((await reads()) ?? 0, 0);
+    await click('归档');
+    await wb.getByText('已归档收藏', { exact: true }).waitFor();
+    assert.equal((await history(mark)).ok, false);
+    assert.equal((await reads()) ?? 0, 0);
+    await click('恢复未读');
+    await wb.getByText('未读收藏', { exact: true }).waitFor();
     await button.click();
     await wb.getByText('已读收藏', { exact: true }).waitFor();
     assert.equal(await button.count(), 0);
@@ -177,8 +211,12 @@ async function exercise(enabled) {
     await count.waitFor();
     await testId('metric-rereads_completed_count').locator('.xh-insights-metric-value')
       .filter({ hasText: /^1 次$/ }).waitFor();
-    await wb.getByTestId('xh-insights-partition-select').selectOption(b);
-    await wb.getByTestId('xh-insights-error').filter({ hasText: '无法核实当前账号' }).waitFor();
+    assert.equal(await wb.getByTestId('xh-insights-partition-select').locator('option')
+      .evaluateAll((options, other) => options.some(o => o.value === other), b), false);
+    assert.equal((await history({ type: 'insights.readBookmarkRates', viewer: 'alice', sourceTabId,
+      partitionId: b, querySeq: 2 })).code, 'FORBIDDEN');
+    await wb.getByTestId('xh-insights-partition-select').selectOption(unbound);
+    await wb.getByTestId('xh-insights-history-unbound').waitFor();
     assert.equal(await count.count(), 0);
     await wb.getByTestId('xh-insights-partition-select').selectOption(a);
     await count.waitFor();
@@ -199,6 +237,9 @@ async function exercise(enabled) {
     await testId('clear-trigger').click();
     await testId('clear-confirm').click();
     await testId('clear-dialog').waitFor({ state: 'hidden' });
+    await wb.reload();
+    await goInsights(a);
+    await testId('paused-banner').waitFor();
     const cleared = await history(message(a));
     assert.equal(cleared.report.metrics.bookmarks_added_count.summary.total, null);
     assert.equal(cleared.report.insightsEnabled, false);
@@ -206,6 +247,25 @@ async function exercise(enabled) {
     assert.equal((await search()).items[0].bookmarkStatus, 'read');
     await wb.getByTestId('xh-insights-total-count').locator('.xh-ext-insights-stat-val').filter({ hasText: /^1$/ }).waitFor();
     console.log('PASS workbench: 7/30 days, 90-day weeks, pause and clear');
+    await goLibrary();
+    await select.selectOption(a);
+    await click('搜索');
+    await click('删除收藏');
+    await click('取消');
+    assert.equal((await search()).items.length, 1);
+    await click('删除收藏');
+    await click('确认删除');
+    await wb.getByText('未找到匹配的收藏', { exact: true }).waitFor();
+    assert.equal((await search()).items.length, 0);
+    await click('保存当前原帖');
+    await click('重新保存到本机');
+    await wb.getByText('已重新保存到本机', { exact: true }).waitFor();
+    assert.notEqual((await search()).items[0].saveId, mark.saveId);
+    assert.equal((await history(mark)).ok, false);
+    assert.equal((await search()).items[0].bookmarkStatus, 'unread');
+    assert.equal((await history(message(a))).report.metrics.bookmarks_added_count.summary.total, null);
+    assert.equal((await reads()), null);
+    console.log('PASS local delete, tombstone, explicit restoration and no counts while paused');
   } finally {
     await context.close();
   }

@@ -9,18 +9,17 @@ import {
   type StoredTimelineRecord,
 } from '@xh/contracts';
 import { parseGregorianDate } from '@xh/domain/timeline';
-import { INSIGHTS_IDB_BROADCAST_CHANNEL } from '../../../messaging/registry';
+import { INSIGHTS_IDB_BROADCAST_CHANNEL, localHistoryBuild, localHistoryAvailable } from '../../../messaging/registry';
 import type { ExtensionDbBackend, ExtensionStoreSnapshot, Scope } from './repositories';
 
 export const IDB_SCHEMA_VERSION = 3;
 export const RECALL_HOST_STORE = 'recallHost';
 export const RECALL_HOST_SINGLETON_KEY = 'host';
 export const INSIGHTS_ACCEPTANCE_TABLE = 'insightsAcceptance';
-export const INSIGHTS_ACCEPTANCE_KEY_PREFIX = 'xh_f08_acc_v1:';
+export const INSIGHTS_ACCEPTANCE_KEY_PREFIX = localHistoryBuild ? 'xh_local_history_v1:' : 'xh_f08_acc_v1:';
 export const TIMELINE_MDY_INDEX = 'by_partition_month_day_year';
 export const TIMELINE_MONTH_INDEX = 'by_partition_month';
 
-declare const __XH_TEST__: boolean;
 
 export interface InsightsHistoryAcceptanceOptions {
   readonly acceptanceEnabled?: boolean;
@@ -28,16 +27,11 @@ export interface InsightsHistoryAcceptanceOptions {
   readonly verifiedAccountId?: string;
 }
 
-/**
- * Compile-time isolated acceptance gate:
- * - Hard-locked to `false` in production WXT builds (`__XH_TEST__ === false`) and unflagged bundles;
- *   cannot be bypassed at runtime.
- * - Defaults to `true` only when `__XH_TEST__ === true`, with optional test-only narrowing (`acceptanceEnabled: false`).
- */
+// Unflagged bundles cannot add the logical table. Tests may narrow access.
 export function isInsightsHistoryAcceptanceEnabled(
   options?: InsightsHistoryAcceptanceOptions,
 ): boolean {
-  if (typeof __XH_TEST__ === 'undefined' || !__XH_TEST__) {
+  if (!localHistoryAvailable) {
     return false;
   }
   return options?.acceptanceEnabled !== false;

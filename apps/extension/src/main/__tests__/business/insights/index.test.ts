@@ -188,6 +188,7 @@ describe('extension usage insights single-snapshot service (F08 · AC-F08-04/07/
       ok: true,
       querySeq: 7,
       authorityEpoch: 1,
+      historyEligible: false,
       summary: {
         timeZone: 'Asia/Shanghai',
         startDate: '2026-11-29',
@@ -1133,6 +1134,7 @@ describe('extension usage insights single-snapshot service (F08 · AC-F08-04/07/
       now: () => fixedNowMs,
       timeZone: () => 'Asia/Shanghai',
       runInsightsHistoryFn,
+      verifyOwner: async () => '10001',
       historyExperimentEnabled: false,
     });
     const prodHistory = await prodService.runHistory({
@@ -1158,6 +1160,29 @@ describe('extension usage insights single-snapshot service (F08 · AC-F08-04/07/
       sourceTabId: 15,
     });
     expect(prodLive.ok).toBe(true);
+  });
+
+  it('requires live stable ownership before and after reading the fixed 30-day summary', async () => {
+    const { backend } = createScopedSpyBackend();
+    const partitionId = 'part_bound_owners';
+    await createExtensionIdbProvider(backend).ensurePartition({
+      partitionId, displayHandle: 'alice', stableAccountId: '10001',
+    });
+    const input = { type: 'insights.readBookmarkRates', viewer: 'alice', sourceTabId: 5,
+      partitionId, querySeq: 3 } as const;
+    for (const ids of [['20002'], ['10001', '20002'], ['10001', null], ['10001', '10001']]) {
+      const allowed = ids.every(id => id === '10001');
+      const service = createExtensionInsightsService({
+        backend, activeTabFn: async () => 5, now: () => Date.parse('2026-12-28T00:00:00Z'),
+        timeZone: () => 'UTC', verifyOwner: async () => ids.shift() ?? null,
+      });
+      const result = await service.readBookmarkRates(input);
+      if (allowed) expect(result).toMatchObject({ ok: true, historyEligible: true });
+      else {
+        expect(result).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+        expect(result).not.toHaveProperty('summary');
+      }
+    }
   });
 
   it('withholds a result when the stable owner changes under the same handle and rejects stale management', async () => {

@@ -1,9 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { formatPartitionShortCode } from '@xh/domain';
-import type { ForwardMigrationPreview, LibraryReply, LibraryRequest } from '../../messaging/registry';
+import type { BookmarkEdit, ForwardMigrationPreview, LibraryReply, LibraryRequest, ReadingAction } from '../../messaging/registry';
 import { libraryRequest, subscribeLibraryPartitionWatch } from '../runtime/popup';
-
-declare const __XH_TEST__: boolean;
 
 export interface LibraryProps {
   viewer: string;
@@ -20,12 +18,15 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
   const [migrationPreview, setMigrationPreview] = useState<ForwardMigrationPreview | null>(null);
   const [missingBasePartitionId, setMissingBasePartitionId] = useState<string | null>(null);
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
+  const detailRef = useRef<HTMLElement>(null);
   const pause = useRef(false);
   const [moving, setMoving] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [refreshStatus, setRefreshStatus] = useState<'idle' | 'checking' | 'failed' | 'offline'>('idle');
   const [committedSearch, setCommittedSearch] = useState<{
     viewer: string;
     partitionId: string;
+    sourceTabId?: number;
     query: string;
   } | null>(null);
   const [isDocVisible, setIsDocVisible] = useState<boolean>(() =>
@@ -34,7 +35,9 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
 
   const searchSeqRef = useRef(0);
   const manualOpSeqRef = useRef(0);
-  const pendingMarkReadRef = useRef<number | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [confirmBinding, setConfirmBinding] = useState(false);
+  const pendingChangeRef = useRef<number | null>(null);
   const lastSearchRevisionRef = useRef<number | null>(null);
   const committedSearchRef = useRef(committedSearch);
   committedSearchRef.current = committedSearch;
@@ -46,18 +49,30 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
   liveSourceTabIdRef.current = sourceTabId;
   const isDocVisibleRef = useRef(isDocVisible);
   isDocVisibleRef.current = isDocVisible;
-  const autoRefreshInFlightRef = useRef(false);
+  const autoRefreshInFlightRef = useRef<number | null>(null);
   const autoRefreshQueuedRef = useRef(false);
-  const hiddenWhileWatchingRef = useRef<{ viewer: string; partitionId: string } | null>(null);
 
   const clearActiveSearchWatch = useCallback(() => {
     searchSeqRef.current += 1;
     lastSearchRevisionRef.current = null;
     autoRefreshQueuedRef.current = false;
-    hiddenWhileWatchingRef.current = null;
+    setRefreshStatus('idle');
     committedSearchRef.current = null;
     setCommittedSearch(null);
   }, []);
+
+  const rejectSearch = useCallback((reply: LibraryReply) => {
+    clearActiveSearchWatch();
+    if (reply.code === 'STALE_CONTEXT') {
+      setQuery('');
+      select('');
+      setPartitions(parts => parts?.filter(p => !p.verified));
+      setConfirmBinding(false);
+      setConfirmDelete(null);
+      setSelectedPostId(null);
+    }
+    setResult(reply);
+  }, [clearActiveSearchWatch]);
 
   const refreshCommittedSearch = useCallback(async () => {
     const active = committedSearchRef.current;
@@ -66,16 +81,20 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
       !active ||
       !isDocVisibleRef.current ||
       active.viewer !== liveViewerRef.current ||
+      active.sourceTabId !== liveSourceTabIdRef.current ||
       active.partitionId !== liveIdRef.current
     ) {
       return;
     }
-    if (autoRefreshInFlightRef.current) {
+    if (autoRefreshInFlightRef.current === searchSeqRef.current || pendingChangeRef.current === manualOpSeqRef.current) {
       autoRefreshQueuedRef.current = true;
       return;
     }
-    autoRefreshInFlightRef.current = true;
     const mySearchSeq = ++searchSeqRef.current;
+    autoRefreshInFlightRef.current = mySearchSeq;
+    const current = () => mySearchSeq === searchSeqRef.current && isDocVisibleRef.current &&
+      committedSearchRef.current === active && liveViewerRef.current === active.viewer &&
+      liveSourceTabIdRef.current === active.sourceTabId && liveIdRef.current === active.partitionId;
     try {
       const reply = await libraryRequest({
         type: 'library',
@@ -83,37 +102,40 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         viewer: active.viewer,
         partitionId: active.partitionId,
         query: active.query,
-        sourceTabId: liveSourceTabIdRef.current,
+        sourceTabId: active.sourceTabId,
       });
-      if (
-        mySearchSeq !== searchSeqRef.current ||
-        !isDocVisibleRef.current ||
-        liveViewerRef.current !== active.viewer ||
-        liveIdRef.current !== active.partitionId ||
-        committedSearchRef.current?.query !== active.query
-      ) {
+      if (!current()) return;
+      if (!reply.ok) {
+        // The worker rechecks the owner even when Core is temporarily offline.
+        if (reply.code === 'CORE_UNAVAILABLE') {
+          setRefreshStatus('offline');
+          setResult(previous => previous?.ok ? previous : reply);
+        } else rejectSearch(reply);
         return;
       }
-      if (reply.ok) {
-        lastSearchRevisionRef.current = reply.partitionRevision ?? null;
-        setResult(reply);
-        setSelectedPostId(prev =>
-          prev && reply.items?.some(i => i.postId === prev) ? prev : (reply.items?.[0]?.postId ?? null),
-        );
-      }
+      setRefreshStatus('idle');
+      lastSearchRevisionRef.current = reply.partitionRevision ?? null;
+      setSelectedPostId(prev =>
+        prev && (reply.items?.some(i => i.postId === prev) || reply.dailyDigest?.some(i => i.postId === prev))
+          ? prev : (reply.items?.[0]?.postId ?? null),
+      );
+      setResult(reply);
     } catch {
-      /* Preserve existing view on transient background refresh error */
+      // A transport failure is not proof of identity. Keep the previous view masked on return.
+      if (current()) setRefreshStatus(status => status === 'checking' ? 'failed' : status);
     } finally {
-      autoRefreshInFlightRef.current = false;
-      if (autoRefreshQueuedRef.current) {
-        autoRefreshQueuedRef.current = false;
-        void refreshCommittedSearch();
+      if (autoRefreshInFlightRef.current === mySearchSeq) {
+        autoRefreshInFlightRef.current = null;
+        if (autoRefreshQueuedRef.current) {
+          autoRefreshQueuedRef.current = false;
+          void refreshCommittedSearch();
+        }
       }
     }
-  }, [mode]);
+  }, [mode, rejectSearch]);
 
   async function run(
-    action: Exclude<LibraryRequest['action'], 'markRead'>,
+    action: Exclude<LibraryRequest['action'], ReadingAction>,
     explicitPartitionId?: string,
     confirmMigration?: boolean,
   ) {
@@ -121,17 +143,22 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
     const opViewer = viewer;
     const opQuery = query;
     const myManualSeq = ++manualOpSeqRef.current;
-    const mySearchSeq = action === 'search' ? ++searchSeqRef.current : 0;
 
+    setConfirmDelete(null);
     if (action === 'search') {
+      searchSeqRef.current += 1;
+      setRefreshStatus('idle');
       lastSearchRevisionRef.current = null;
       autoRefreshQueuedRef.current = false;
       const nextCommitted = targetId
-        ? { viewer: opViewer, partitionId: targetId, query: opQuery }
+        ? { viewer: opViewer, partitionId: targetId, sourceTabId, query: opQuery }
         : null;
       committedSearchRef.current = nextCommitted;
       setCommittedSearch(nextCommitted);
+    } else if (action === 'save') {
+      clearActiveSearchWatch();
     }
+    const mySearchSeq = searchSeqRef.current;
 
     setBusy(true);
     if (action !== 'list') setResult(undefined);
@@ -175,6 +202,10 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
           myManualSeq !== manualOpSeqRef.current) {
         return;
       }
+      if (reply.restoreTarget && mySearchSeq !== searchSeqRef.current) {
+        setResult({ ok: false, message: '请核对当前账号和原帖，再次点击「保存当前原帖」' });
+        return;
+      }
       if (targetId && reply.missingRecallBaseCapability) {
         setMissingBasePartitionId(targetId);
       } else if (reply.ok && (action === 'pair' || action === 'grantRecall')) {
@@ -184,12 +215,10 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         if (mySearchSeq !== searchSeqRef.current || liveIdRef.current !== targetId) {
           return;
         }
-        if (reply.ok) {
-          lastSearchRevisionRef.current = reply.partitionRevision ?? null;
-        } else {
-          committedSearchRef.current = null;
-          setCommittedSearch(null);
-        }
+        if (!reply.ok) return rejectSearch(reply);
+        lastSearchRevisionRef.current = reply.partitionRevision ?? null;
+      } else if (mode === 'bookmarks' && reply.code === 'STALE_CONTEXT') {
+        return rejectSearch(reply);
       }
       if (action === 'previewMigrate') {
         if (!reply.ok || !reply.migrationPreview) {
@@ -244,7 +273,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         setPartitions(reply.partitions);
         if (reply.createdPartitionId && reply.partitions.some(p => p.partitionId === reply.createdPartitionId)) {
           select(reply.createdPartitionId);
-        } else if (reply.partitions.length === 1) {
+        } else if (reply.partitions.length === 1 && !reply.requiresExplicitSelection) {
           select(reply.partitions[0]!.partitionId);
         } else if (!reply.partitions.some(p => p.partitionId === targetId)) {
           select('');
@@ -287,101 +316,180 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
     }
   }
 
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const onVisibilityChange = () => {
-      const nextVisible = document.visibilityState !== 'hidden';
-      isDocVisibleRef.current = nextVisible;
-      setIsDocVisible(nextVisible);
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, []);
-
-  useEffect(() => {
+  // Discard the previous account's search, including any draft, before the next paint.
+  useLayoutEffect(() => {
     clearActiveSearchWatch();
     setMigrationPreview(null);
     setMissingBasePartitionId(null);
     setPartitions([]);
     select('');
+    setQuery('');
     setResult(undefined);
     setSelectedPostId(null);
+    setConfirmBinding(false);
     if (viewer) void run('list');
-    return () => { manualOpSeqRef.current += 1; };
-  }, [viewer, sourceTabId, clearActiveSearchWatch]);
+    return () => {
+      manualOpSeqRef.current += 1;
+      searchSeqRef.current += 1;
+      autoRefreshQueuedRef.current = false;
+    };
+  }, [viewer, sourceTabId, mode, clearActiveSearchWatch]);
 
   const allPartitionIds = partitions?.map(p => p.partitionId) ?? [];
   const currentPart = partitions?.find(p => p.partitionId === id);
-  const items = result?.items ?? [];
-  const activeItem = items.find(i => i.postId === selectedPostId) ?? items[0] ?? null;
-  const expectedStatus = activeItem?.bookmarkStatus;
-  const canMarkRead = typeof __XH_TEST__ !== 'undefined' && __XH_TEST__ && currentPart?.mode === 'EXT_IDB' &&
-    sourceTabId !== undefined && (expectedStatus === 'unread' || expectedStatus === 'archived') &&
-    Boolean(activeItem?.saveId && result?.authorityEpoch);
+  const activeSearch = mode === 'bookmarks' && currentPart?.displayHandle === viewer &&
+    committedSearch?.viewer === viewer && committedSearch.sourceTabId === sourceTabId &&
+    committedSearch.partitionId === id ? committedSearch : null;
 
-  async function markRead() {
-    const search = committedSearchRef.current;
-    if (!canMarkRead || busy || pendingMarkReadRef.current === manualOpSeqRef.current ||
-        !search || search.partitionId !== id || search.viewer !== viewer ||
-        sourceTabId === undefined || !result?.authorityEpoch || !activeItem?.saveId) return;
-    const seq = ++manualOpSeqRef.current;
-    pendingMarkReadRef.current = seq;
-    const current = () => seq === manualOpSeqRef.current && search === committedSearchRef.current &&
-      liveIdRef.current === id && liveViewerRef.current === viewer && liveSourceTabIdRef.current === sourceTabId;
-    const context = { type: 'library' as const, viewer, sourceTabId, partitionId: id };
-    setBusy(true);
-    let confirmed = false;
-    try {
-      const reply = await libraryRequest({
-        ...context, action: 'markRead', authorityEpoch: result.authorityEpoch,
-        postId: activeItem.postId, saveId: activeItem.saveId, expectedStatus,
-      });
-      if (!current()) return;
-      if (!reply.ok) {
-        setResult(reply);
+  useEffect(() => {
+    if (mode !== 'bookmarks') return;
+    const recheck = () => {
+      setConfirmDelete(null);
+      setConfirmBinding(false);
+      if (!currentPart?.verified) return;
+      // A tab and handle can both stay the same across an X account change.
+      searchSeqRef.current += 1;
+      if (!committedSearchRef.current) {
+        setQuery('');
+        setResult(prev => prev?.restoreTarget ? undefined : prev);
         return;
       }
-      confirmed = true;
-      // Refresh the submitted query and keep the selected post, even if the user edited the search box.
-      const updated = await libraryRequest({ ...context, action: 'search', query: search.query });
-      if (current()) setResult(updated);
+      autoRefreshQueuedRef.current = false;
+      setRefreshStatus('checking');
+      if (isDocVisibleRef.current) void refreshCommittedSearch();
+    };
+    const onVisibilityChange = () => {
+      const visible = document.visibilityState !== 'hidden';
+      isDocVisibleRef.current = visible;
+      setIsDocVisible(visible);
+      recheck();
+      if (visible && !currentPart?.verified && currentPart?.mode === 'SHARED_SQLITE') {
+        void refreshCommittedSearch();
+      }
+    };
+    window.addEventListener('focus', recheck);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', recheck);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [currentPart, mode, refreshCommittedSearch]);
+
+  const masked = refreshStatus === 'checking' || refreshStatus === 'failed';
+  const items = !masked && activeSearch && result?.ok ? result.items ?? [] : [];
+  const dailyDigest = !masked && activeSearch && !activeSearch.query.trim() && currentPart?.verified &&
+    sourceTabId !== undefined && result?.ok && result.authorityEpoch
+    ? result.dailyDigest?.filter(item => item.bookmarkStatus === 'unread' && !item.read && item.saveId).slice(0, 3) ?? []
+    : [];
+  // The unread queue can include posts outside the first page of results.
+  const activeItem = items.find(i => i.postId === selectedPostId) ??
+    dailyDigest.find(i => i.postId === selectedPostId) ?? items[0] ?? null;
+  const expectedStatus = activeItem?.bookmarkStatus;
+  const canEdit = sourceTabId !== undefined && Boolean(expectedStatus && activeItem?.saveId && result?.authorityEpoch);
+  const shared = currentPart?.mode === 'SHARED_SQLITE';
+  const canDelete = canEdit && (currentPart?.mode === 'EXT_IDB' || (shared && currentPart.verified));
+  const restoreTarget = !masked && currentPart?.verified && result?.ok === false ? result.restoreTarget : undefined;
+  const selection = [id, currentPart?.mode, result?.authorityEpoch, activeItem?.postId, activeItem?.saveId, expectedStatus].join(':');
+  useEffect(() => { setConfirmDelete(null); }, [selection]);
+
+  function openPost(postId: string) {
+    setConfirmDelete(null);
+    setSelectedPostId(postId);
+    if (window.matchMedia('(max-width: 820px)').matches) {
+      detailRef.current?.focus({ preventScroll: true });
+      detailRef.current?.scrollIntoView({ block: 'start' });
+    }
+  }
+
+  async function createOrRestore(action: 'createVerified' | 'restoreBookmark') {
+    if (busy || sourceTabId === undefined || pendingChangeRef.current === manualOpSeqRef.current) return;
+    const target = restoreTarget;
+    const seq = ++manualOpSeqRef.current;
+    pendingChangeRef.current = seq;
+    const current = () => seq === manualOpSeqRef.current && liveIdRef.current === id &&
+      liveViewerRef.current === viewer && liveSourceTabIdRef.current === sourceTabId;
+    clearActiveSearchWatch();
+    setConfirmBinding(false);
+    setBusy(true);
+    setResult(undefined);
+    try {
+      const context = { type: 'library' as const, viewer, sourceTabId };
+      const reply = action === 'createVerified'
+        ? await libraryRequest({ ...context, action })
+        : target && id ? await libraryRequest({ ...context, action, partitionId: id, ...target }) : undefined;
+      if (!current() || !reply) return;
+      if (reply.code === 'STALE_CONTEXT') return rejectSearch(reply);
+      if (reply.ok && reply.createdPartitionId && reply.partitions) {
+        setPartitions(reply.partitions);
+        select(reply.partitions.some(p => p.partitionId === reply.createdPartitionId) ? reply.createdPartitionId : '');
+        setQuery('');
+      }
+      setResult(reply);
+      setSelectedPostId(null);
     } catch {
-      if (current()) setResult({ ok: false, message: confirmed
-        ? '已标为已读，列表刷新失败，请重新搜索核对'
-        : '已读状态待核对，请重新搜索确认' });
+      if (current()) setResult({ ok: false, message: '结果待核对，请重新打开工作台' });
     } finally {
-      if (pendingMarkReadRef.current === seq) pendingMarkReadRef.current = null;
+      if (pendingChangeRef.current === seq) pendingChangeRef.current = null;
       if (seq === manualOpSeqRef.current) setBusy(false);
     }
   }
 
-  const shouldWatchSharedPartition =
-    mode === 'bookmarks' &&
-    Boolean(viewer) &&
-    Boolean(id) &&
-    currentPart?.mode === 'SHARED_SQLITE' &&
-    committedSearch !== null &&
-    committedSearch.viewer === viewer &&
-    committedSearch.partitionId === id;
+  async function changeBookmark(action: BookmarkEdit) {
+    const search = committedSearchRef.current;
+    if (!canEdit || !expectedStatus || (action === 'deleteBookmark' && (!canDelete || confirmDelete !== selection)) ||
+        busy || pendingChangeRef.current === manualOpSeqRef.current ||
+        !search || search.partitionId !== id || search.viewer !== viewer ||
+        sourceTabId === undefined || !result?.authorityEpoch || !activeItem?.saveId) return;
+    const seq = ++manualOpSeqRef.current;
+    pendingChangeRef.current = seq;
+    // A watch reply started before this edit must not bring the unread item back.
+    searchSeqRef.current += 1;
+    const current = () => seq === manualOpSeqRef.current && search === committedSearchRef.current &&
+      liveIdRef.current === id && liveViewerRef.current === viewer && liveSourceTabIdRef.current === sourceTabId;
+    const context = { type: 'library' as const, viewer, sourceTabId, partitionId: id };
+    setBusy(true);
+    setConfirmDelete(null);
+    let confirmed = false;
+    try {
+      const reply = await libraryRequest({
+        ...context, action, authorityEpoch: result.authorityEpoch,
+        postId: activeItem.postId, saveId: activeItem.saveId, expectedStatus,
+      });
+      if (!current()) return;
+      if (!reply.ok) return rejectSearch(reply);
+      confirmed = true;
+      // Refresh the submitted query and keep the selected post, even if the user edited the search box.
+      autoRefreshQueuedRef.current = false;
+      const refreshSeq = ++searchSeqRef.current;
+      const updated = await libraryRequest({ ...context, action: 'search', query: search.query });
+      if (!current() || refreshSeq !== searchSeqRef.current) return;
+      if (!updated.ok) return rejectSearch(updated);
+      lastSearchRevisionRef.current = updated.partitionRevision ?? null;
+      if (isDocVisibleRef.current) setRefreshStatus('idle');
+      setResult(updated);
+    } catch {
+      if (!current()) return;
+      clearActiveSearchWatch();
+      setResult({ ok: false, message: confirmed
+        ? '操作已完成，列表刷新失败，请重新搜索核对'
+        : action === 'markRead' ? '已读状态待核对，请重新搜索确认' : '收藏状态待核对，请重新搜索确认' });
+    } finally {
+      if (pendingChangeRef.current === seq) pendingChangeRef.current = null;
+      if (seq === manualOpSeqRef.current) {
+        setBusy(false);
+        if (autoRefreshQueuedRef.current) {
+          autoRefreshQueuedRef.current = false;
+          void refreshCommittedSearch();
+        }
+      }
+    }
+  }
+
+  const shouldWatchSharedPartition = activeSearch !== null && shared;
 
   useEffect(() => {
-    if (!shouldWatchSharedPartition) {
-      hiddenWhileWatchingRef.current = null;
-      return;
-    }
-    if (!isDocVisible) {
-      hiddenWhileWatchingRef.current = { viewer, partitionId: id };
-      autoRefreshQueuedRef.current = false;
-      return;
-    }
-    const resumedFromHidden =
-      hiddenWhileWatchingRef.current?.viewer === viewer &&
-      hiddenWhileWatchingRef.current?.partitionId === id;
-    hiddenWhileWatchingRef.current = null;
-
-    const disconnect = subscribeLibraryPartitionWatch(
+    if (!shouldWatchSharedPartition || !isDocVisible) return;
+    return subscribeLibraryPartitionWatch(
       { viewer, partitionId: id, sourceTabId },
       event => {
         if (event.partitionId !== id) return;
@@ -399,14 +507,6 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         }
       },
     );
-
-    if (resumedFromHidden) {
-      void refreshCommittedSearch();
-    }
-
-    return () => {
-      disconnect();
-    };
   }, [shouldWatchSharedPartition, isDocVisible, viewer, id, sourceTabId, refreshCommittedSearch]);
 
   if (mode === 'pairing') {
@@ -428,6 +528,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 value={id}
                 disabled={busy}
                 onChange={e => {
+                  setConfirmBinding(false);
                   select(e.target.value);
                   setMigrationPreview(null);
                   setResult(undefined);
@@ -604,6 +705,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                     <li>
                       离线图片与桌面退出限制：已归档图片（<b>{migrationPreview.archivedMediaCount}</b> 项）将在文字切换后分片同步；彻底退出桌面应用期间将暂停新增网页共享收藏与足迹。
                     </li>
+                    <li>本机使用历史不会传到桌面。成功切换到桌面共享后将清除本机使用历史，回迁后默认暂停统计。</li>
                   </ul>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
                     <button
@@ -657,7 +759,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
 
   return (
     <div className="xh-ext-wb-split">
-      <section className="xh-ext-wb-listcol">
+      <section className="xh-ext-wb-listcol" style={{ maxHeight: 'max(420px, 100dvh)' }}>
         <div style={{ padding: '14px 14px 12px', borderBottom: '1px solid var(--xh-border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <h2 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>我的收藏</h2>
@@ -665,7 +767,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
               <button
                 type="button"
                 className="xh-ext-btn xh-ext-btn-sm"
-                disabled={busy}
+                disabled={busy || masked}
                 onClick={() => void run('save')}
               >
                 保存当前原帖
@@ -677,11 +779,15 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
             <select
               aria-label="资料库选择"
               className="xh-ext-select"
+              style={{ minWidth: 0 }}
               value={id}
               disabled={busy}
               onChange={e => {
                 clearActiveSearchWatch();
+                setConfirmBinding(false);
+                setConfirmDelete(null);
                 select(e.target.value);
+                setQuery('');
                 setResult(undefined);
                 setSelectedPostId(null);
               }}
@@ -694,30 +800,52 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 </option>
               ))}
             </select>
-            {!partitions?.length && (
+            {!partitions?.length && !result?.requiresExplicitSelection && (
               <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => void run('create')}>
                 初始化
               </button>
             )}
           </div>
 
+          {sourceTabId !== undefined && !currentPart?.verified && (
+            <div style={{ fontSize: 12, lineHeight: 1.6, color: 'var(--xh-text-muted)' }}>
+              {confirmBinding ? (
+                <>
+                  <p>使用当前 X 页的稳定账号标识为 @{viewer} 核实资料库。账号改名或已导入同一账号的档案时会重新关联原资料库，不会合并其他资料库。新建资料库的使用历史默认暂停。</p>
+                  <button type="button" className="xh-ext-btn xh-ext-btn-sm" disabled={busy}
+                    onClick={() => void createOrRestore('createVerified')}>确认新建</button>{' '}
+                  <button type="button" className="xh-ext-btn xh-ext-btn-sm" onClick={() => setConfirmBinding(false)}>取消</button>
+                </>
+              ) : <button type="button" className="xh-ext-link-btn" disabled={busy}
+                onClick={() => setConfirmBinding(true)}>新建已核实的本机资料库</button>}
+            </div>
+          )}
+          {restoreTarget && (
+            <>
+              {shared && <span style={{ fontSize: 12.5 }}>重新保存后，浏览器和桌面端都能看到此收藏。</span>}
+              <button type="button" className="xh-ext-btn" disabled={busy}
+                onClick={() => void createOrRestore('restoreBookmark')}>重新保存到本机</button>
+            </>
+          )}
           {id && (
             <form
               style={{ display: 'flex', gap: 6 }}
               onSubmit={e => {
                 e.preventDefault();
-                void run('search');
+                if (!busy && !masked) void run('search');
               }}
             >
               <input
                 className="xh-ext-input"
+                style={{ minWidth: 0 }}
                 maxLength={1024}
                 aria-label="搜索本地收藏"
                 placeholder="搜索帖子、作者或网址…"
-                value={query}
+                disabled={masked}
+                value={masked ? '' : query}
                 onChange={e => setQuery(e.target.value)}
               />
-              <button type="submit" className="xh-ext-btn" disabled={busy}>
+              <button type="submit" className="xh-ext-btn" disabled={busy || masked}>
                 搜索
               </button>
             </form>
@@ -725,9 +853,49 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         </div>
 
         <div style={{ flex: 1, overflowY: 'auto', padding: '8px' }}>
-          {items.length === 0 ? (
+          {refreshStatus === 'offline' && result?.ok && (
+            <p role="status" style={{ paddingInline: 8, fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
+              桌面服务暂时不可用，当前显示上次搜索结果。
+            </p>
+          )}
+          {dailyDigest.length > 0 && (
+            <details data-testid="xh-library-daily-digest"
+              style={{ marginBottom: 8, padding: '4px 6px', borderRadius: 8, background: 'var(--xh-surface-tint)' }}>
+              <summary style={{ cursor: 'pointer', padding: '5px 6px', fontSize: 13, fontWeight: 500 }}>
+                每日回顾 <span style={{ color: 'var(--xh-text-muted)', fontSize: 12 }}>· {dailyDigest.length} 条未读</span>
+              </summary>
+              {dailyDigest.map(item => (
+                <button key={item.saveId} type="button" className="xh-ext-link-btn" disabled={busy}
+                  aria-current={item.postId === activeItem?.postId ? 'true' : undefined}
+                  style={{ width: '100%', paddingBlock: 6, textAlign: 'left', fontSize: 13 }}
+                  onClick={() => openPost(item.postId)}>
+                  <span style={{ flexShrink: 0, maxWidth: '50%', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {item.authorHandle ? `@${item.authorHandle}` : `帖子 #${item.postId}`}
+                  </span>
+                  <span style={{ color: 'var(--xh-text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {item.text}
+                  </span>
+                </button>
+              ))}
+            </details>
+          )}
+          {masked ? (
+            <div role="status" style={{ padding: '32px 14px', textAlign: 'center', color: 'var(--xh-text-muted)' }}>
+              {refreshStatus === 'checking' ? '正在核实当前账号…' : (
+                <>
+                  无法核实当前账号
+                  <button className="xh-ext-link-btn" type="button" onClick={() => {
+                    setRefreshStatus('checking');
+                    void refreshCommittedSearch();
+                  }}>重试</button>
+                </>
+              )}
+            </div>
+          ) : items.length === 0 ? (
             <div role={result?.ok === false ? 'alert' : undefined} style={{ padding: '32px 14px', textAlign: 'center', fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
-              {result?.message || (id ? '输入关键词或直接点击「搜索」浏览已保存帖子' : '请先选择或初始化当前账号资料库')}
+              {result?.requiresExplicitSelection && !partitions?.length
+                ? '请先核实 X 账号，再重新打开工作台'
+                : result?.message || (id ? '输入关键词或直接点击「搜索」浏览已保存帖子' : '请先选择或初始化当前账号资料库')}
             </div>
           ) : (
             items.map(item => (
@@ -736,7 +904,8 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 type="button"
                 className="xh-ext-flat-item"
                 aria-selected={item.postId === activeItem?.postId}
-                onClick={() => setSelectedPostId(item.postId)}
+                disabled={busy}
+                onClick={() => openPost(item.postId)}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', fontSize: 12, color: 'var(--xh-text-muted)' }}>
                   <span style={{ fontWeight: 600, color: 'var(--xh-text-primary)' }}>
@@ -765,10 +934,11 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
         </div>
       </section>
 
-      <section style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+      <section aria-label="收藏详情" ref={detailRef} tabIndex={-1}
+        style={{ display: 'flex', flexDirection: 'column', minWidth: 0, overflowWrap: 'anywhere' }}>
         {activeItem ? (
           <>
-            <div style={{ height: 48, padding: '0 20px', borderBottom: '1px solid var(--xh-border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ minHeight: 48, flexWrap: 'wrap', gap: 8, padding: '8px 20px', borderBottom: '1px solid var(--xh-border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span style={{ fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
                 {activeItem.bookmarkStatus === 'read'
                   ? '已读收藏'
@@ -778,11 +948,25 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                       ? '未读收藏'
                       : '本地记录'}
               </span>
-              {canMarkRead && (
-                <button type="button" className="xh-ext-btn xh-ext-btn-sm" data-testid="xh-library-mark-read"
-                  disabled={busy} onClick={() => void markRead()}>
-                  标为已读
-                </button>
+              {canEdit && (
+                <div role="group" aria-label="管理收藏" style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {expectedStatus !== 'read' && (
+                    <button type="button" className="xh-ext-btn xh-ext-btn-sm" data-testid="xh-library-mark-read"
+                      disabled={busy} onClick={() => void changeBookmark('markRead')}>标为已读</button>
+                  )}
+                  {expectedStatus !== 'unread' && (
+                    <button type="button" className="xh-ext-btn xh-ext-btn-sm" disabled={busy}
+                      onClick={() => void changeBookmark('markUnread')}>恢复未读</button>
+                  )}
+                  {expectedStatus !== 'archived' && (
+                    <button type="button" className="xh-ext-btn xh-ext-btn-sm" disabled={busy}
+                      onClick={() => void changeBookmark('archive')}>归档</button>
+                  )}
+                  {canDelete && (
+                    <button type="button" className="xh-ext-btn xh-ext-btn-sm" disabled={busy}
+                      onClick={() => setConfirmDelete(selection)}>删除收藏</button>
+                  )}
+                </div>
               )}
               {activeItem.postUrl && (
                 <a
@@ -796,6 +980,14 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 </a>
               )}
             </div>
+            {canDelete && confirmDelete === selection && (
+              <div role="alert" className="xh-ext-alert">
+                <p>{shared ? '删除共享收藏及关联提醒？浏览器和桌面端都会移除此收藏，' : '删除本机收藏及关联提醒？'}X 上的书签不受影响。之后需要打开原帖并明确重新保存。</p>
+                <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => setConfirmDelete(null)}>取消</button>{' '}
+                <button type="button" className="xh-ext-btn" disabled={busy}
+                  onClick={() => void changeBookmark('deleteBookmark')}>确认删除</button>
+              </div>
+            )}
             <div style={{ flex: 1, padding: '22px 24px', fontSize: 14.5, lineHeight: 1.72, whiteSpace: 'pre-wrap' }}>
               <div style={{ marginBottom: 14, fontSize: 13, color: 'var(--xh-text-muted)' }}>
                 <strong style={{ color: 'var(--xh-text-primary)' }}>
@@ -803,6 +995,9 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 </strong>
                 {activeItem.publishedDate ? ` · ${activeItem.publishedDate}` : ''}
               </div>
+              {activeItem.isExcerpt && (
+                <span title="仅保存了当时已展开的可见正文" style={{ marginRight: 6, color: 'var(--xh-warn-text)' }}>[节选]</span>
+              )}
               {activeItem.text}
             </div>
             <footer style={{ height: 42, padding: '0 20px', borderTop: '1px solid var(--xh-border)', background: 'var(--xh-sidebar)', display: 'flex', alignItems: 'center', fontSize: 12, color: 'var(--xh-text-muted)' }}>

@@ -332,8 +332,8 @@ describe('HistoryDashboard shared F08 component (@xh/ui/insights)', () => {
 
     // Acceptance-only badge & unconnected disclosure present without fabricated numbers
     expect(
-      container.querySelector('[data-testid="xh-history-acceptance-badge"]')?.textContent,
-    ).toContain('仅验收版');
+      container.querySelector('[data-testid="xh-history-local-badge"]')?.textContent,
+    ).toContain('本机资料库');
     expect(
       container.querySelector('[data-testid="xh-history-unconnected-note"]')?.textContent,
     ).toContain('暂未接入');
@@ -859,6 +859,118 @@ describe('HistoryDashboard shared F08 component (@xh/ui/insights)', () => {
       offlineContainer.querySelector('[data-testid="xh-history-error"]')?.textContent,
     ).toContain('本地数据服务不可用，暂时无法读取或修改统计');
     expect(offlineContainer.querySelector('[data-testid="xh-history-chart"]')).toBeNull();
+  });
+
+  it.each(['setEnabled', 'clear'] as const)(
+    'submits %s once, hides a stale receipt and reconciles with a read only',
+    async op => {
+      const service = createSyntheticHistoryService({
+        buckets: [{
+          partitionId: 'part_01mori', localDate: '2026-12-28',
+          groupCoverage: { bookmarks: 'observed' }, counts: { 'bookmarks_added_count.manual_only': 8 },
+        }],
+      });
+      const run = async (command: HistoryCommand): Promise<HistoryReply> => {
+        const reply = await service.run(command);
+        if (!reply.ok || command.op === 'read') return reply;
+        return { ok: true, report: { ...reply.report, insightsRev: command.expectedRev! } };
+      };
+      const { container } = await mountDashboard({ partitionId: 'part_01mori', authorityEpoch: 2, canManage: true, run });
+      const get = (key: string) => container.querySelector('[data-testid="xh-history-' + key + '"]');
+      await act(async () => clickElement(get('manage-btn')));
+      if (op === 'clear') await act(async () => clickElement(get('clear-trigger')));
+      const action = get(op === 'clear' ? 'clear-confirm' : 'enabled-switch');
+      await act(async () => {
+        clickElement(action);
+        clickElement(action);
+      });
+      expect(service.commands.map(c => c.op)).toEqual(['read', op]);
+      expect(get('error')?.getAttribute('data-error-code')).toBe('TIMEOUT_UNCONFIRMED');
+      expect(get('recording-badge')).toBeNull();
+      expect(get('live-announcer')?.textContent).toBe('');
+      expect(get('chart')).toBeNull();
+      expect(container.textContent).not.toContain('8 条');
+      await act(async () => clickElement(get('retry-btn')));
+      expect(service.commands.map(c => c.op)).toEqual(['read', op, 'read']);
+      expect(get('recording-badge')?.textContent).toContain(op === 'clear' ? '统计中' : '已暂停记录');
+      expect(get('error')).toBeNull();
+    },
+  );
+
+  it.each(['wrong-window', 'wrong-setting', 'uncleared', 'disconnect'])(
+    'does not report a successful clear after an inconsistent acknowledgement (%s)',
+    async fault => {
+      const service = createSyntheticHistoryService({
+        buckets: [{
+          partitionId: 'part_01mori', localDate: '2026-12-28',
+          groupCoverage: { bookmarks: 'observed' }, counts: { 'bookmarks_added_count.manual_only': 4 },
+        }],
+      });
+      let snapshot: HistoryReport;
+      const run = async (command: HistoryCommand): Promise<HistoryReply> => {
+        const reply = await service.run(command);
+        if (!reply.ok) return reply;
+        if (command.op === 'read') {
+          snapshot = reply.report;
+          return reply;
+        }
+        if (fault === 'disconnect') throw Error('Port closed after commit');
+        const report = reply.report;
+        if (fault === 'wrong-window') return { ok: true, report: { ...report, windowDays: 7 } };
+        if (fault === 'wrong-setting') return { ok: true, report: { ...report, insightsEnabled: false } };
+        return { ok: true, report: { ...report, metrics: snapshot.metrics } };
+      };
+      const { container } = await mountDashboard({ partitionId: 'part_01mori', authorityEpoch: 2, canManage: true, run });
+      const get = (key: string) => container.querySelector('[data-testid="xh-history-' + key + '"]');
+      for (const key of ['manage-btn', 'clear-trigger', 'clear-confirm']) await act(async () => clickElement(get(key)));
+      expect(get('error')?.getAttribute('data-error-code')).toBe('TIMEOUT_UNCONFIRMED');
+      expect(get('live-announcer')?.textContent).toBe('');
+      expect(container.textContent).not.toContain('4 条');
+      expect(document.activeElement).toBe(get('retry-btn'));
+      await act(async () => clickElement(get('retry-btn')));
+      expect(service.commands.map(c => c.op)).toEqual(['read', 'clear', 'read']);
+      expect(get('empty-banner')).toBeTruthy();
+      expect(get('recording-badge')?.textContent).toContain('统计中');
+    },
+  );
+
+  it('does not announce a successful sync if a conflict is followed by a failed read', async () => {
+    const service = createSyntheticHistoryService();
+    let requests = 0;
+    const run = async (command: HistoryCommand): Promise<HistoryReply> => {
+      if (++requests === 1) return service.run(command);
+      return { ok: false, code: command.op === 'read' ? 'UNAVAILABLE' : 'REV_CONFLICT' };
+    };
+    const { container } = await mountDashboard({ partitionId: 'part_01mori', authorityEpoch: 2, canManage: true, run });
+    await act(async () => clickElement(container.querySelector('[data-testid="xh-history-manage-btn"]')));
+    await act(async () => clickElement(container.querySelector('[data-testid="xh-history-enabled-switch"]')));
+    expect(requests).toBe(3);
+    expect(container.textContent).toContain('本地数据服务不可用');
+    expect(container.textContent).not.toContain('已自动同步最新状态');
+  });
+
+  it('drops an in-flight management result on revocation and verifies current read-only state', async () => {
+    const service = createSyntheticHistoryService();
+    let resolve!: (reply: HistoryReply) => void;
+    const delayed = new Promise<HistoryReply>(r => { resolve = r; });
+    let sent: HistoryCommand | undefined;
+    const run = async (command: HistoryCommand): Promise<HistoryReply> => {
+      if (command.op === 'read') return service.run(command);
+      sent = command;
+      return delayed;
+    };
+    const props = { partitionId: 'part_01mori', authorityEpoch: 2, canManage: true, run };
+    const { container, rerender } = await mountDashboard(props);
+    await act(async () => clickElement(container.querySelector('[data-testid="xh-history-manage-btn"]')));
+    await act(async () => clickElement(container.querySelector('[data-testid="xh-history-enabled-switch"]')));
+    if (!sent) throw Error('No request');
+    const stale = await service.run(sent);
+    await rerender({ ...props, canManage: false });
+    expect(service.commands.map(c => c.op)).toEqual(['read', 'setEnabled', 'read']);
+    await act(async () => resolve(stale));
+    expect(container.querySelector('[data-testid="xh-history-live-announcer"]')?.textContent).toBe('');
+    expect(container.querySelector('[data-testid="xh-history-readonly-badge"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="xh-history-manage-btn"]')).toBeNull();
   });
 
   it('distinguishes empty partition prompt, confirmed all-zero 7-day window, key-driven remount cleanup, and table collapse', async () => {

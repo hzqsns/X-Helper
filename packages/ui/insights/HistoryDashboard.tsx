@@ -8,7 +8,7 @@ import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
-import type { HistoryCommand, HistoryReport, InsightsWindowDays } from '@xh/domain';
+import type { HistoryCommand, HistoryReply, HistoryReport, InsightsWindowDays } from '@xh/domain';
 import '../styles/insights.css';
 import {
   CONNECTED_HISTORY_METRICS,
@@ -44,6 +44,11 @@ interface ScopedErrorState {
   readonly error: ClassifiedHistoryError;
 }
 
+function matchesRequest(report: HistoryReport, command: HistoryCommand) {
+  return report.partitionId === command.partitionId && report.authorityEpoch === command.authorityEpoch &&
+    report.querySeq === command.querySeq && report.windowDays === command.windowDays;
+}
+
 export function HistoryDashboard({
   partitionId,
   authorityEpoch,
@@ -71,7 +76,7 @@ export function HistoryDashboard({
   const [tableOpen, setTableOpen] = useState(true);
   const [activeBarIndex, setActiveBarIndex] = useState<number>(-1);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
-  const [unconfirmedClearContextKey, setUnconfirmedClearContextKey] = useState<string | null>(
+  const [unconfirmedMutationContextKey, setUnconfirmedMutationContextKey] = useState<string | null>(
     null,
   );
 
@@ -85,12 +90,9 @@ export function HistoryDashboard({
   const mountedRef = useRef(true);
   const querySeqRef = useRef(0);
   const requestTokenRef = useRef(0);
+  const pendingMutationRef = useRef<number | null>(null);
   const liveContextKeyRef = useRef(contextKey);
   liveContextKeyRef.current = contextKey;
-  const livePartitionIdRef = useRef(normalizedPartitionId);
-  livePartitionIdRef.current = normalizedPartitionId;
-  const liveAuthorityEpochRef = useRef(authorityEpoch);
-  liveAuthorityEpochRef.current = authorityEpoch;
   const liveWindowDaysRef = useRef(windowDays);
   liveWindowDaysRef.current = windowDays;
   const liveCanManageRef = useRef(canManage);
@@ -109,6 +111,7 @@ export function HistoryDashboard({
   // Synchronous cleanup on partition/epoch switch so previous partition stats or open dialogs never flash.
   if (boundContextKey !== contextKey) {
     setBoundContextKey(contextKey);
+    pendingMutationRef.current = null;
     setWindowDays(DEFAULT_HISTORY_WINDOW_DAYS);
     setSelectedMetric(DEFAULT_HISTORY_METRIC);
     setLoading(hasValidContext);
@@ -119,16 +122,21 @@ export function HistoryDashboard({
     setConfirmClearOpen(false);
     setActiveBarIndex(-1);
     setLiveAnnouncement('');
-    setUnconfirmedClearContextKey(null);
+    setUnconfirmedMutationContextKey(null);
   }
 
   // Synchronous cleanup on management revocation (`canManage: true -> false`).
   if (boundCanManage !== canManage) {
     setBoundCanManage(canManage);
-    if (!canManage) {
-      setManageOpen(false);
-      setConfirmClearOpen(false);
-    }
+    requestTokenRef.current += 1;
+    pendingMutationRef.current = null;
+    setManageOpen(false);
+    setConfirmClearOpen(false);
+    setMutatingOp(null);
+    setReportState(null);
+    setErrorState(null);
+    setLiveAnnouncement('');
+    setLoading(hasValidContext);
   }
 
   useEffect(() => {
@@ -173,6 +181,7 @@ export function HistoryDashboard({
       targetPartitionId: string,
       targetEpoch: number,
       targetWindowDays: InsightsWindowDays,
+      afterConflict = false,
     ): Promise<void> => {
       if (!targetPartitionId || !Number.isSafeInteger(targetEpoch) || targetEpoch < 1) {
         return;
@@ -182,6 +191,7 @@ export function HistoryDashboard({
       const myQuerySeq = ++querySeqRef.current;
 
       setLoading(true);
+      setLiveAnnouncement('');
       setMutatingOp(null);
       setReportState(null);
       setErrorState(null);
@@ -216,16 +226,13 @@ export function HistoryDashboard({
         }
 
         const { report } = reply;
-        if (
-          report.partitionId !== targetPartitionId ||
-          report.authorityEpoch !== targetEpoch ||
-          report.querySeq !== myQuerySeq ||
-          report.windowDays !== targetWindowDays
-        ) {
+        if (!matchesRequest(report, command)) {
+          setErrorState({ contextKey: expectedContextKey, error: classifyHistoryError('UNAVAILABLE') });
           return;
         }
+        if (afterConflict) setLiveAnnouncement('统计设置版本已变化，已自动同步最新状态。');
 
-        setUnconfirmedClearContextKey(prev => (prev === expectedContextKey ? null : prev));
+        setUnconfirmedMutationContextKey(prev => (prev === expectedContextKey ? null : prev));
         setErrorState(null);
         setReportState({
           contextKey: expectedContextKey,
@@ -259,7 +266,7 @@ export function HistoryDashboard({
     [],
   );
 
-  // Trigger initial read on mount and whenever `(partitionId, authorityEpoch)` changes.
+  // Refresh after a role change, retaining the current window only for the same partition and epoch.
   useEffect(() => {
     requestTokenRef.current += 1;
     if (!hasValidContext) {
@@ -268,10 +275,8 @@ export function HistoryDashboard({
       setErrorState(null);
       return;
     }
-    const initialWindow = DEFAULT_HISTORY_WINDOW_DAYS;
-    liveWindowDaysRef.current = initialWindow;
-    void executeRead(normalizedPartitionId, authorityEpoch, initialWindow);
-  }, [hasValidContext, normalizedPartitionId, authorityEpoch, executeRead]);
+    void executeRead(normalizedPartitionId, authorityEpoch, liveWindowDaysRef.current);
+  }, [hasValidContext, normalizedPartitionId, authorityEpoch, canManage, executeRead]);
 
   const activeReport =
     reportState &&
@@ -317,8 +322,8 @@ export function HistoryDashboard({
   const inspectedItem =
     resolvedActiveBarIndex >= 0 ? projectedItems[resolvedActiveBarIndex] ?? null : null;
 
-  const isClearLockedByUnconfirmed =
-    unconfirmedClearContextKey !== null && unconfirmedClearContextKey === contextKey;
+  const isMutationUnconfirmed =
+    unconfirmedMutationContextKey !== null && unconfirmedMutationContextKey === contextKey;
 
   function handleSelectWindow(nextWindow: InsightsWindowDays) {
     if (!hasValidContext || mutatingOp !== null) return;
@@ -371,106 +376,74 @@ export function HistoryDashboard({
     }
   }
 
-  async function handleToggleEnabled() {
-    if (!canManage || !liveCanManageRef.current || !activeReport || mutatingOp !== null) {
-      return;
-    }
-    const targetPartitionId = normalizedPartitionId;
-    const targetEpoch = authorityEpoch;
-    const targetWindow = windowDays;
-    const expectedContextKey = `${targetPartitionId}:${targetEpoch}`;
-    const targetEnabled = !activeReport.insightsEnabled;
-    const expectedRev = activeReport.insightsRev;
-    const mutationId = createInsightsMutationId('set');
+  async function handleManagement(op: 'setEnabled' | 'clear') {
+    // A second click can arrive before React commits the disabled state.
+    if (!canManage || !liveCanManageRef.current || !activeReport || pendingMutationRef.current !== null ||
+        mutatingOp !== null || isMutationUnconfirmed || (op === 'clear' && !confirmClearOpen)) return;
     const myToken = ++requestTokenRef.current;
-    const myQuerySeq = ++querySeqRef.current;
-
-    setMutatingOp('setEnabled');
-    setErrorState(null);
-
+    pendingMutationRef.current = myToken;
+    const enabled = op === 'clear' ? activeReport.insightsEnabled : !activeReport.insightsEnabled;
     const command: HistoryCommand = {
-      partitionId: targetPartitionId,
-      authorityEpoch: targetEpoch,
-      querySeq: myQuerySeq,
-      windowDays: targetWindow,
-      op: 'setEnabled',
-      expectedRev,
-      enabled: targetEnabled,
-      mutationId,
+      partitionId: normalizedPartitionId,
+      authorityEpoch,
+      querySeq: ++querySeqRef.current,
+      windowDays,
+      op,
+      expectedRev: activeReport.insightsRev,
+      ...(op === 'setEnabled' ? { enabled } : {}),
+      mutationId: createInsightsMutationId(op === 'clear' ? 'clr' : 'set'),
     };
+    const current = () => mountedRef.current && myToken === requestTokenRef.current &&
+      liveContextKeyRef.current === contextKey && liveCanManageRef.current;
+    setMutatingOp(op);
+    setErrorState(null);
+    setLiveAnnouncement('');
 
     try {
-      const reply = await runRef.current(command);
-      if (
-        !mountedRef.current ||
-        myToken !== requestTokenRef.current ||
-        liveContextKeyRef.current !== expectedContextKey
-      ) {
+      let reply: HistoryReply | null;
+      try {
+        reply = await runRef.current(command);
+      } catch {
+        reply = null;
+      }
+      if (!current()) return;
+      if (op === 'clear') {
+        pendingFocusManageRef.current = true;
+        setConfirmClearOpen(false);
+      }
+      if (!reply?.ok && (reply?.code === 'REV_CONFLICT' ||
+          reply?.code === 'INSIGHTS_REV_CONFLICT' || reply?.code === 'MUTATION_ID_CONFLICT')) {
+        // A concurrent change is reconciled by reading once, never by retrying a write.
+        await executeRead(normalizedPartitionId, authorityEpoch, windowDays, true);
         return;
       }
-
-      if (!reply || !reply.ok) {
-        const code = reply && !reply.ok && reply.code ? reply.code : 'UNAVAILABLE';
-        if (
-          code === 'REV_CONFLICT' ||
-          code === 'INSIGHTS_REV_CONFLICT' ||
-          code === 'MUTATION_ID_CONFLICT'
-        ) {
-          setMutatingOp(null);
-          await executeRead(targetPartitionId, targetEpoch, targetWindow);
-          if (mountedRef.current && liveContextKeyRef.current === expectedContextKey) {
-            setLiveAnnouncement('统计设置版本已变化，已自动同步最新状态。');
-          }
-          return;
-        }
-        // Never falsely display paused/enabled or stale data when service is unreachable or outcome is unknown.
+      const report = reply?.ok ? reply.report : undefined;
+      // A mutation returns its own transaction's snapshot. Changing the switch
+      // and clearing both advance exactly one revision; a clear preserves the switch.
+      if (!report || !matchesRequest(report, command) ||
+          report.insightsRev !== activeReport.insightsRev + 1 ||
+          report.insightsEnabled !== enabled || (op === 'clear' && hasAnyRecordedHistory(report))) {
+        const code = reply && !reply.ok && reply.code !== 'UNAVAILABLE'
+          ? reply.code : 'TIMEOUT_UNCONFIRMED';
+        if (code === 'TIMEOUT_UNCONFIRMED') setUnconfirmedMutationContextKey(contextKey);
         setReportState(null);
-        setErrorState({
-          contextKey: expectedContextKey,
-          error: classifyHistoryError(code),
-        });
+        setErrorState({ contextKey, error: classifyHistoryError(code) });
         return;
       }
 
-      const { report } = reply;
-      if (
-        report.partitionId !== targetPartitionId ||
-        report.authorityEpoch !== targetEpoch ||
-        report.querySeq !== myQuerySeq
-      ) {
-        return;
-      }
-
-      setReportState({
-        contextKey: expectedContextKey,
-        windowDays: report.windowDays,
-        report,
-      });
-      setLiveAnnouncement(
-        report.insightsEnabled
-          ? '已恢复按天记录本机统计，停计期间不回填。'
-          : '已暂停记录，历史统计仍保留。',
-      );
-    } catch {
-      if (
-        mountedRef.current &&
-        myToken === requestTokenRef.current &&
-        liveContextKeyRef.current === expectedContextKey
-      ) {
-        setReportState(null);
-        setErrorState({
-          contextKey: expectedContextKey,
-          error: classifyHistoryError('UNAVAILABLE'),
-        });
+      setUnconfirmedMutationContextKey(null);
+      setReportState({ contextKey, windowDays, report });
+      if (op === 'clear') {
+        setActiveBarIndex(-1);
+        setLiveAnnouncement('已清空当前资料库的历史统计，收藏、足迹和媒体不受影响。');
+      } else {
+        setLiveAnnouncement(enabled
+          ? '已开启本机统计，暂停期间的操作不会补记。'
+          : '已暂停记录，历史统计仍保留。');
       }
     } finally {
-      if (
-        mountedRef.current &&
-        myToken === requestTokenRef.current &&
-        liveContextKeyRef.current === expectedContextKey
-      ) {
-        setMutatingOp(null);
-      }
+      if (pendingMutationRef.current === myToken) pendingMutationRef.current = null;
+      if (current()) setMutatingOp(null);
     }
   }
 
@@ -479,7 +452,7 @@ export function HistoryDashboard({
       !canManage ||
       !activeReport ||
       mutatingOp !== null ||
-      isClearLockedByUnconfirmed
+      isMutationUnconfirmed
     ) {
       return;
     }
@@ -520,117 +493,6 @@ export function HistoryDashboard({
     }
   }
 
-  async function handleConfirmClear() {
-    if (
-      !canManage ||
-      !liveCanManageRef.current ||
-      !activeReport ||
-      mutatingOp !== null ||
-      isClearLockedByUnconfirmed
-    ) {
-      return;
-    }
-
-    const targetPartitionId = normalizedPartitionId;
-    const targetEpoch = authorityEpoch;
-    const targetWindow = windowDays;
-    const expectedContextKey = `${targetPartitionId}:${targetEpoch}`;
-    const expectedRev = activeReport.insightsRev;
-    const mutationId = createInsightsMutationId('clr');
-    const myToken = ++requestTokenRef.current;
-    const myQuerySeq = ++querySeqRef.current;
-
-    setMutatingOp('clear');
-    setErrorState(null);
-
-    const command: HistoryCommand = {
-      partitionId: targetPartitionId,
-      authorityEpoch: targetEpoch,
-      querySeq: myQuerySeq,
-      windowDays: targetWindow,
-      op: 'clear',
-      expectedRev,
-      mutationId,
-    };
-
-    try {
-      const reply = await runRef.current(command);
-      if (
-        !mountedRef.current ||
-        myToken !== requestTokenRef.current ||
-        liveContextKeyRef.current !== expectedContextKey
-      ) {
-        return;
-      }
-
-      pendingFocusManageRef.current = true;
-      setConfirmClearOpen(false);
-
-      if (!reply || !reply.ok) {
-        const code = reply && !reply.ok && reply.code ? reply.code : 'UNAVAILABLE';
-        if (code === 'TIMEOUT_UNCONFIRMED') {
-          setUnconfirmedClearContextKey(expectedContextKey);
-        }
-        if (
-          code === 'REV_CONFLICT' ||
-          code === 'INSIGHTS_REV_CONFLICT' ||
-          code === 'MUTATION_ID_CONFLICT'
-        ) {
-          setMutatingOp(null);
-          await executeRead(targetPartitionId, targetEpoch, targetWindow);
-          return;
-        }
-        setReportState(null);
-        setErrorState({
-          contextKey: expectedContextKey,
-          error: classifyHistoryError(code),
-        });
-        return;
-      }
-
-      const { report } = reply;
-      if (
-        report.partitionId !== targetPartitionId ||
-        report.authorityEpoch !== targetEpoch ||
-        report.querySeq !== myQuerySeq
-      ) {
-        return;
-      }
-
-      setUnconfirmedClearContextKey(null);
-      setReportState({
-        contextKey: expectedContextKey,
-        windowDays: report.windowDays,
-        report,
-      });
-      setActiveBarIndex(-1);
-      setLiveAnnouncement('已清空当前资料库的历史统计，收藏、足迹和媒体不受影响。');
-    } catch {
-      if (
-        mountedRef.current &&
-        myToken === requestTokenRef.current &&
-        liveContextKeyRef.current === expectedContextKey
-      ) {
-        pendingFocusManageRef.current = true;
-        setConfirmClearOpen(false);
-        setUnconfirmedClearContextKey(expectedContextKey);
-        setReportState(null);
-        setErrorState({
-          contextKey: expectedContextKey,
-          error: classifyHistoryError('TIMEOUT_UNCONFIRMED'),
-        });
-      }
-    } finally {
-      if (
-        mountedRef.current &&
-        myToken === requestTokenRef.current &&
-        liveContextKeyRef.current === expectedContextKey
-      ) {
-        setMutatingOp(null);
-      }
-    }
-  }
-
   const hasHistory = activeReport ? hasAnyRecordedHistory(activeReport) : false;
   const hasPartial = activeReport ? hasPartialCoverageInConnectedMetrics(activeReport) : false;
   const barGridStyle = {
@@ -662,9 +524,9 @@ export function HistoryDashboard({
               </h2>
               <span
                 className="xh-insights-badge xh-insights-badge-warn"
-                data-testid="xh-history-acceptance-badge"
+                data-testid="xh-history-local-badge"
               >
-                仅验收版 · 本机资料库
+                本机资料库
               </span>
               {activeReport ? (
                 <span
@@ -785,7 +647,7 @@ export function HistoryDashboard({
                   className="xh-insights-switch"
                   disabled={mutatingOp !== null}
                   onClick={() => {
-                    void handleToggleEnabled();
+                    void handleManagement('setEnabled');
                   }}
                 >
                   <span className="xh-insights-switch-thumb" aria-hidden="true" />
@@ -804,7 +666,7 @@ export function HistoryDashboard({
                 type="button"
                 className="xh-insights-btn xh-insights-btn-danger"
                 data-testid="xh-history-clear-trigger"
-                disabled={mutatingOp !== null || isClearLockedByUnconfirmed}
+                disabled={mutatingOp !== null || isMutationUnconfirmed}
                 onClick={handleOpenClearDialog}
               >
                 清空历史统计…
@@ -871,10 +733,10 @@ export function HistoryDashboard({
               >
                 <div className="xh-insights-banner-copy">
                   <span className="xh-insights-banner-title">
-                    已暂停记录，历史统计仍保留
+                    {hasHistory ? '已暂停记录，历史统计仍保留' : '已暂停记录'}
                   </span>
                   <p className="xh-insights-banner-detail">
-                    暂停期间的操作不会补记。{canManage ? '可随时在「管理统计」中重新开启或清空。' : '当前为只读查看。'}
+                    暂停期间的操作不会补记。{canManage ? '可在「管理统计」开启记录或清空已有统计。' : '当前为只读查看。'}
                   </p>
                 </div>
               </div>
@@ -1197,7 +1059,7 @@ export function HistoryDashboard({
                 aria-busy={mutatingOp === 'clear' ? 'true' : undefined}
                 disabled={mutatingOp === 'clear'}
                 onClick={() => {
-                  void handleConfirmClear();
+                  void handleManagement('clear');
                 }}
               >
                 确认清空

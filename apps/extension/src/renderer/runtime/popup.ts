@@ -17,9 +17,9 @@ import {
   type LibraryWatchServerEvent,
   type SaveRequest,
   type SaveResult,
+  localHistoryAvailable,
 } from '../../messaging/registry';
 
-declare const __XH_TEST__: boolean;
 
 export interface XPageContext {
   viewer: string;
@@ -232,7 +232,7 @@ export function runInsightsHistoryRequest(
   input: InsightsHistoryRequest,
   options?: { readonly historyExperimentEnabled?: boolean },
 ): Promise<HistoryReply> {
-  if (typeof __XH_TEST__ === 'undefined' || !__XH_TEST__ || options?.historyExperimentEnabled === false) {
+  if (!localHistoryAvailable || options?.historyExperimentEnabled === false) {
     return Promise.resolve({ ok: false, code: 'UNAVAILABLE' });
   }
   if (!validInsightsHistoryMessage(input)) {
