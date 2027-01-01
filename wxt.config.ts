@@ -14,6 +14,7 @@ export default defineConfig({
     version: numeric,
     version_name: version,
     incognito: 'not_allowed',
-    permissions: ['storage', 'nativeMessaging'],
+    permissions: ['storage', 'nativeMessaging', 'alarms'],
+    optional_permissions: ['notifications'],
   },
 });

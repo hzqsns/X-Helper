@@ -3,13 +3,23 @@ import {
   createExtensionInsightsService,
   type ExtensionInsightsService,
 } from '../business/insights';
+import {
+  createExtensionRecallService,
+  type ExtensionRecallService,
+} from '../business/recall';
 import { nextMedia, finishSwitched } from '../business/migration/media';
 import {
   createExtensionRefCardSender,
   type VerifyTabDisplayedPostReply,
 } from '../business/reference-card';
 import { handleOf } from '@xh/domain';
-import { isValidPartitionId } from '@xh/contracts';
+import {
+  isValidPartitionId,
+  type RecallContext,
+  type RecallHostState,
+  type RecallReply,
+  type RecallRequest,
+} from '@xh/contracts';
 import {
   actions,
   validLibraryWatchMessage,
@@ -17,16 +27,24 @@ import {
   type LibraryRequest,
   type LibraryReply,
   type LibraryWatchServerEvent,
+  type RecallInvalidationEvent,
   type SendRefCardRequest,
   type SendRefCardResult,
 } from '../../messaging/registry';
 import { createExtensionStorageRouter } from './router';
 import { binding } from '../core/storage/bindings';
 import { createIndexedDbExtensionBackend } from '../core/storage/idb-backend';
+import { getIdbRecallHost, runIdbRecall } from '../core/storage/recall';
 import { createExtensionIdbProvider, type ExtensionDbBackend } from '../core/storage/repositories';
 import { createSharedCoreRpcClient } from '../core/native-messaging/core-rpc-client';
 import { connectNative } from '../core/native-messaging/port';
 import { activePost, activeTab } from '../core/active-tab';
+import {
+  createChromeRecallHostPlatform,
+  createExtensionRecallDeliveryController,
+  type ExtensionRecallDeliveryController,
+  type RecallHostPlatform,
+} from '../core/recall-delivery';
 import type { DownloadCache, SharedCoreRpcClient } from '../core/ports';
 
 const failure = (message: string): LibraryReply => ({ ok: false, message });
@@ -46,10 +64,40 @@ export interface AssembleLibraryDeps {
     authorHandle: string;
     routePathname: string;
   }) => Promise<VerifyTabDisplayedPostReply | null>;
+  queryTabViewerFn?: (tabId: number) => Promise<string | null>;
+  runIdbRecallFn?: (
+    backend: ExtensionDbBackend,
+    request: RecallRequest,
+    context: RecallContext,
+  ) => Promise<RecallReply>;
+  getIdbRecallHostFn?: (backend: ExtensionDbBackend) => Promise<RecallHostState | undefined>;
+  recallPlatform?: RecallHostPlatform;
+  recallDeliveryReleaseEnabled?: boolean;
+  createRecallToken?: () => string;
   createPartitionId?: () => string;
   createMutationId?: () => string;
   now?: () => number;
   timeZone?: () => string;
+}
+
+async function defaultQueryTabViewer(tabId: number): Promise<string | null> {
+  if (!Number.isSafeInteger(tabId) || tabId < 0) return null;
+  try {
+    if (typeof chrome !== 'undefined' && typeof chrome.tabs?.get === 'function') {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab?.url && new URL(tab.url).origin !== 'https://x.com') {
+        return null;
+      }
+    }
+    const raw: unknown = await chrome.tabs.sendMessage(
+      tabId,
+      { type: 'filter.viewer' },
+      { frameId: 0 },
+    );
+    return typeof raw === 'string' && raw.length > 0 && raw === handleOf(raw) ? raw : null;
+  } catch {
+    return null;
+  }
 }
 
 async function defaultVerifyTabPost(params: {
@@ -92,20 +140,53 @@ export interface InsightsWatchPortLike {
   onDisconnect: { addListener(fn: () => void): void };
 }
 
+export interface RecallWatchPortLike {
+  postMessage(msg: RecallInvalidationEvent): void;
+  disconnect(): void;
+  onDisconnect: { addListener(fn: () => void): void };
+}
+
 export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   library: (input: LibraryRequest) => Promise<LibraryReply>;
   insights: ExtensionInsightsService;
+  recall: ExtensionRecallService;
+  delivery: ExtensionRecallDeliveryController;
+  notifyRecallChanged: () => void;
   sendRefCard: (tabId: number, input: Omit<SendRefCardRequest, 'type'>) => Promise<SendRefCardResult>;
   attachWatchPort: (port: LibraryWatchPortLike) => void;
   attachInsightsWatchPort: (port: InsightsWatchPortLike) => void;
+  attachRecallWatchPort: (port: RecallWatchPortLike) => void;
 } {
   const backend = deps.backend ?? createIndexedDbExtensionBackend();
   const extIdb = createExtensionIdbProvider(backend);
-  const sharedRpc = deps.sharedRpc ?? createSharedCoreRpcClient({ connectNative });
+  const recallWatchPorts = new Set<RecallWatchPortLike>();
+  function notifyRecallChanged(): void {
+    for (const port of [...recallWatchPorts]) {
+      try {
+        port.postMessage({ type: 'recall.changed' });
+      } catch {
+        recallWatchPorts.delete(port);
+      }
+    }
+  }
+  const sharedRpc =
+    deps.sharedRpc ??
+    createSharedCoreRpcClient({
+      connectNative,
+      onAuthorityChangedBroadcast: () => notifyRecallChanged(),
+      onPartitionInvalidatedBroadcast: () => notifyRecallChanged(),
+    });
+  if (deps.sharedRpc) {
+    deps.sharedRpc.onPartitionInvalidated(() => notifyRecallChanged());
+  }
   const bindingStore = deps.bindingStore ?? binding;
   const activeTabFn = deps.activeTabFn ?? activeTab;
   const activePostFn = deps.activePostFn ?? activePost;
   const verifyTabPost = deps.verifyTabPostFn ?? defaultVerifyTabPost;
+  const queryTabViewer = deps.queryTabViewerFn ?? defaultQueryTabViewer;
+  const runLocalRecallWithBackend = deps.runIdbRecallFn ?? runIdbRecall;
+  const getLocalHostWithBackend = deps.getIdbRecallHostFn ?? getIdbRecallHost;
+  const recallPlatform = deps.recallPlatform ?? createChromeRecallHostPlatform();
   const createPartitionId = deps.createPartitionId ?? (() => 'part_' + crypto.randomUUID().replaceAll('-', ''));
   const createMutationId = deps.createMutationId ?? (() => crypto.randomUUID());
   const now = deps.now ?? (() => Date.now());
@@ -140,7 +221,63 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       insightsWatchPorts.delete(port);
     });
   }
-  const router = createExtensionStorageRouter({ extIdb, sharedRpc, cache: deps.cache ?? downloadCache });
+  const delivery = createExtensionRecallDeliveryController({
+    getLedger: partitionId => extIdb.getAuthorityState(partitionId),
+    runLocalRecall: (request, context) => runLocalRecallWithBackend(backend, request, context),
+    getLocalRecallHost: () => getLocalHostWithBackend(backend),
+    now,
+    timeZone,
+    platform: recallPlatform,
+    ...(deps.recallDeliveryReleaseEnabled !== undefined
+      ? { deliveryReleaseEnabled: deps.recallDeliveryReleaseEnabled }
+      : {}),
+    ...(deps.createRecallToken ? { createToken: deps.createRecallToken } : {}),
+    onInvalidate: () => notifyRecallChanged(),
+  });
+  function attachRecallWatchPort(port: RecallWatchPortLike): void {
+    recallWatchPorts.add(port);
+    port.onDisconnect.addListener(() => {
+      recallWatchPorts.delete(port);
+    });
+    void delivery.checkDueAndSync('wakeup');
+  }
+  const router = createExtensionStorageRouter({
+    extIdb,
+    sharedRpc,
+    cache: deps.cache ?? downloadCache,
+    loadPairingAuth: async partitionId => {
+      const saved = await bindingStore(partitionId);
+      return saved?.token ?? null;
+    },
+    savePairingAuth: async (partitionId, token) => {
+      const existing = await bindingStore(partitionId);
+      await bindingStore(partitionId, { ...existing, token });
+    },
+    beforeMigrationFreeze: partitionId => delivery.pauseForMigration(partitionId),
+    afterMigrationSettled: (partitionId, outcome) => delivery.settleMigration(partitionId, outcome),
+  });
+  const recall = createExtensionRecallService({
+    listLocalPartitions: () => extIdb.listPartitions(),
+    getLocalLedger: partitionId => extIdb.getAuthorityState(partitionId),
+    runLocalRecall: (request, context) => runLocalRecallWithBackend(backend, request, context),
+    runSharedRecall: request => router.sharedRecall(request),
+    inspectPairingAccess: partitionId => router.inspectPairingRecallAccess(partitionId),
+    requestPairingRecallGrant: partitionId => router.requestRecallGrant(partitionId),
+    reconcileSharedRecallMutation: async (partitionId, mutationId) => {
+      const auth = await router.resolvePairingAuth(partitionId);
+      if (!auth) {
+        return { ok: false, code: 'UNPAIRED', error: '缺少配对令牌' };
+      }
+      return sharedRpc.reconcileMutation(auth, mutationId);
+    },
+    hasNotificationPermission: () => delivery.hasEffectiveNotificationPermission(),
+    isDeliveryReleaseEnabled: () => delivery.isReleaseEnabled(),
+    queryTabViewer,
+    onLocalReply: reply => delivery.applyLocalReplySideEffects(reply),
+    onStateMutated: () => notifyRecallChanged(),
+    now,
+    timeZone,
+  });
   const busy = new Set<string>();
   const sendRefCard = createExtensionRefCardSender({
     extIdb,
@@ -168,10 +305,17 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         const link = await bindingStore(partitionId);
         if (link && !busy.has(partitionId)) {
           busy.add(partitionId);
-          try { await finishSwitched(backend, link, ledger); } finally { busy.delete(partitionId); }
+          try { await finishSwitched(backend, link, ledger, bindingStore); } finally { busy.delete(partitionId); }
         }
-        return { partitionId, displayHandle, mode, pendingMedia: link?.media?.queue.length ?? 0,
-          failedMedia: link?.media?.failed?.map(item => item.postId), canCancel: ledger.migrationPhase === 'FWD_COPY_VERIFY' };
+        return {
+          partitionId,
+          displayHandle,
+          mode,
+          paired: Boolean(link),
+          pendingMedia: link?.media?.queue.length ?? 0,
+          failedMedia: link?.media?.failed?.map(item => item.postId),
+          canCancel: ledger.migrationPhase === 'FWD_COPY_VERIFY',
+        };
       }));
       return {
         ok: true,
@@ -187,7 +331,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     if (linked) {
       router.setPairingAuth(linked.token);
       if (action !== 'search' || !busy.has(partitionId)) {
-        await finishSwitched(backend, linked, ledger);
+        await finishSwitched(backend, linked, ledger, bindingStore);
       }
     }
     if (action === 'cancelMigration') {
@@ -200,26 +344,66 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         await bindingStore(partitionId, linked);
         await sharedRpc.invokeRaw('core.migrateAbortForward', { partitionId, migrationId }, linked.token).catch(() => {});
       }
+      await delivery.settleMigration(partitionId, 'aborted_ext');
       return { ok: true, canCancel: false, message: '已恢复扩展写入。如桌面仍冻结，请在桌面中止本次复制' };
     }
-    if (action === 'media') return linked ? nextMedia(backend, sharedRpc, linked) : failure('请先配对');
+    if (action === 'media') return linked ? nextMedia(backend, sharedRpc, linked, bindingStore) : failure('请先配对');
+    if (action === 'grantRecall') {
+      if (!linked || linked.token.partitionId !== partitionId) {
+        return failure('请先完成桌面连接配对，再申请管理回顾');
+      }
+      if (linked.migration || ledger.migrationPhase !== 'IDLE') {
+        return failure('请先完成或取消当前迁移后再申请管理回顾');
+      }
+      const granted = await router.requestRecallGrant(partitionId);
+      if (!granted.ok) {
+        return failure(
+          granted.code === 'FORBIDDEN'
+            ? granted.error.includes('检查权限')
+              ? granted.error
+              : '桌面端未授予管理回顾权限，或当前配对缺少设置管理基础权限（请在桌面配对管理中检查权限）'
+            : granted.error,
+        );
+      }
+      notifyRecallChanged();
+      return {
+        ok: true,
+        message: '已在桌面确认「那年今日」回顾管理权限',
+      };
+    }
     if (linked?.media?.queue.length && ['pair', 'reverse', 'migrate', 'previewMigrate'].includes(action)) {
       return failure('请先完成归档媒体迁移');
     }
     if (action === 'pair') {
       if (linked?.migration || linked?.pendingMutation) return failure('请先核对未完成的操作');
+      const recallCheck = await recall.reconcilePendingSharedRecall(partitionId);
+      if (!recallCheck.ok) return failure(recallCheck.error);
       const out = await router.pairWithSharedCore({ profileLabel: input.profileLabel?.trim() ?? '',
         incomingHandle: viewer, requestedPartitionId: partitionId });
       if (!out.ok || out.token.partitionId !== partitionId) return failure('未获授权，请检查本机 Host、桌面确认和账号分区');
       await bindingStore(partitionId, { ...linked, token: out.token });
+      notifyRecallChanged();
       return { ok: true, message: '已配对，存储位置保持不变' };
     }
     if (action === 'previewMigrate') {
       if (linked?.pendingMutation) return failure('请先核对未完成的保存请求');
+      const recallCheck = await recall.reconcilePendingSharedRecall(partitionId);
+      if (!recallCheck.ok) return failure(recallCheck.error);
       if (!linked || linked.token.partitionId !== partitionId) return failure('请先完成桌面配对');
       if (linked.migration?.reverse) return failure('请先继续上次迁移');
       if (ledger.mode === 'SHARED_SQLITE' && !ledger.migrationPhase.endsWith('COMMITTING')) {
         return failure('当前资料库已处于桌面共享模式');
+      }
+      if (ledger.migrationPhase === 'IDLE') {
+        const precheck = await router.preflightMigrationAccess(partitionId, linked.token, ledger);
+        if (!precheck.ok) {
+          return {
+            ...failure(precheck.error),
+            ...(precheck.code === 'FORBIDDEN' && precheck.error.includes('申请管理回顾')
+              ? { requiresRecallGrant: true }
+              : {}),
+          };
+        }
       }
       const summary = await extIdb.summarizeForwardMigration({ partitionId, nowMs: now() });
       if (!summary.ok) return failure(summary.error);
@@ -241,6 +425,8 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     }
     if (action === 'migrate' || action === 'reverse') {
       if (linked?.pendingMutation) return failure('请先核对未完成的保存请求');
+      const recallCheck = await recall.reconcilePendingSharedRecall(partitionId);
+      if (!recallCheck.ok) return failure(recallCheck.error);
       if (!linked || linked.token.partitionId !== partitionId) return failure('请先完成桌面配对');
       const reverse = action === 'reverse';
       if (linked.migration && linked.migration.reverse !== reverse) return failure('请先继续上次迁移');
@@ -260,17 +446,40 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         const result = await router.reconcilePendingMigration(partitionId);
         if (!result.ok) return failure(result.error);
       } else if ((ledger.mode === 'SHARED_SQLITE') === reverse) {
+        if (ledger.migrationPhase === 'IDLE') {
+          const precheck = await router.preflightMigrationAccess(partitionId, linked.token, ledger);
+          if (!precheck.ok) {
+            return {
+              ...failure(precheck.error),
+              ...(precheck.code === 'FORBIDDEN' && precheck.error.includes('申请管理回顾')
+                ? { requiresRecallGrant: true }
+                : {}),
+            };
+          }
+        }
         linked.migration ??= { id: crypto.randomUUID(), reverse };
         await bindingStore(partitionId, linked);
         const params = { partitionId, migrationId: linked.migration.id };
         const out = reverse ? await router.reverseMigratePartitionToExtensionIdb(params) :
           await router.migratePartitionToSharedCore(params);
-        if (!out.ok) return { ...failure(out.error), canCancel:
-          (await extIdb.getAuthorityState(partitionId))?.migrationPhase === 'FWD_COPY_VERIFY' };
+        if (!out.ok) {
+          const latestAfterFail = await extIdb.getAuthorityState(partitionId);
+          if (latestAfterFail?.migrationPhase === 'IDLE' && linked.migration) {
+            delete linked.migration;
+            await bindingStore(partitionId, linked);
+          }
+          return {
+            ...failure(out.error),
+            canCancel: latestAfterFail?.migrationPhase === 'FWD_COPY_VERIFY',
+            ...(out.code === 'FORBIDDEN' && out.error.includes('申请管理回顾')
+              ? { requiresRecallGrant: true }
+              : {}),
+          };
+        }
       }
       const updated = await extIdb.getAuthorityState(partitionId);
       if (!updated) return failure('迁移状态待核对');
-      await finishSwitched(backend, linked, updated);
+      await finishSwitched(backend, linked, updated, bindingStore);
       const pendingMedia = linked.media?.queue.length ?? 0;
       const text = reverse ? '已回迁至扩展' : '已迁移至桌面共享库';
       return { ok: true, pendingMedia, message: text + (pendingMedia ? '，待迁移媒体 ' + pendingMedia + ' 项' : '') };
@@ -388,6 +597,8 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     busy.add(key);
     const shouldBroadcastLocalChange =
       input.action === 'create' ||
+      input.action === 'pair' ||
+      input.action === 'grantRecall' ||
       input.action === 'migrate' ||
       input.action === 'reverse' ||
       input.action === 'cancelMigration' ||
@@ -395,6 +606,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       input.action === 'reconcile';
     if (input.action === 'migrate' || input.action === 'reverse') {
       notifyInsightsWatchers();
+      notifyRecallChanged();
     }
     try {
       return await runPerformSafely(input);
@@ -402,6 +614,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       busy.delete(key);
       if (shouldBroadcastLocalChange) {
         notifyInsightsWatchers();
+        notifyRecallChanged();
       }
     }
   };
@@ -517,7 +730,17 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     });
   }
 
-  return { library, insights, sendRefCard, attachWatchPort, attachInsightsWatchPort };
+  return {
+    library,
+    insights,
+    recall,
+    delivery,
+    notifyRecallChanged,
+    sendRefCard,
+    attachWatchPort,
+    attachInsightsWatchPort,
+    attachRecallWatchPort,
+  };
 }
 
 export function assembleLibrary(deps: AssembleLibraryDeps = {}) {

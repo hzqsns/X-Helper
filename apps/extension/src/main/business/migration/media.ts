@@ -17,15 +17,16 @@ export async function prepareMedia(backend: ExtensionDbBackend, link: Binding) {
 }
 
 export async function finishSwitched(backend: ExtensionDbBackend, link: Binding,
-  ledger: import('@xh/contracts').AuthorityLedgerRecord) {
+  ledger: import('@xh/contracts').AuthorityLedgerRecord, store: typeof binding = binding) {
   if (!link.migration || ledger.migrationPhase !== 'IDLE' ||
       link.migration.reverse !== (ledger.mode === 'EXT_IDB')) return;
   await prepareMedia(backend, link);
   delete link.migration;
-  await binding(ledger.partitionId, link);
+  await store(ledger.partitionId, link);
 }
 
-export async function nextMedia(backend: ExtensionDbBackend, rpc: SharedCoreRpcClient, link: Binding): Promise<LibraryReply> {
+export async function nextMedia(backend: ExtensionDbBackend, rpc: SharedCoreRpcClient, link: Binding,
+  store: typeof binding = binding): Promise<LibraryReply> {
   const current = link.media;
   // Only an explicit new run retries the deferred jobs.
   if (current && !current.queue.length && current.failed?.length) {
@@ -48,7 +49,7 @@ export async function nextMedia(backend: ExtensionDbBackend, rpc: SharedCoreRpcC
     current.queue.shift();
     current.index = 0;
     delete current.parts;
-    await binding(partitionId, link);
+    await store(partitionId, link);
     return { ok: true, pendingMedia: current.queue.length, failedMedia: current.failed.map(item => item.postId),
       message: '媒体缺失或校验失败，请保留副本并重试。未完成 ' + current.failed.length + ' 项' };
   }
@@ -92,7 +93,7 @@ export async function nextMedia(backend: ExtensionDbBackend, rpc: SharedCoreRpcC
   } catch (error) {
     if (error instanceof Error && (error.name === 'NotFoundError' || error.message === 'INVALID_MEDIA')) return defer();
     current.index = 0;
-    await binding(partitionId, link);
+    await store(partitionId, link);
     return failed();
   }
   current.index++;
@@ -103,7 +104,7 @@ export async function nextMedia(backend: ExtensionDbBackend, rpc: SharedCoreRpcC
   }
   const left = current.queue.length;
   if (!left && !current.failed?.length) delete link.media;
-  await binding(partitionId, link);
+  await store(partitionId, link);
   const progress = current.index ? ' · 分片 ' + current.index + '/' + current.parts : '';
   return { ok: true, pendingMedia: left, failedMedia: current.failed?.map(item => item.postId), message: '媒体已处理 ' + (current.total - left) + '/' + current.total + progress };
 }

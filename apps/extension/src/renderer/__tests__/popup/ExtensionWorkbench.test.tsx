@@ -303,4 +303,193 @@ describe('ExtensionWorkbench live source X tab verification (P1-03)', () => {
     document.documentElement.removeAttribute('data-xh-theme');
     await act(async () => root.unmount());
   });
+
+  it('mounts RecallWorkbench standalone without any open X tab, wipes selected recall view on live X account switch, and exposes EXT_IDB grantRecall in pairing settings (F05)', async () => {
+    const tabs: TabEntry[] = []; // Zero X tabs open!
+    const sentMessages: { type?: string; action?: string }[] = [];
+
+    window.history.replaceState({}, '', '/workbench.html?section=recall');
+    Reflect.set(globalThis, 'chrome', {
+      runtime: {
+        getURL: (page: string) => `chrome-extension://testext/${page}`,
+        connect: vi.fn(() => ({
+          onMessage: { addListener: vi.fn() },
+          onDisconnect: { addListener: vi.fn() },
+          disconnect: vi.fn(),
+        })),
+        sendMessage: vi.fn(async (raw: unknown) => {
+          const req = raw as { type?: string; action?: string };
+          sentMessages.push(req);
+          if (req.type === 'recall.partitions') {
+            return {
+              ok: true,
+              partitions: [
+                {
+                  partitionId: 'part_01mori',
+                  authorityEpoch: 1,
+                  displayHandle: 'mori',
+                  stableAccountId: '88001',
+                  mode: 'EXT_IDB',
+                  canManage: true,
+                  canImport: true,
+                  canNotify: true,
+                },
+                {
+                  partitionId: 'part_02alice',
+                  authorityEpoch: 1,
+                  displayHandle: 'alice',
+                  stableAccountId: '88002',
+                  mode: 'EXT_IDB',
+                  canManage: true,
+                  canImport: true,
+                  canNotify: true,
+                },
+              ],
+            };
+          }
+          if (req.type === 'recall.run') {
+            const inner = (raw as { request?: { querySeq?: number } }).request;
+            return {
+              ok: true,
+              partitionId: 'part_01mori',
+              authorityEpoch: 1,
+              querySeq: inner?.querySeq ?? 1,
+              recallRev: 1,
+              localDate: '2026-12-31',
+              enabled: true,
+              timelineEnabled: true,
+              passiveEnabled: true,
+              ownerAccountId: '88001',
+              seen: false,
+              dismissed: false,
+              muted: false,
+              hasHistory: true,
+              yearCount: 1,
+              totalCount: 1,
+              years: [{ year: 2025, count: 1 }],
+              items: [
+                {
+                  partitionId: 'part_01mori',
+                  postId: '1001',
+                  authorHandle: 'mori',
+                  authorName: 'Mori',
+                  authorAccountId: '88001',
+                  publishedDate: '2025-12-31',
+                  publishedMonth: '2025-12',
+                  publishedAtMs: Date.UTC(2025, 11, 31, 9, 0, 0),
+                  text: '独立无 X 标签页时查看的往年今日记录',
+                  isExcerpt: false,
+                  externalLinks: [],
+                  source: 'official_archive',
+                  updatedAtMs: 100,
+                },
+              ],
+            };
+          }
+          if (req.type === 'library' && req.action === 'list') {
+            return {
+              ok: true,
+              message: 'ok',
+              partitions: [
+                {
+                  partitionId: 'part_01mori',
+                  displayHandle: 'mori',
+                  mode: 'EXT_IDB',
+                  paired: true,
+                },
+              ],
+            };
+          }
+          if (req.type === 'library' && req.action === 'grantRecall') {
+            return { ok: true, message: '已在桌面确认「那年今日」回顾管理权限' };
+          }
+          return { ok: true };
+        }),
+      },
+      storage: {
+        local: {
+          get: vi.fn(async () => ({})),
+        },
+      },
+      tabs: {
+        query: vi.fn(async (q: { active?: boolean }) => {
+          if (q.active) {
+            return [{ id: 999, url: 'chrome-extension://testext/workbench.html?section=recall' }];
+          }
+          return tabs.map(t => ({ id: t.id, url: t.url }));
+        }),
+        sendMessage: vi.fn(async (tabId: number, msg: { type?: string }) => {
+          const found = tabs.find(t => t.id === tabId);
+          if (!found) throw new Error('No tab');
+          if (msg.type === 'filter.viewer') return found.viewer;
+          if (msg.type === 'filter.visibility') return { showing: false, count: 0 };
+          return null;
+        }),
+      },
+    });
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<ExtensionWorkbench />);
+    });
+    await flush();
+
+    // 1. Recall entry button (`data-testid="recall-open"`) is active and starts in blank partition selection with 0 post leak
+    const openBtn = container.querySelector<HTMLButtonElement>('[data-testid="recall-open"]')!;
+    expect(openBtn).toBeTruthy();
+    expect(openBtn.getAttribute('aria-current')).toBe('page');
+    expect(container.textContent).not.toContain('独立无 X 标签页时查看的往年今日记录');
+
+    const partBtns = container.querySelectorAll<HTMLButtonElement>('[data-testid="recall-partition"]');
+    expect(partBtns.length).toBe(2);
+
+    // 2. Selecting `@mori` partition loads recall content even with 0 open X tabs!
+    await act(async () => {
+      partBtns[0]!.click();
+    });
+    await flush();
+    expect(container.textContent).toContain('独立无 X 标签页时查看的往年今日记录');
+
+    // 3. User opens X as `mori`, then switches live X tab account to `alice` -> recall view resets to blank partition selection!
+    tabs.push({ id: 77, url: 'https://x.com/home', viewer: 'mori' });
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await flush();
+    expect(container.textContent).toContain('@mori');
+
+    tabs[0] = { id: 77, url: 'https://x.com/home', viewer: 'alice' };
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await flush();
+    expect(container.textContent).not.toContain('独立无 X 标签页时查看的往年今日记录');
+    expect(container.querySelectorAll('[data-testid="recall-partition"]').length).toBe(2);
+
+    // 4. Switch X tab back to `mori` and open Settings & Storage -> verify base permission disclosure & EXT_IDB `grantRecall` button
+    tabs[0] = { id: 77, url: 'https://x.com/home', viewer: 'mori' };
+    const settingsBtn = [...container.querySelectorAll('button')].find(b =>
+      b.textContent?.includes('设置与存储'),
+    )!;
+    await act(async () => {
+      settingsBtn.click();
+    });
+    await flush();
+
+    expect(container.textContent).toContain('同步模块开关设置');
+    expect(container.textContent).toContain('不会自动提升旧配对权限');
+    expect(container.textContent).not.toContain('记录浏览足迹');
+    const grantBtn = container.querySelector<HTMLButtonElement>('[data-testid="xh-pairing-grant-recall"]')!;
+    expect(grantBtn).toBeTruthy();
+    await act(async () => {
+      grantBtn.click();
+    });
+    await flush();
+    expect(sentMessages.some(m => m.type === 'library' && m.action === 'grantRecall')).toBe(true);
+
+    await act(async () => root.unmount());
+  });
 });

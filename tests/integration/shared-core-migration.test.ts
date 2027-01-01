@@ -190,13 +190,19 @@ describe('T-B2-01a/b/c: Local Core, Thin Native Host, 60s Idle Port & Symmetric 
     next.rpc.disconnectNow();
   });
 
-  test('offline local cancel unlocks only the matching copy, before committing', async () => {
+  test('offline preflight leaves the source writable and only the matching frozen copy can be cancelled', async () => {
     const partitionId = 'part_offline';
     const { router, rpc, svc, extIdb } = await connected(partitionId);
     await svc.stop();
     const session = { partitionId, migrationId: 'cancel_copy' };
     expect((await router.migratePartitionToSharedCore(session)).ok).toBe(false);
+    expect(await extIdb.getAuthorityState(partitionId)).toMatchObject({
+      mode: 'EXT_IDB', migrationPhase: 'IDLE', activeMigrationId: null,
+    });
+    // Simulate a separate attempt that lost contact after the local freeze.
+    expect((await extIdb.freezeForForwardMigration(session)).ok).toBe(true);
     expect((await extIdb.abortForwardMigration({ partitionId, migrationId: 'other' })).ok).toBe(false);
+    expect(await extIdb.getAuthorityState(partitionId)).toMatchObject({ activeMigrationId: session.migrationId });
     expect((await extIdb.abortForwardMigration(session)).ok).toBe(true);
     expect(await extIdb.getAuthorityState(partitionId)).toMatchObject({ migrationPhase: 'IDLE', mode: 'EXT_IDB' });
     rpc.disconnectNow();

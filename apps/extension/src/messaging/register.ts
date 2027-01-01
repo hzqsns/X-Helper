@@ -3,17 +3,25 @@ import { isBound, loadFilter, projectFilter, storeFilter } from '../main/core/fi
 import {
   INSIGHTS_WATCH_PORT_NAME,
   LIBRARY_WATCH_PORT_NAME,
+  RECALL_WATCH_PORT_NAME,
   isValidOptionalTabId,
   validInsightsBookmarkRatesMessage,
   validInsightsListPartitionsMessage,
   validLibraryMessage,
+  validPassiveTimelineMessage,
   validPatchPersonalMessage,
+  validRecallGrantMessage,
+  validRecallPartitionsMessage,
+  validRecallPermissionStateMessage,
+  validRecallRunMessage,
+  validRecallWakeMessage,
   validSendRefCardMessage,
   type ProtectedFilterReason,
   type SaveRequest,
 } from './registry';
 import { assembleExtensionRuntime } from '../main/composition/library';
 import { activeTab } from '../main/core/active-tab';
+import { RECALL_ALARM_NAME } from '../main/core/recall-delivery';
 import { patchPersonalSettings, saveSettings } from '../main/business/filtering/settings';
 
 export function isTrustedExtensionUiUrl(
@@ -75,10 +83,90 @@ interface VerifiedPostContextReply {
   protectedReason?: ProtectedFilterReason;
 }
 
-export function registerMessages() {
+export function registerMessages(
+  runtimeFactory: () => ReturnType<typeof assembleExtensionRuntime> = assembleExtensionRuntime,
+) {
   let runtime: ReturnType<typeof assembleExtensionRuntime> | undefined;
+  let notificationClickBound = false;
+  let notificationLevelBound = false;
+
+  const getRuntime = () => {
+    runtime ??= runtimeFactory();
+    return runtime;
+  };
+
+  const ensureNotificationListeners = () => {
+    if (
+      !notificationClickBound &&
+      typeof chrome !== 'undefined' &&
+      typeof chrome.notifications?.onClicked?.addListener === 'function'
+    ) {
+      notificationClickBound = true;
+      chrome.notifications.onClicked.addListener(notificationId => {
+        void getRuntime().delivery.handleNotificationClick(notificationId);
+      });
+    }
+    if (
+      !notificationLevelBound &&
+      typeof chrome !== 'undefined' &&
+      typeof chrome.notifications?.onPermissionLevelChanged?.addListener === 'function'
+    ) {
+      notificationLevelBound = true;
+      chrome.notifications.onPermissionLevelChanged.addListener(level => {
+        if (level === 'granted') {
+          getRuntime().notifyRecallChanged();
+        } else {
+          void getRuntime().delivery.checkDueAndSync('permission_revoked');
+        }
+      });
+    }
+  };
+
+  // Synchronous MV3 Service Worker top-level lifecycle registrations (`ext.md` & `DATA-AND-CONTRACTS.md §4.2.2`)
+  ensureNotificationListeners();
+
+  chrome.runtime.onStartup?.addListener(() => {
+    void getRuntime().delivery.checkDueAndSync('startup');
+  });
+
+  chrome.runtime.onInstalled?.addListener(() => {
+    void getRuntime().delivery.checkDueAndSync('installed');
+  });
+
+  chrome.alarms?.onAlarm?.addListener(alarm => {
+    if (alarm?.name === RECALL_ALARM_NAME) {
+      void getRuntime().delivery.checkDueAndSync('alarm');
+    }
+  });
+
+  chrome.permissions?.onAdded?.addListener(perms => {
+    ensureNotificationListeners();
+    if (perms?.permissions?.includes('notifications')) {
+      getRuntime().notifyRecallChanged();
+    }
+  });
+
+  chrome.permissions?.onRemoved?.addListener(perms => {
+    if (perms?.permissions?.includes('notifications')) {
+      void getRuntime().delivery.checkDueAndSync('permission_revoked');
+    }
+  });
 
   chrome.runtime.onConnect?.addListener(port => {
+    if (port.name === RECALL_WATCH_PORT_NAME) {
+      if (
+        !isTrustedWorkbenchTopFrameSender(
+          port.sender,
+          chrome.runtime.id,
+          page => chrome.runtime.getURL(page),
+        )
+      ) {
+        port.disconnect();
+        return;
+      }
+      getRuntime().attachRecallWatchPort(port);
+      return;
+    }
     if (port.name === INSIGHTS_WATCH_PORT_NAME) {
       if (
         !isTrustedWorkbenchTopFrameSender(
@@ -90,8 +178,7 @@ export function registerMessages() {
         port.disconnect();
         return;
       }
-      runtime ??= assembleExtensionRuntime();
-      runtime.attachInsightsWatchPort(port);
+      getRuntime().attachInsightsWatchPort(port);
       return;
     }
     if (
@@ -103,8 +190,7 @@ export function registerMessages() {
       port.disconnect();
       return;
     }
-    runtime ??= assembleExtensionRuntime();
-    runtime.attachWatchPort(port);
+    getRuntime().attachWatchPort(port);
   });
 
   chrome.runtime.onMessage.addListener((message: unknown, sender, reply) => {
@@ -125,6 +211,114 @@ export function registerMessages() {
       return true;
     }
 
+    if (message && typeof message === 'object' && 'type' in message && message.type === 'xh:passiveTimeline') {
+      if (!isTrustedXTopFrameSender(sender)) {
+        return;
+      }
+      if (!validPassiveTimelineMessage(message)) {
+        reply({ ok: false });
+        return;
+      }
+      void getRuntime()
+        .recall.ingestPassiveTimeline(sender.tab.id, message.posts)
+        .then(
+          out => reply({ ok: out.ok }),
+          () => reply({ ok: false }),
+        );
+      return true;
+    }
+
+    if (
+      message &&
+      typeof message === 'object' &&
+      'type' in message &&
+      typeof message.type === 'string' &&
+      message.type.startsWith('recall.')
+    ) {
+      const trustedWorkbenchTopFrame = isTrustedWorkbenchTopFrameSender(
+        sender,
+        chrome.runtime.id,
+        page => chrome.runtime.getURL(page),
+      );
+      if (!trustedWorkbenchTopFrame) {
+        if (trustedUi) {
+          reply({ ok: false, error: 'FORBIDDEN' });
+        }
+        return;
+      }
+      ensureNotificationListeners();
+      if (message.type === 'recall.permissionState') {
+        if (!validRecallPermissionStateMessage(message)) {
+          reply({ ok: false, deliveryEnabled: false, granted: false });
+          return;
+        }
+        const rt = getRuntime();
+        void rt.delivery
+          .hasEffectiveNotificationPermission()
+          .then(
+            granted =>
+              reply({
+                ok: true,
+                deliveryEnabled: rt.delivery.isReleaseEnabled(),
+                granted,
+              }),
+            () => reply({ ok: false, deliveryEnabled: false, granted: false }),
+          );
+        return true;
+      }
+      if (message.type === 'recall.partitions') {
+        if (!validRecallPartitionsMessage(message)) {
+          reply({ ok: false, error: 'INVALID_INPUT' });
+          return;
+        }
+        void getRuntime()
+          .recall.listPartitions()
+          .then(
+            partitions => reply({ ok: true, partitions }),
+            () => reply({ ok: false, error: 'STORAGE_ERROR' }),
+          );
+        return true;
+      }
+      if (message.type === 'recall.run') {
+        if (!validRecallRunMessage(message)) {
+          reply({ ok: false, error: 'INVALID_INPUT' });
+          return;
+        }
+        void getRuntime()
+          .recall.runWorkbenchCommand(message.request)
+          .then(reply, () => reply({ ok: false, error: 'STORAGE_ERROR' }));
+        return true;
+      }
+      if (message.type === 'recall.grant') {
+        if (!validRecallGrantMessage(message)) {
+          reply({ ok: false, granted: false, error: 'INVALID_INPUT' });
+          return;
+        }
+        void getRuntime()
+          .recall.grantRecallManagement(message.partitionId)
+          .then(
+            granted => reply({ ok: granted, granted }),
+            () => reply({ ok: false, granted: false, error: 'CORE_UNAVAILABLE' }),
+          );
+        return true;
+      }
+      if (message.type === 'recall.wake') {
+        if (!validRecallWakeMessage(message)) {
+          reply({ ok: false });
+          return;
+        }
+        void getRuntime()
+          .delivery.checkDueAndSync('wakeup')
+          .then(
+            () => reply({ ok: true }),
+            () => reply({ ok: false }),
+          );
+        return true;
+      }
+      reply({ ok: false, error: 'INVALID_OP' });
+      return;
+    }
+
     if (message && typeof message === 'object' && 'type' in message && message.type === 'ref.sendToDesktop') {
       if (!isTrustedXTopFrameSender(sender)) {
         return;
@@ -133,10 +327,9 @@ export function registerMessages() {
         reply({ ok: false, code: 'INVALID_INPUT', error: '参考卡请求参数无效，未发送' });
         return;
       }
-      runtime ??= assembleExtensionRuntime();
       const { type: _ignored, ...rest } = message;
       void _ignored;
-      void runtime.sendRefCard(sender.tab.id, rest).then(reply);
+      void getRuntime().sendRefCard(sender.tab.id, rest).then(reply);
       return true;
     }
 
@@ -209,16 +402,14 @@ export function registerMessages() {
           reply({ ok: false, code: 'INVALID_INPUT', message: '请求参数无效' });
           return;
         }
-        runtime ??= assembleExtensionRuntime();
-        void runtime.insights.listPartitions(message).then(reply);
+        void getRuntime().insights.listPartitions(message).then(reply);
         return true;
       }
       if (!validInsightsBookmarkRatesMessage(message)) {
         reply({ ok: false, code: 'INVALID_INPUT', message: '请求参数无效' });
         return;
       }
-      runtime ??= assembleExtensionRuntime();
-      void runtime.insights.readBookmarkRates(message).then(reply);
+      void getRuntime().insights.readBookmarkRates(message).then(reply);
       return true;
     }
 
@@ -230,8 +421,7 @@ export function registerMessages() {
         reply({ ok: false, message: '请求参数无效' });
         return;
       }
-      runtime ??= assembleExtensionRuntime();
-      void runtime.library(message).then(reply);
+      void getRuntime().library(message).then(reply);
       return true;
     }
     const candidate = message as Partial<SaveRequest> | null;

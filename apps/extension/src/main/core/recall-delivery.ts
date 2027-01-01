@@ -1,0 +1,646 @@
+import type {
+  AuthorityLedgerRecord,
+  RecallContext,
+  RecallHostState,
+  RecallReply,
+  RecallRequest,
+} from '@xh/contracts';
+import type { MigrationSettlementOutcome } from './ports';
+
+export const RECALL_ALARM_NAME = 'xh.recall.delivery.v1' as const;
+export const RECALL_NOTIFICATION_TITLE = '那年今日' as const;
+export const RECALL_NOTIFICATION_MESSAGE = '往年的今天，你留下过记录。点开看看吧。' as const;
+
+/**
+ * Per `QUALITY-AND-RELEASE.md §5.2` ("阻断与回退"):
+ * Keep production extension OS reminder delivery disabled until target-platform real-device
+ * notification, lock-screen desensitization, and sleep/wake sign-off is completed.
+ * Full adapter and deterministic scheduler remain intact and injectable for verification tests.
+ */
+export const EXTENSION_RECALL_DELIVERY_RELEASE_ENABLED = false as const;
+
+/**
+ * Actual 64x64 RGBA X-Helper application brand mark PNG (`#116c5b` rounded badge with
+ * three centered `#ffffff` reading/filter bars matching `<BrandLogo />` in Popup & Workbench).
+ */
+export const XHELPER_BRAND_ICON_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAtUlEQVR42u3buw2AMAwFQFZgPlZg/xYKFuDvl+SeRIvkk2I39jSJiNzMvC5bwjdk0SUY6cV/htBK4Z9AtFr8KwitF/8YYWiAXoq/hdBb8ZcRAIwM0GvxpxEAAABw+adViQCoTilASgB4ApqgMQgAAIAsgISGVwaQ1PUBAACgCRqDAAAAiAD4u+FFAVR1/QiA6tEHwBPQBI1BAAAA2BKxIwTAoqRVWQDW5R1MOJlxNOVsTkTkyA7TrIFJUQrZ3AAAAABJRU5ErkJggg==' as const;
+
+export async function queryChromeNotificationPermissionLevel(): Promise<'granted' | 'denied'> {
+  if (
+    typeof chrome === 'undefined' ||
+    typeof chrome.notifications?.getPermissionLevel !== 'function'
+  ) {
+    return 'denied';
+  }
+  return new Promise<'granted' | 'denied'>(resolve => {
+    let settled = false;
+    const finish = (level: unknown) => {
+      if (settled) return;
+      settled = true;
+      resolve(level === 'granted' ? 'granted' : 'denied');
+    };
+    try {
+      const maybePromise: unknown = chrome.notifications.getPermissionLevel((level: string) => {
+        finish(level);
+      });
+      if (
+        maybePromise &&
+        typeof (maybePromise as { then?: unknown }).then === 'function'
+      ) {
+        void (maybePromise as Promise<unknown>).then(finish, () => finish('denied'));
+      }
+    } catch {
+      finish('denied');
+    }
+  });
+}
+
+export type RecallClickNotice = 'expired' | 'reselect';
+
+export interface RecallNotificationPayload {
+  readonly title: typeof RECALL_NOTIFICATION_TITLE;
+  readonly message: typeof RECALL_NOTIFICATION_MESSAGE;
+}
+
+export interface RecallHostPlatform {
+  readonly permissions: {
+    hasNotificationPermission(): Promise<boolean>;
+  };
+  readonly alarms: {
+    scheduleAt(whenMs: number): Promise<void>;
+    clear(): Promise<void>;
+  };
+  readonly notifications: {
+    show(token: string, payload: RecallNotificationPayload): Promise<{ accepted: boolean }>;
+    withdraw(token: string): Promise<void>;
+  };
+  readonly navigation: {
+    openWorkbenchRecall(notice?: RecallClickNotice): Promise<void>;
+  };
+}
+
+export function createChromeRecallHostPlatform(): RecallHostPlatform {
+  return {
+    permissions: {
+      async hasNotificationPermission(): Promise<boolean> {
+        if (
+          typeof chrome === 'undefined' ||
+          typeof chrome.permissions?.contains !== 'function'
+        ) {
+          return false;
+        }
+        try {
+          const extGranted = await chrome.permissions.contains({ permissions: ['notifications'] });
+          if (!extGranted || typeof chrome.notifications?.create !== 'function') {
+            return false;
+          }
+          const level = await queryChromeNotificationPermissionLevel();
+          return level === 'granted';
+        } catch {
+          return false;
+        }
+      },
+    },
+    alarms: {
+      async scheduleAt(whenMs: number): Promise<void> {
+        if (typeof chrome === 'undefined' || typeof chrome.alarms?.create !== 'function') {
+          return;
+        }
+        await chrome.alarms.create(RECALL_ALARM_NAME, { when: whenMs });
+      },
+      async clear(): Promise<void> {
+        if (typeof chrome === 'undefined' || typeof chrome.alarms?.clear !== 'function') {
+          return;
+        }
+        try {
+          await chrome.alarms.clear(RECALL_ALARM_NAME);
+        } catch {
+          /* ignore */
+        }
+      },
+    },
+    notifications: {
+      async show(token: string, payload: RecallNotificationPayload): Promise<{ accepted: boolean }> {
+        if (typeof chrome === 'undefined' || typeof chrome.notifications?.create !== 'function') {
+          return { accepted: false };
+        }
+        return new Promise<{ accepted: boolean }>(resolve => {
+          try {
+            chrome.notifications.create(
+              token,
+              {
+                type: 'basic',
+                iconUrl: XHELPER_BRAND_ICON_DATA_URL,
+                title: payload.title,
+                message: payload.message,
+              },
+              () => {
+                const err = chrome.runtime?.lastError;
+                resolve({ accepted: !err });
+              },
+            );
+          } catch {
+            resolve({ accepted: false });
+          }
+        });
+      },
+      async withdraw(token: string): Promise<void> {
+        if (
+          !token ||
+          typeof chrome === 'undefined' ||
+          typeof chrome.notifications?.clear !== 'function'
+        ) {
+          return;
+        }
+        await new Promise<void>(resolve => {
+          try {
+            chrome.notifications.clear(token, () => {
+              void chrome.runtime?.lastError;
+              resolve();
+            });
+          } catch {
+            resolve();
+          }
+        });
+      },
+    },
+    navigation: {
+      async openWorkbenchRecall(notice?: RecallClickNotice): Promise<void> {
+        if (
+          typeof chrome === 'undefined' ||
+          typeof chrome.runtime?.getURL !== 'function' ||
+          typeof chrome.tabs?.create !== 'function'
+        ) {
+          return;
+        }
+        const base = chrome.runtime.getURL('workbench.html');
+        const qs = new URLSearchParams();
+        qs.set('section', 'recall');
+        if (notice === 'expired') {
+          qs.set('recallExpired', '1');
+          qs.set('recallNotice', 'expired');
+        } else if (notice === 'reselect') {
+          qs.set('recallNotice', 'reselect');
+        }
+        await chrome.tabs.create({ url: `${base}?${qs.toString()}` });
+      },
+    },
+  };
+}
+
+export interface ExtensionRecallDeliveryDeps {
+  readonly getLedger: (partitionId: string) => Promise<AuthorityLedgerRecord | null>;
+  readonly runLocalRecall: (request: RecallRequest, context: RecallContext) => Promise<RecallReply>;
+  readonly getLocalRecallHost: () => Promise<RecallHostState | undefined>;
+  readonly now: () => number;
+  readonly timeZone: () => string;
+  readonly createToken?: () => string;
+  readonly platform?: RecallHostPlatform;
+  /**
+   * Release gate for formal OS notification delivery (`QUALITY-AND-RELEASE.md §5.2`).
+   * Defaults to `EXTENSION_RECALL_DELIVERY_RELEASE_ENABLED` (`false`) until platform real-device sign-off.
+   */
+  readonly deliveryReleaseEnabled?: boolean;
+  readonly onInvalidate?: () => void;
+}
+
+export type RecallWakeTrigger =
+  | 'startup'
+  | 'installed'
+  | 'alarm'
+  | 'wakeup'
+  | 'permission_revoked';
+
+export interface ExtensionRecallDeliveryController {
+  readonly isReleaseEnabled: () => boolean;
+  readonly hasEffectiveNotificationPermission: () => Promise<boolean>;
+  readonly applyLocalReplySideEffects: (reply: RecallReply) => Promise<void>;
+  readonly checkDueAndSync: (trigger: RecallWakeTrigger) => Promise<void>;
+  readonly handleNotificationClick: (
+    rawToken: string,
+  ) => Promise<{ ok: true } | { ok: false; notice: RecallClickNotice }>;
+  readonly pauseForMigration: (partitionId: string) => Promise<void>;
+  readonly settleMigration: (
+    partitionId: string,
+    outcome: MigrationSettlementOutcome,
+  ) => Promise<void>;
+}
+
+export function createExtensionRecallDeliveryController(
+  deps: ExtensionRecallDeliveryDeps,
+): ExtensionRecallDeliveryController {
+  const platform = deps.platform ?? createChromeRecallHostPlatform();
+  const releaseEnabled = deps.deliveryReleaseEnabled ?? EXTENSION_RECALL_DELIVERY_RELEASE_ENABLED;
+  const createToken =
+    deps.createToken ?? (() => 'rcn_' + crypto.randomUUID().replaceAll('-', ''));
+  const pausedPartitions = new Set<string>();
+  let serialQueue: Promise<void> = Promise.resolve();
+
+  function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const next = serialQueue.then(task, task);
+    serialQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async function cancelAndInvalidateDisabledHostPlan(): Promise<void> {
+    await platform.alarms.clear();
+    const host = await deps.getLocalRecallHost().catch(() => undefined);
+    if (!host) return;
+    if (host.pendingWithdrawToken) {
+      await platform.notifications.withdraw(host.pendingWithdrawToken);
+    }
+    if (host.clickToken?.token) {
+      await platform.notifications.withdraw(host.clickToken.token);
+    }
+    if (host.delivery?.token) {
+      await platform.notifications.withdraw(host.delivery.token);
+    }
+    if (
+      host.planPartitionId &&
+      (host.enabled === true || host.clickToken != null || host.delivery?.state === 'delivering')
+    ) {
+      const ledger = await deps.getLedger(host.planPartitionId).catch(() => null);
+      if (ledger && ledger.mode === 'EXT_IDB' && ledger.migrationPhase === 'IDLE') {
+        const tz = deps.timeZone() || 'UTC';
+        const disabledReply = await deps
+          .runLocalRecall(
+            {
+              partitionId: ledger.partitionId,
+              authorityEpoch: ledger.authorityEpoch,
+              querySeq: 1,
+              op: 'schedule',
+              enabled: false,
+              planVersion: host.planVersion ?? 0,
+            },
+            {
+              nowMs: deps.now(),
+              timeZone: tz,
+              canManage: true,
+              canImport: true,
+              canNotify: true,
+              permissionGranted: false,
+              actorId: 'ext-release-gate',
+              authRev: ledger.authorityEpoch,
+            },
+          )
+          .catch(() => null);
+        if (disabledReply?.ok && disabledReply.withdrawToken) {
+          await platform.notifications.withdraw(disabledReply.withdrawToken);
+        }
+      }
+      deps.onInvalidate?.();
+    }
+  }
+
+  async function applyReplyEffectsInternal(reply: RecallReply): Promise<void> {
+    if (reply.ok && reply.withdrawToken) {
+      await platform.notifications.withdraw(reply.withdrawToken);
+    }
+    const host = await deps.getLocalRecallHost().catch(() => undefined);
+    if (host?.pendingWithdrawToken) {
+      await platform.notifications.withdraw(host.pendingWithdrawToken);
+    }
+    if (!releaseEnabled) {
+      await platform.alarms.clear();
+      return;
+    }
+    if (reply.ok && reply.plan) {
+      if (
+        reply.plan.enabled &&
+        typeof reply.plan.nextAtMs === 'number' &&
+        Number.isFinite(reply.plan.nextAtMs) &&
+        (!host?.planPartitionId || !pausedPartitions.has(host.planPartitionId))
+      ) {
+        const targetWhen = Math.max(deps.now() + 500, reply.plan.nextAtMs);
+        await platform.alarms.scheduleAt(targetWhen);
+      } else {
+        await platform.alarms.clear();
+      }
+    }
+  }
+
+  function applyLocalReplySideEffects(reply: RecallReply): Promise<void> {
+    return enqueue(() => applyReplyEffectsInternal(reply));
+  }
+
+  function checkDueAndSync(trigger: RecallWakeTrigger): Promise<void> {
+    return enqueue(async () => {
+      if (!releaseEnabled) {
+        await cancelAndInvalidateDisabledHostPlan();
+        if (trigger === 'permission_revoked') {
+          deps.onInvalidate?.();
+        }
+        return;
+      }
+      const host = await deps.getLocalRecallHost().catch(() => undefined);
+      if (host?.pendingWithdrawToken) {
+        await platform.notifications.withdraw(host.pendingWithdrawToken);
+      }
+      const planPartitionId = host?.planPartitionId ?? null;
+      if (!planPartitionId) {
+        await platform.alarms.clear();
+        if (trigger === 'permission_revoked') {
+          deps.onInvalidate?.();
+        }
+        return;
+      }
+      if (pausedPartitions.has(planPartitionId)) {
+        await platform.alarms.clear();
+        return;
+      }
+
+      const ledger = await deps.getLedger(planPartitionId);
+      if (!ledger || ledger.mode !== 'EXT_IDB' || ledger.migrationPhase !== 'IDLE') {
+        await platform.alarms.clear();
+        if (host?.clickToken?.token) {
+          await platform.notifications.withdraw(host.clickToken.token);
+        }
+        if (host?.delivery?.token) {
+          await platform.notifications.withdraw(host.delivery.token);
+        }
+        if (trigger === 'permission_revoked') {
+          deps.onInvalidate?.();
+        }
+        return;
+      }
+
+      const tz = deps.timeZone();
+      if (!tz) {
+        await platform.alarms.clear();
+        return;
+      }
+
+      const permissionGranted =
+        trigger === 'permission_revoked'
+          ? false
+          : await platform.permissions.hasNotificationPermission();
+      const candidateToken = createToken();
+
+      const tickReply = await deps.runLocalRecall(
+        {
+          partitionId: ledger.partitionId,
+          authorityEpoch: ledger.authorityEpoch,
+          querySeq: 1,
+          op: 'tick',
+        },
+        {
+          nowMs: deps.now(),
+          timeZone: tz,
+          canManage: true,
+          canImport: true,
+          canNotify: true,
+          permissionGranted,
+          actorId: 'ext-scheduler',
+          authRev: ledger.authorityEpoch,
+          token: candidateToken,
+        },
+      );
+      await applyReplyEffectsInternal(tickReply);
+
+      if (!tickReply.ok || !tickReply.notifyToken) {
+        if (trigger === 'permission_revoked') {
+          deps.onInvalidate?.();
+        }
+        return;
+      }
+
+      // Pre-OS re-verification immediately before system notification call (`DATA-AND-CONTRACTS.md §4.2.2 #4`)
+      if (pausedPartitions.has(ledger.partitionId)) {
+        return;
+      }
+      const liveLedger = await deps.getLedger(ledger.partitionId);
+      if (
+        !liveLedger ||
+        liveLedger.mode !== 'EXT_IDB' ||
+        liveLedger.migrationPhase !== 'IDLE' ||
+        liveLedger.authorityEpoch !== ledger.authorityEpoch
+      ) {
+        await platform.alarms.clear();
+        return;
+      }
+      const liveTz = deps.timeZone();
+      if (!liveTz) {
+        return;
+      }
+      const livePerm = await platform.permissions.hasNotificationPermission();
+      const activeToken = tickReply.notifyToken;
+
+      const verifyReply = await deps.runLocalRecall(
+        {
+          partitionId: liveLedger.partitionId,
+          authorityEpoch: liveLedger.authorityEpoch,
+          querySeq: 2,
+          op: 'verify',
+          token: activeToken,
+        },
+        {
+          nowMs: deps.now(),
+          timeZone: liveTz,
+          canManage: true,
+          canImport: true,
+          canNotify: true,
+          permissionGranted: livePerm,
+          actorId: 'ext-scheduler',
+          authRev: liveLedger.authorityEpoch,
+          token: activeToken,
+        },
+      );
+      await applyReplyEffectsInternal(verifyReply);
+
+      if (!verifyReply.ok || verifyReply.notifyToken !== activeToken) {
+        return;
+      }
+
+      const showRes = await platform.notifications.show(activeToken, {
+        title: RECALL_NOTIFICATION_TITLE,
+        message: RECALL_NOTIFICATION_MESSAGE,
+      });
+
+      const settleTz = deps.timeZone() || liveTz;
+      const settlePerm = await platform.permissions.hasNotificationPermission();
+      const settleReply = await deps.runLocalRecall(
+        {
+          partitionId: liveLedger.partitionId,
+          authorityEpoch: liveLedger.authorityEpoch,
+          querySeq: 3,
+          op: 'settle',
+          token: activeToken,
+          outcome: showRes.accepted ? 'accepted' : 'failed',
+        },
+        {
+          nowMs: deps.now(),
+          timeZone: settleTz,
+          canManage: true,
+          canImport: true,
+          canNotify: true,
+          permissionGranted: settlePerm,
+          actorId: 'ext-scheduler',
+          authRev: liveLedger.authorityEpoch,
+          token: activeToken,
+        },
+      );
+      await applyReplyEffectsInternal(settleReply);
+      deps.onInvalidate?.();
+    });
+  }
+
+  function handleNotificationClick(
+    rawToken: string,
+  ): Promise<{ ok: true } | { ok: false; notice: RecallClickNotice }> {
+    return enqueue(async () => {
+      if (typeof rawToken === 'string' && rawToken.length > 0 && rawToken.length <= 256) {
+        await platform.notifications.withdraw(rawToken);
+      }
+      if (!releaseEnabled) {
+        await cancelAndInvalidateDisabledHostPlan();
+        await platform.navigation.openWorkbenchRecall('expired');
+        return { ok: false, notice: 'expired' };
+      }
+      if (typeof rawToken !== 'string' || rawToken.length === 0 || rawToken.length > 256) {
+        await platform.navigation.openWorkbenchRecall('expired');
+        return { ok: false, notice: 'expired' };
+      }
+
+      const host = await deps.getLocalRecallHost().catch(() => undefined);
+      const targetPartitionId =
+        host?.clickToken?.token === rawToken
+          ? host.clickToken.partitionId
+          : (host?.planPartitionId ?? '');
+
+      if (!targetPartitionId || pausedPartitions.has(targetPartitionId)) {
+        await platform.navigation.openWorkbenchRecall('expired');
+        return { ok: false, notice: 'expired' };
+      }
+
+      const ledger = await deps.getLedger(targetPartitionId);
+      if (!ledger) {
+        await platform.navigation.openWorkbenchRecall('reselect');
+        return { ok: false, notice: 'reselect' };
+      }
+      if (ledger.mode !== 'EXT_IDB' || ledger.migrationPhase !== 'IDLE') {
+        await platform.navigation.openWorkbenchRecall('expired');
+        return { ok: false, notice: 'expired' };
+      }
+
+      const tz = deps.timeZone();
+      if (!tz) {
+        await platform.navigation.openWorkbenchRecall('expired');
+        return { ok: false, notice: 'expired' };
+      }
+      const perm = await platform.permissions.hasNotificationPermission();
+      const clickReply = await deps.runLocalRecall(
+        {
+          partitionId: ledger.partitionId,
+          authorityEpoch: host?.clickToken?.token === rawToken
+            ? host.clickToken.authorityEpoch
+            : ledger.authorityEpoch,
+          querySeq: 1,
+          op: 'click',
+          token: rawToken,
+        },
+        {
+          nowMs: deps.now(),
+          timeZone: tz,
+          canManage: true,
+          canImport: true,
+          canNotify: true,
+          permissionGranted: perm,
+          actorId: 'ext-click',
+          authRev: ledger.authorityEpoch,
+          token: rawToken,
+        },
+      );
+
+      if (!clickReply.ok) {
+        const notice: RecallClickNotice =
+          clickReply.error.includes('账号') ||
+          clickReply.error.includes('权限') ||
+          clickReply.error === 'FORBIDDEN' ||
+          clickReply.error === 'EPOCH_MISMATCH'
+            ? 'reselect'
+            : 'expired';
+        await platform.navigation.openWorkbenchRecall(notice);
+        return { ok: false, notice };
+      }
+
+      // Always land on privacy blank partition selection (`DESIGN-SYSTEM.md §2.3` & `DATA-AND-CONTRACTS.md §4.2.2 #5`):
+      // zero `partitionId`, zero post content in URL, zero automatic `seen` mutation.
+      await platform.navigation.openWorkbenchRecall();
+      return { ok: true };
+    });
+  }
+
+  async function pauseForMigration(partitionId: string): Promise<void> {
+    pausedPartitions.add(partitionId);
+    await enqueue(async () => {
+      const host = await deps.getLocalRecallHost().catch(() => undefined);
+      if (host?.pendingWithdrawToken) {
+        await platform.notifications.withdraw(host.pendingWithdrawToken);
+      }
+      if (!host?.planPartitionId || host.planPartitionId === partitionId) {
+        await platform.alarms.clear();
+      }
+    });
+  }
+
+  function settleMigration(
+    partitionId: string,
+    outcome: MigrationSettlementOutcome,
+  ): Promise<void> {
+    return enqueue(async () => {
+      const host = await deps.getLocalRecallHost().catch(() => undefined);
+      if (host?.pendingWithdrawToken) {
+        await platform.notifications.withdraw(host.pendingWithdrawToken);
+      }
+      if (outcome === 'aborted_ext') {
+        pausedPartitions.delete(partitionId);
+        if (
+          releaseEnabled &&
+          host?.planPartitionId === partitionId &&
+          host.enabled === true &&
+          typeof host.nextAtMs === 'number' &&
+          Number.isFinite(host.nextAtMs)
+        ) {
+          await platform.alarms.scheduleAt(Math.max(deps.now() + 500, host.nextAtMs));
+        } else {
+          await platform.alarms.clear();
+        }
+        return;
+      }
+
+      if (outcome === 'committed_shared' || outcome === 'committed_ext') {
+        pausedPartitions.delete(partitionId);
+        if (!host?.planPartitionId || host.planPartitionId === partitionId || !host.enabled) {
+          await platform.alarms.clear();
+        }
+        if (host?.clickToken?.partitionId === partitionId && host.clickToken.token) {
+          await platform.notifications.withdraw(host.clickToken.token);
+        }
+        if (host?.delivery?.partitionId === partitionId && host.delivery.token) {
+          await platform.notifications.withdraw(host.delivery.token);
+        }
+        return;
+      }
+
+      // `frozen_unknown`: keep partition paused & alarm cleared until migration reconciles
+      if (!host?.planPartitionId || host.planPartitionId === partitionId) {
+        await platform.alarms.clear();
+      }
+    });
+  }
+
+  return {
+    isReleaseEnabled: () => releaseEnabled,
+    hasEffectiveNotificationPermission: async () =>
+      releaseEnabled ? platform.permissions.hasNotificationPermission() : false,
+    applyLocalReplySideEffects,
+    checkDueAndSync,
+    handleNotificationClick,
+    pauseForMigration,
+    settleMigration,
+  };
+}

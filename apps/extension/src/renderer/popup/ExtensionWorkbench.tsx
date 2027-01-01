@@ -1,8 +1,10 @@
+import { RecallWorkbench } from '@xh/ui/recall';
 import { Library } from './Library';
 import { UsageInsights } from './UsageInsights';
 import { controlDiagnostics, controlVisibility, resolveXContext, saveRules } from '../runtime/popup';
 import type { FeedVisibility } from '../runtime/popup';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { createExtensionRecallPort } from '../runtime/recall';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatDiagnosticSummaryText } from '../content/diagnostics';
 import type { DiagnosticSummary } from '../content/diagnostics';
 import type { SaveRequest, SaveResult } from '../../messaging/registry';
@@ -12,12 +14,13 @@ import './popup.css';
 
 const lines = (list: string[]) => list.map(name => '@' + name).join('\n');
 
-type Section = 'library' | 'insights' | 'rules' | 'allowed' | 'settings';
+type Section = 'library' | 'recall' | 'insights' | 'rules' | 'allowed' | 'settings';
 
 interface InitialParamsHint {
   tabId?: number;
   viewer?: string;
   section: Section;
+  recallNotice: '' | 'reselect';
   invalidHint: boolean;
 }
 
@@ -36,11 +39,15 @@ function parseInitialParams(): InitialParamsHint {
     rawSec === 'allowed' ||
     rawSec === 'settings'
       ? rawSec
-      : 'rules';
+      : rawSec === 'recall' || rawSec === 'timeline'
+        ? 'recall'
+        : 'rules';
+  const recallNotice = params.get('recallNotice') === 'reselect' ? 'reselect' : '';
   return {
     tabId: parsedTab,
     viewer: cleanViewer ?? undefined,
     section,
+    recallNotice,
     invalidHint: hasInvalidTab || hasInvalidViewer,
   };
 }
@@ -62,11 +69,20 @@ export function ExtensionWorkbench() {
   const [diag, setDiag] = useState<DiagnosticSummary | null>(null);
   const [diagNotice, setDiagNotice] = useState('');
   const [themePref, setThemePref] = useState<'system' | 'light' | 'dark'>('system');
+  const [recallNotice, setRecallNotice] = useState<'' | 'reselect'>(initial.recallNotice);
+  const [recallResetSeq, setRecallResetSeq] = useState(0);
+  const recallPort = useMemo(() => createExtensionRecallPort(), []);
 
   const verifySeqRef = useRef(0);
   const lockedContextRef = useRef<{ tabId: number; viewer: string } | null>(null);
+  const lastVerifiedViewerRef = useRef<string>('');
 
   const clearVerifiedContext = useCallback((nextStatus: string) => {
+    if (lastVerifiedViewerRef.current !== '') {
+      lastVerifiedViewerRef.current = '';
+      // If a previously bound X tab closed or changed account, wipe any displayed recall content back to blank selection.
+      setRecallResetSeq(n => n + 1);
+    }
     setViewer('');
     setSourceTabId(undefined);
     setSettings(undefined);
@@ -95,6 +111,13 @@ export function ExtensionWorkbench() {
           controlVisibility(ctx.viewer, 'status', ctx.tabId),
         ]);
         if (seq !== verifySeqRef.current) return null;
+        if (
+          lastVerifiedViewerRef.current !== '' &&
+          lastVerifiedViewerRef.current !== ctx.viewer
+        ) {
+          setRecallResetSeq(n => n + 1);
+        }
+        lastVerifiedViewerRef.current = ctx.viewer;
         lockedContextRef.current = { tabId: ctx.tabId, viewer: ctx.viewer };
         setViewer(ctx.viewer);
         setSourceTabId(ctx.tabId);
@@ -250,6 +273,44 @@ export function ExtensionWorkbench() {
         <button
           type="button"
           className="xh-ext-wb-nav"
+          data-testid="recall-open"
+          aria-label="个人时间轴 · 那年今日"
+          title="个人时间轴 · 那年今日"
+          aria-current={section === 'recall' ? 'page' : undefined}
+          onClick={() => {
+            setRecallNotice('');
+            handleSelectSection('recall');
+          }}
+        >
+          <span className="xh-ext-wb-label">那年今日</span>
+          <svg
+            className="xh-ext-wb-compact-icon"
+            aria-hidden="true"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+          >
+            <rect
+              x="2.25"
+              y="3.25"
+              width="11.5"
+              height="10.5"
+              rx="2"
+              stroke="currentColor"
+              strokeWidth="1.4"
+            />
+            <path
+              d="M5 1.75v2.5M11 1.75v2.5M2.5 6.5h11"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="xh-ext-wb-nav"
           data-testid="xh-wb-nav-insights"
           aria-label="使用洞察"
           title="使用洞察"
@@ -317,7 +378,21 @@ export function ExtensionWorkbench() {
       </aside>
 
       <main className="xh-ext-wb-main">
-        {section === 'library' ? (
+        {section === 'recall' ? (
+          <div className="xh-ext-wb-recall-host" data-testid="xh-ext-recall-pane">
+            {recallNotice === 'reselect' && (
+              <div
+                role="status"
+                data-testid="xh-recall-reselect-notice"
+                className="xh-ext-alert xh-ext-insights-warn"
+                style={{ margin: '16px 24px 0' }}
+              >
+                请重新选择有权查看的本机账号
+              </div>
+            )}
+            <RecallWorkbench key={recallResetSeq} port={recallPort} />
+          </div>
+        ) : section === 'library' ? (
           viewer && sourceTabId !== undefined ? (
             <Library viewer={viewer} sourceTabId={sourceTabId} mode="bookmarks" />
           ) : (

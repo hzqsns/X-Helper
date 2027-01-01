@@ -245,6 +245,11 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
       } else if (action === 'search') {
         setSelectedPostId(null);
       }
+      if (reply.ok && action === 'pair') {
+        setPartitions(parts =>
+          parts?.map(p => (p.partitionId === targetId ? { ...p, paired: true } : p)),
+        );
+      }
       if (reply.ok && (action === 'migrate' || action === 'reverse')) {
         setPartitions(parts =>
           parts?.map(p =>
@@ -395,7 +400,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 <div>
                   <div style={{ fontWeight: 500 }}>连接桌面端</div>
                   <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)', marginTop: 2 }}>
-                    输入当前浏览器名称并发送连接请求，在桌面弹窗确认后即可共享同一份本地收藏。
+                    输入当前浏览器名称并发送连接请求。新连接将在桌面弹窗列清并确认基础权限（发送桌面参考卡、读取与检索、保存收藏、同步模块开关设置、导入与清理资料）；不会自动提升旧配对权限，「那年今日」回顾管理范围默认不开启，需另行单独确认。
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
@@ -419,6 +424,28 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                   </button>
                 </div>
               </div>
+
+              {(currentPart?.paired || currentPart?.mode === 'SHARED_SQLITE' || result?.requiresRecallGrant) && (
+                <div className="xh-ext-setting-row">
+                  <div>
+                    <div style={{ fontWeight: 500 }}>那年今日 · 回顾管理授权</div>
+                    <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)', marginTop: 2 }}>
+                      迁移含「那年今日」设置或隐藏记录的资料库前，或在共享模式下修改回顾设置前，需在桌面端单独确认回顾管理子范围（旧配对若缺少设置管理基础权限，请在桌面配对管理中检查权限）。
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      data-testid="xh-pairing-grant-recall"
+                      className={`xh-ext-btn ${result?.requiresRecallGrant ? 'xh-ext-btn-primary' : ''}`}
+                      disabled={busy}
+                      onClick={() => void run('grantRecall')}
+                    >
+                      申请管理回顾
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="xh-ext-setting-row">
                 <div>

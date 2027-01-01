@@ -16,6 +16,8 @@ import type {
   BookmarkUpsertInput,
   FootprintControlInput,
   FootprintRecordInput,
+  RecallReply,
+  RecallRequest,
   SearchPartitionInput,
   SearchPartitionResult,
   StorageProvider,
@@ -28,6 +30,7 @@ import type { ExtensionStorageRouterOptions } from '../core/ports';
 export function createExtensionStorageRouter(options: ExtensionStorageRouterOptions) {
   const { extIdb, sharedRpc } = options;
   const authTokens = new Map<string, AuthRequestToken>();
+  const pairing = createPairing(options, authTokens);
 
   async function resolveRoute(partitionId: string): Promise<
     | { mode: 'EXT_IDB'; ledger: AuthorityLedgerRecord | null }
@@ -38,7 +41,7 @@ export function createExtensionStorageRouter(options: ExtensionStorageRouterOpti
       return {
         mode: 'SHARED_SQLITE',
         ledger: localLedger,
-        auth: authTokens.get(partitionId) ?? null,
+        auth: await pairing.resolvePairingAuth(partitionId),
       };
     }
     return { mode: 'EXT_IDB', ledger: localLedger };
@@ -48,7 +51,8 @@ export function createExtensionStorageRouter(options: ExtensionStorageRouterOpti
     async getAuthorityState(partitionId) {
       const local = await extIdb.getAuthorityState(partitionId);
       if (local && local.mode === 'SHARED_SQLITE') {
-        const remote = await sharedRpc.getAuthorityState(partitionId, authTokens.get(partitionId));
+        const auth = await pairing.resolvePairingAuth(partitionId);
+        const remote = await sharedRpc.getAuthorityState(partitionId, auth ?? undefined);
         return remote ?? local;
       }
       return local;
@@ -175,9 +179,25 @@ export function createExtensionStorageRouter(options: ExtensionStorageRouterOpti
     },
   };
 
+  async function sharedRecall(request: RecallRequest): Promise<RecallReply> {
+    const route = await resolveRoute(request.partitionId);
+    if (route.mode !== 'SHARED_SQLITE') {
+      return { ok: false, error: 'EPOCH_MISMATCH', code: 'EPOCH_MISMATCH' };
+    }
+    if (!route.auth) {
+      return { ok: false, error: 'UNPAIRED', code: 'UNPAIRED' };
+    }
+    // STRICT ZERO-FALLBACK: Never read/write sealed `extIdb` when Core is offline!
+    return sharedRpc.recall(route.auth, {
+      ...request,
+      authorityEpoch: request.authorityEpoch || route.ledger.authorityEpoch,
+    });
+  }
+
   return {
     ...provider,
-    ...createPairing(options, authTokens),
+    sharedRecall,
+    ...pairing,
     ...createMigrations(options, authTokens),
   };
 }

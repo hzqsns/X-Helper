@@ -192,7 +192,7 @@ export async function controlDiagnostics(
 export async function openExtensionWorkbench(params: {
   tabId?: number;
   viewer?: string;
-  section?: 'library' | 'insights' | 'rules' | 'allowed' | 'settings';
+  section?: 'library' | 'recall' | 'timeline' | 'insights' | 'rules' | 'allowed' | 'settings';
 }): Promise<void> {
   const qs = new URLSearchParams();
   if (params.tabId !== undefined) qs.set('tabId', String(params.tabId));

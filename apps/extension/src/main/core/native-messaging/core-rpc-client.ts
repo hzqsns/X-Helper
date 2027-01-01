@@ -6,23 +6,50 @@
 // - NEVER falls back to writing frozen `ExtensionIdbProvider` (zero split-brain!).
 // Zero Node / Electron / DOM / React imports.
 
-import type {
-  AuthRequestToken,
-  AuthorityLedgerRecord,
-  BookmarkDeleteInput,
-  BookmarkUpdateStateInput,
-  BookmarkUpsertInput,
-  FootprintControlInput,
-  FootprintRecordInput,
-  OpenRefCardPayload,
-  OpenRefCardReceipt,
-  SearchPartitionInput,
-  SearchPartitionResult,
-  StorageErrorCode,
-  StorageResult,
-  StoredBookmarkRecord,
-  TimelineImportBatchInput,
+import {
+  ALL_PAIRING_CAPABILITIES,
+  isRecallDeliveryOp,
+  isValidPartitionId,
+  type AuthRequestToken,
+  type AuthorityLedgerRecord,
+  type BookmarkDeleteInput,
+  type BookmarkUpdateStateInput,
+  type BookmarkUpsertInput,
+  type FootprintControlInput,
+  type FootprintRecordInput,
+  type OpenRefCardPayload,
+  type OpenRefCardReceipt,
+  type PairingCapability,
+  type PairingGrant,
+  type RecallReply,
+  type RecallRequest,
+  type SearchPartitionInput,
+  type SearchPartitionResult,
+  type StorageErrorCode,
+  type StorageResult,
+  type StoredBookmarkRecord,
+  type TimelineImportBatchInput,
 } from '@xh/contracts';
+
+export interface RemoteAuthorityGrantSummary {
+  readonly capabilities: readonly PairingCapability[];
+  readonly recallManagementGranted: boolean;
+  readonly authRev: number;
+}
+
+export interface RemoteAuthorityInspection {
+  readonly ledger: AuthorityLedgerRecord | null;
+  readonly recallSupported: boolean;
+  readonly rawRecallSupported: boolean | undefined;
+  readonly hasRecallState: boolean | undefined;
+  readonly grant: RemoteAuthorityGrantSummary | null;
+}
+
+export interface RecallReconcileReceipt {
+  readonly mutationId: string;
+  readonly recallRev: number;
+  readonly superseded?: boolean;
+}
 
 export const DEFAULT_NATIVE_PORT_IDLE_MS = 60_000;
 export const DEFAULT_RPC_TIMEOUT_MS = 2_000;
@@ -53,6 +80,145 @@ export interface SharedCorePortManagerOptions {
 interface PendingRpc {
   resolve: (msg: Record<string, unknown>) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+export function parseAuthorityInspectionResponse(
+  res: Record<string, unknown>,
+): StorageResult<RemoteAuthorityInspection> {
+  if (!res.ok) {
+    const rawCode = String(res.code ?? 'CORE_UNAVAILABLE');
+    const allowed: readonly StorageErrorCode[] = [
+      'PARTITION_REQUIRED',
+      'INVALID_PARTITION',
+      'INVALID_INPUT',
+      'FORBIDDEN',
+      'UNPAIRED',
+      'EPOCH_MISMATCH',
+      'MIGRATION_FROZEN',
+      'FROZEN_SEALED_BACKUP',
+      'TOMBSTONE_SUPPRESSED',
+      'STALE_CONTEXT',
+      'CORE_UNAVAILABLE',
+      'TIMEOUT_UNCONFIRMED',
+      'LOCK_CONFLICT',
+    ];
+    const code: StorageErrorCode = allowed.includes(rawCode as StorageErrorCode)
+      ? (rawCode as StorageErrorCode)
+      : 'CORE_UNAVAILABLE';
+    return {
+      ok: false,
+      code,
+      error: String(res.error ?? '跨端调用失败'),
+    };
+  }
+  const rawData =
+    res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+      ? (res.data as Record<string, unknown>)
+      : {};
+  const ledger =
+    rawData.ledger && typeof rawData.ledger === 'object' && !Array.isArray(rawData.ledger)
+      ? (rawData.ledger as AuthorityLedgerRecord)
+      : null;
+  const rawRecallSupported =
+    typeof rawData.recallSupported === 'boolean' ? rawData.recallSupported : undefined;
+  const topLevelHasRecallState =
+    typeof rawData.hasRecallState === 'boolean' ? rawData.hasRecallState : undefined;
+
+  let grant: RemoteAuthorityGrantSummary | null = null;
+  if (rawData.grant && typeof rawData.grant === 'object' && !Array.isArray(rawData.grant)) {
+    const g = rawData.grant as Record<string, unknown>;
+    if (
+      Array.isArray(g.capabilities) &&
+      g.capabilities.every(
+        cap => typeof cap === 'string' && (ALL_PAIRING_CAPABILITIES as readonly string[]).includes(cap),
+      ) &&
+      typeof g.authRev === 'number' &&
+      Number.isSafeInteger(g.authRev) &&
+      g.authRev >= 0
+    ) {
+      grant = {
+        capabilities: g.capabilities as PairingCapability[],
+        recallManagementGranted: g.recallManagementGranted === true,
+        authRev: g.authRev,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    ledger,
+    recallSupported: rawRecallSupported === true,
+    rawRecallSupported,
+    hasRecallState: topLevelHasRecallState,
+    grant,
+  };
+}
+
+export function parseRecallGrantResponse(
+  auth: AuthRequestToken,
+  res: Record<string, unknown>,
+):
+  | { ok: true; grant: PairingGrant; token: AuthRequestToken }
+  | { ok: false; code: string; error: string } {
+  if (!res.ok) {
+    return {
+      ok: false,
+      code: String(res.code ?? 'FORBIDDEN'),
+      error: String(res.error ?? '桌面端未授予那年今日回顾管理权限'),
+    };
+  }
+  if (!res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+    return {
+      ok: false,
+      code: 'INVALID_RECEIPT',
+      error: '回顾管理授权回执无效',
+    };
+  }
+  const raw = res.data as Record<string, unknown>;
+  const grant =
+    raw.grant && typeof raw.grant === 'object' && !Array.isArray(raw.grant)
+      ? (raw.grant as PairingGrant)
+      : null;
+  if (
+    !grant ||
+    grant.pairingId !== auth.pairingId ||
+    grant.partitionId !== auth.partitionId ||
+    grant.sessionEpoch !== auth.sessionEpoch ||
+    grant.recallManagementGranted !== true ||
+    !Array.isArray(grant.capabilities) ||
+    typeof grant.authRev !== 'number' ||
+    !Number.isSafeInteger(grant.authRev) ||
+    grant.authRev <= 0
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_RECEIPT',
+      error: '回顾管理授权凭据校验失败',
+    };
+  }
+  const rawToken =
+    raw.token && typeof raw.token === 'object' && !Array.isArray(raw.token)
+      ? (raw.token as Partial<AuthRequestToken>)
+      : null;
+  const token: AuthRequestToken =
+    rawToken &&
+    rawToken.pairingId === grant.pairingId &&
+    rawToken.partitionId === grant.partitionId &&
+    rawToken.sessionEpoch === grant.sessionEpoch &&
+    rawToken.authRev === grant.authRev
+      ? {
+          pairingId: rawToken.pairingId,
+          partitionId: rawToken.partitionId,
+          sessionEpoch: rawToken.sessionEpoch,
+          authRev: rawToken.authRev,
+        }
+      : {
+          pairingId: grant.pairingId,
+          partitionId: grant.partitionId,
+          sessionEpoch: grant.sessionEpoch,
+          authRev: grant.authRev,
+        };
+  return { ok: true, grant, token };
 }
 
 export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions) {
@@ -209,7 +375,12 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
           code: 'TIMEOUT_UNCONFIRMED',
           error: '本机服务响应超时，状态待核对',
         });
-      }, op === 'core.pairProfile' ? 120000 : op.startsWith('core.') && op !== 'core.ping' ? 30000 : rpcTimeoutMs);
+      },
+      op === 'core.pairProfile' || op === 'pairing.grantRecall' || op === 'core.requestRecallGrant'
+        ? 120000
+        : op.startsWith('core.') && op !== 'core.ping'
+          ? 30000
+          : rpcTimeoutMs);
 
       inFlight.set(reqId, { resolve, timer });
       try {
@@ -349,11 +520,97 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
       return data?.ledger ?? null;
     },
 
+    async inspectAuthorityState(
+      partitionId: string,
+      auth?: AuthRequestToken,
+    ): Promise<StorageResult<RemoteAuthorityInspection>> {
+      const res = await invokeRaw('core.getAuthorityState', { partitionId }, auth);
+      return parseAuthorityInspectionResponse(res);
+    },
+
     async reconcileMutation(auth: AuthRequestToken, mutationId: string) {
       const res = await invokeRaw('store.reconcileMutation', { partitionId: auth.partitionId, mutationId }, auth);
-      if (!res.ok) return mapFailure<{ applied: { saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number } | null }>(res);
-      const data = res.data as { applied: { saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number } | null };
-      return { ok: true as const, applied: data.applied };
+      if (!res.ok) {
+        return mapFailure<{
+          applied: {
+            saveId: string;
+            superseded?: boolean;
+            postId: string;
+            status: StoredBookmarkRecord['status'];
+            updatedRev: number;
+          } | null;
+          recall?: RecallReconcileReceipt | null;
+        }>(res);
+      }
+      const data = (res.data && typeof res.data === 'object' ? res.data : {}) as {
+        applied?: {
+          saveId: string;
+          superseded?: boolean;
+          postId: string;
+          status: StoredBookmarkRecord['status'];
+          updatedRev: number;
+        } | null;
+        recall?: unknown;
+      };
+      let recall: RecallReconcileReceipt | null = null;
+      if (data.recall && typeof data.recall === 'object' && !Array.isArray(data.recall)) {
+        const r = data.recall as Record<string, unknown>;
+        if (
+          typeof r.mutationId === 'string' &&
+          typeof r.recallRev === 'number' &&
+          Number.isSafeInteger(r.recallRev) &&
+          r.recallRev >= 0
+        ) {
+          recall = {
+            mutationId: r.mutationId,
+            recallRev: r.recallRev,
+            ...(typeof r.superseded === 'boolean' ? { superseded: r.superseded } : {}),
+          };
+        }
+      }
+      return { ok: true as const, applied: data.applied ?? null, recall };
+    },
+
+    async recall(auth: AuthRequestToken, request: RecallRequest): Promise<RecallReply> {
+      if (isRecallDeliveryOp(request.op)) {
+        return { ok: false, error: 'FORBIDDEN', code: 'FORBIDDEN' };
+      }
+      if (!isValidPartitionId(request.partitionId) || request.partitionId !== auth.partitionId) {
+        return { ok: false, error: 'FORBIDDEN', code: 'FORBIDDEN' };
+      }
+      const res = await invokeRaw('store.recall', request, auth);
+      if (res.ok && res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+        const reply = res.data as Partial<RecallReply>;
+        if (reply.ok === true || (reply.ok === false && typeof reply.error === 'string')) {
+          return reply as RecallReply;
+        }
+      }
+      if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+        const d = res.data as { ok?: unknown; error?: unknown };
+        if (d.ok === false && typeof d.error === 'string') {
+          return {
+            ok: false,
+            error: d.error,
+            ...(typeof res.code === 'string' ? { code: res.code } : {}),
+          };
+        }
+      }
+      const code = typeof res.code === 'string' && res.code.length > 0 ? res.code : 'CORE_UNAVAILABLE';
+      const errText =
+        typeof res.error === 'string' && res.error.length > 0 && code !== 'CORE_UNAVAILABLE' && code !== 'TIMEOUT_UNCONFIRMED'
+          ? res.error
+          : code;
+      return { ok: false, error: errText, code };
+    },
+
+    async requestRecallGrant(
+      auth: AuthRequestToken,
+    ): Promise<
+      | { ok: true; grant: PairingGrant; token: AuthRequestToken }
+      | { ok: false; code: string; error: string }
+    > {
+      const res = await invokeRaw('pairing.grantRecall', { partitionId: auth.partitionId }, auth);
+      return parseRecallGrantResponse(auth, res);
     },
 
     async bookmarkUpsert(auth: AuthRequestToken, input: BookmarkUpsertInput) {

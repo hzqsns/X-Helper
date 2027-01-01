@@ -420,6 +420,22 @@ describe('extension library composition (P1-01 & P1-02)', () => {
               },
             };
           }
+          if (op === 'core.getAuthorityState') {
+            return {
+              reqId: 'r_state',
+              ok: true,
+              data: {
+                ledger: (await extIdb.getAuthorityState(partAlice))!,
+                recallSupported: true,
+                hasRecallState: false,
+                grant: {
+                  capabilities: ['read_search', 'write_bookmarks', 'import_delete'],
+                  recallManagementGranted: false,
+                  authRev: 1,
+                },
+              },
+            };
+          }
           return { reqId: 'r_other', ok: false, code: 'CORE_UNAVAILABLE', error: 'offline' };
         },
       }),
@@ -892,5 +908,581 @@ describe('extension library composition (P1-01 & P1-02)', () => {
     expect(pushedEvents).toEqual([{ type: 'insights.changed' }]);
     expect(rpcCalls).toBe(0);
     discListeners.forEach(fn => fn());
+  });
+
+  it('blocks migration before freezing when recall state lacks recallManagementGranted or peer is incompatible, supports EXT_IDB grantRecall, and leaks zero recall details (F05)', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const partMori = 'part_mori_recall_01';
+    await extIdb.ensurePartition({
+      partitionId: partMori,
+      displayHandle: 'mori',
+      stableAccountId: '88001',
+      nowMs: 100,
+    });
+
+    const bindings = new Map<string, Binding>();
+    let remoteRecallSupported = false;
+    let remoteHasManageSettings = true;
+    let remoteRecallGranted = false;
+    let serverAuthRev = 1;
+    let freezeAttempts = 0;
+    const usedAuthRevsOnMigrate: number[] = [];
+
+    const origFreeze = extIdb.freezeForForwardMigration.bind(extIdb);
+    const makeRuntime = () =>
+      assembleExtensionRuntime({
+        backend,
+        now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
+        timeZone: () => 'Asia/Shanghai',
+        bindingStore: async (id, next) => {
+          if (next) bindings.set(id, next);
+          return bindings.get(id);
+        },
+        activeTabFn: async () => 9,
+        sharedRpc: createStubSharedRpc({
+          async invokeRaw(op, payload, auth) {
+            if (op === 'core.pairProfile') {
+              const p = payload as { capabilities?: string[] };
+              expect(p.capabilities).toEqual([
+                'send_ref_card',
+                'read_search',
+                'write_bookmarks',
+                'manage_settings',
+                'import_delete',
+              ]);
+              expect(p.capabilities).not.toContain('write_footprints');
+              return {
+                reqId: 'r_pair',
+                ok: true,
+                data: {
+                  grant: {
+                    pairingId: 'pair_mori_1',
+                    partitionId: partMori,
+                    profileLabel: 'Daily Chrome',
+                    stableAccountId: '88001',
+                    displayHandle: 'mori',
+                    sessionEpoch: 1,
+                    authRev: serverAuthRev,
+                    capabilities: p.capabilities ?? [],
+                    recallManagementGranted: false,
+                    createdAtMs: 100,
+                    revokedAtMs: null,
+                  },
+                  ledger: (await extIdb.getAuthorityState(partMori))!,
+                },
+              };
+            }
+            if (op === 'core.getAuthorityState') {
+              if (!auth || auth.authRev !== serverAuthRev) {
+                return { reqId: 'r_auth', ok: false, code: 'FORBIDDEN', error: 'stale token' };
+              }
+              const rawLedger = (await extIdb.getAuthorityState(partMori))!;
+              // Redact `ledger.recall` just like real `dispatcher.ts` so preflight CANNOT rely on `ledger.recall`!
+              const { recall: _redacted, ...visibleLedger } = rawLedger;
+              void _redacted;
+              return {
+                reqId: 'r_state',
+                ok: true,
+                data: {
+                  ledger: visibleLedger,
+                  ...(remoteRecallSupported ? { recallSupported: true, hasRecallState: false } : {}),
+                  grant: {
+                    capabilities: remoteHasManageSettings
+                      ? ['send_ref_card', 'read_search', 'write_bookmarks', 'manage_settings', 'import_delete']
+                      : ['send_ref_card', 'read_search', 'write_bookmarks', 'import_delete'],
+                    recallManagementGranted: remoteRecallGranted,
+                    authRev: serverAuthRev,
+                  },
+                },
+              };
+            }
+            if (op === 'pairing.grantRecall') {
+              if (!auth || auth.authRev !== serverAuthRev || !remoteHasManageSettings) {
+                return { reqId: 'r_grant', ok: false, code: 'FORBIDDEN', error: '请在桌面配对管理中检查权限' };
+              }
+              remoteRecallGranted = true;
+              serverAuthRev += 1;
+              return {
+                reqId: 'r_grant',
+                ok: true,
+                data: {
+                  ok: true,
+                  grant: {
+                    pairingId: 'pair_mori_1',
+                    partitionId: partMori,
+                    profileLabel: 'Daily Chrome',
+                    stableAccountId: '88001',
+                    displayHandle: 'mori',
+                    sessionEpoch: 1,
+                    authRev: serverAuthRev,
+                    capabilities: ['send_ref_card', 'read_search', 'write_bookmarks', 'manage_settings', 'import_delete'],
+                    recallManagementGranted: true,
+                    createdAtMs: 100,
+                    revokedAtMs: null,
+                  },
+                  token: {
+                    pairingId: 'pair_mori_1',
+                    partitionId: partMori,
+                    sessionEpoch: 1,
+                    authRev: serverAuthRev,
+                  },
+                },
+              };
+            }
+            if (op === 'core.migrationStatus') {
+              return { reqId: 'r_ms', ok: true, data: { sha: '', received: 0 } };
+            }
+            if (op === 'core.migrateBatch' || op === 'core.migrateStageForward') {
+              if (auth) usedAuthRevsOnMigrate.push(auth.authRev);
+              return { reqId: 'r_stage', ok: true, data: { staged: true } };
+            }
+            if (op === 'core.migrateCommitForward') {
+              if (auth) usedAuthRevsOnMigrate.push(auth.authRev);
+              freezeAttempts += 1;
+              const current = (await extIdb.getAuthorityState(partMori))!;
+              return {
+                reqId: 'r_commit',
+                ok: true,
+                data: {
+                  ledger: {
+                    ...current,
+                    mode: 'SHARED_SQLITE',
+                    authorityEpoch: current.authorityEpoch + 1,
+                    activeMigrationId: null,
+                    migrationPhase: 'IDLE',
+                  },
+                  mergedStats: { bookmarks: 0, validFootprints: 0, activeReminders: 0 },
+                },
+              };
+            }
+            return { reqId: 'r_other', ok: false, code: 'CORE_UNAVAILABLE', error: 'offline' };
+          },
+        }),
+      });
+    void origFreeze;
+
+    const rt1 = makeRuntime();
+
+    // Import archive & hide post locally in EXT_IDB BEFORE pairing or migrating
+    const imp = await rt1.recall.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 1,
+      op: 'import',
+      ownerAccountId: '88001',
+      confirmOwner: true,
+      posts: [
+        {
+          partitionId: partMori,
+          postId: 'secret_hidden_post_77',
+          authorHandle: 'mori',
+          authorName: 'Mori',
+          authorAccountId: '88001',
+          publishedDate: '2025-12-31',
+          publishedMonth: '2025-12',
+          publishedAtMs: Date.UTC(2025, 11, 31, 9, 0, 0),
+          text: '私密隐藏内容',
+          isExcerpt: false,
+          externalLinks: [],
+          source: 'official_archive',
+          updatedAtMs: 100,
+        },
+      ],
+    });
+    expect(imp.ok).toBe(true);
+    const hidden = await rt1.recall.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 2,
+      op: 'update',
+      action: 'hidePost',
+      postId: 'secret_hidden_post_77',
+      expectedRev: imp.ok ? imp.recallRev : 1,
+      mutationId: 'mut_hide_77',
+    });
+    expect(hidden.ok).toBe(true);
+
+    // Pair with desktop (stays in EXT_IDB, recallManagementGranted = false)
+    const paired = await rt1.library({
+      type: 'library',
+      action: 'pair',
+      viewer: 'mori',
+      partitionId: partMori,
+      profileLabel: 'Daily Chrome',
+      sourceTabId: 9,
+    });
+    expect(paired.ok).toBe(true);
+
+    // 1. Incompatible old desktop peer (recallSupported omitted/false) rejected BEFORE freezing!
+    const oldPeerPreview = await rt1.library({
+      type: 'library',
+      action: 'previewMigrate',
+      viewer: 'mori',
+      partitionId: partMori,
+      sourceTabId: 9,
+    });
+    expect(oldPeerPreview.ok).toBe(false);
+    expect((await extIdb.getAuthorityState(partMori))?.migrationPhase).toBe('IDLE');
+    expect(JSON.stringify(oldPeerPreview)).not.toContain('secret_hidden_post_77');
+
+    // 2. Compatible peer without `recallManagementGranted` rejected BEFORE freezing with `requiresRecallGrant: true` and 0 privacy leaks
+    remoteRecallSupported = true;
+    const ungrantedPreview = await rt1.library({
+      type: 'library',
+      action: 'previewMigrate',
+      viewer: 'mori',
+      partitionId: partMori,
+      sourceTabId: 9,
+    });
+    expect(ungrantedPreview.ok).toBe(false);
+    expect(ungrantedPreview.requiresRecallGrant).toBe(true);
+    expect((await extIdb.getAuthorityState(partMori))?.migrationPhase).toBe('IDLE');
+    expect(JSON.stringify(ungrantedPreview)).not.toContain('secret_hidden_post_77');
+
+    const ungrantedMigrate = await rt1.library({
+      type: 'library',
+      action: 'migrate',
+      viewer: 'mori',
+      partitionId: partMori,
+      confirmMigration: true,
+      sourceTabId: 9,
+    });
+    expect(ungrantedMigrate.ok).toBe(false);
+    expect(ungrantedMigrate.requiresRecallGrant).toBe(true);
+    expect((await extIdb.getAuthorityState(partMori))?.migrationPhase).toBe('IDLE');
+
+    // 3a. Legacy pairing lacking `manage_settings` fails closed without escalating
+    remoteHasManageSettings = false;
+    const legacyDenied = await rt1.library({
+      type: 'library',
+      action: 'grantRecall',
+      viewer: 'mori',
+      partitionId: partMori,
+      sourceTabId: 9,
+    });
+    expect(legacyDenied.ok).toBe(false);
+    expect(legacyDenied.message).toContain('检查权限');
+
+    // 3b. Grant recall management while STILL in EXT_IDB (`action: 'grantRecall'`) -> breaks deadlock & persists authRev=2!
+    remoteHasManageSettings = true;
+    const grantReply = await rt1.library({
+      type: 'library',
+      action: 'grantRecall',
+      viewer: 'mori',
+      partitionId: partMori,
+      sourceTabId: 9,
+    });
+    expect(grantReply.ok).toBe(true);
+    expect(bindings.get(partMori)?.token.authRev).toBe(2);
+
+    // 4. Simulate SW restart (`rt2`) -> reads persisted `authRev=2` for preflight and forward migration!
+    const rt2 = makeRuntime();
+    const okPreview = await rt2.library({
+      type: 'library',
+      action: 'previewMigrate',
+      viewer: 'mori',
+      partitionId: partMori,
+      sourceTabId: 9,
+    });
+    expect(okPreview.ok).toBe(true);
+    expect(JSON.stringify(okPreview)).not.toContain('secret_hidden_post_77');
+
+    const migrated = await rt2.library({
+      type: 'library',
+      action: 'migrate',
+      viewer: 'mori',
+      partitionId: partMori,
+      confirmMigration: true,
+      sourceTabId: 9,
+    });
+    expect(migrated.ok).toBe(true);
+    expect(freezeAttempts).toBe(1);
+    expect(usedAuthRevsOnMigrate.every(rev => rev === 2)).toBe(true);
+    expect((await extIdb.getAuthorityState(partMori))?.mode).toBe('SHARED_SQLITE');
+  });
+
+  it('rejects before freezing when local EXT_IDB is default/empty while existing shared target has top-level hasRecallState=true (redacted ledger.recall), when peer omits proof, or when capabilities are missing (F05 integration preflight)', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const partTarget = 'part_shared_target_01';
+    // Local Profile B partition has ZERO recall state (`ledger.recall` is undefined / default)
+    await extIdb.ensurePartition({
+      partitionId: partTarget,
+      displayHandle: 'alice',
+      stableAccountId: '99001',
+      nowMs: 100,
+    });
+    expect((await extIdb.getAuthorityState(partTarget))?.recall).toBeUndefined();
+
+    const bindings = new Map<string, Binding>();
+    const calledOps: string[] = [];
+    let wireProofMode: 'missing_has_recall_flag' | 'missing_import_delete' | 'remote_has_recall_ungranted' | 'remote_has_recall_granted' =
+      'missing_has_recall_flag';
+    let serverAuthRev = 1;
+    let reverseFreezeCalls = 0;
+
+    let localTransactCount = 0;
+    const origTransact = backend.transact.bind(backend);
+    const trackedBackend: typeof backend = {
+      ...backend,
+      async transact(fn, scope) {
+        localTransactCount += 1;
+        return origTransact(fn, scope);
+      },
+    };
+
+    const makeRuntime = () =>
+      assembleExtensionRuntime({
+        backend: trackedBackend,
+        now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
+        timeZone: () => 'Asia/Shanghai',
+        bindingStore: async (id, next) => {
+          if (next) bindings.set(id, next);
+          return bindings.get(id);
+        },
+        activeTabFn: async () => 5,
+        sharedRpc: createStubSharedRpc({
+          async invokeRaw(op, _payload, auth) {
+            calledOps.push(op);
+            if (op === 'core.pairProfile') {
+              return {
+                reqId: 'r_p',
+                ok: true,
+                data: {
+                  grant: {
+                    pairingId: 'pair_profile_b',
+                    partitionId: partTarget,
+                    profileLabel: 'Profile B',
+                    stableAccountId: '99001',
+                    displayHandle: 'alice',
+                    sessionEpoch: 1,
+                    authRev: serverAuthRev,
+                    capabilities: ['send_ref_card', 'read_search', 'write_bookmarks', 'manage_settings', 'import_delete'],
+                    recallManagementGranted: false,
+                    createdAtMs: 100,
+                    revokedAtMs: null,
+                  },
+                  ledger: (await extIdb.getAuthorityState(partTarget))!,
+                },
+              };
+            }
+            if (op === 'core.getAuthorityState') {
+              if (!auth || auth.authRev !== serverAuthRev) {
+                return { reqId: 'r_s', ok: false, code: 'FORBIDDEN', error: 'stale authRev' };
+              }
+              const raw = (await extIdb.getAuthorityState(partTarget))!;
+              // Real `dispatcher.ts` ALWAYS strips `ledger.recall`!
+              const { recall: _omitted, ...redactedLedger } = raw;
+              void _omitted;
+
+              if (wireProofMode === 'missing_has_recall_flag') {
+                // Legacy peer omitting top-level `hasRecallState` proof
+                return {
+                  reqId: 'r_s',
+                  ok: true,
+                  data: {
+                    ledger: redactedLedger,
+                    recallSupported: true,
+                    grant: {
+                      capabilities: ['read_search', 'manage_settings', 'import_delete'],
+                      recallManagementGranted: true,
+                      authRev: serverAuthRev,
+                    },
+                  },
+                };
+              }
+              if (wireProofMode === 'missing_import_delete') {
+                return {
+                  reqId: 'r_s',
+                  ok: true,
+                  data: {
+                    ledger: redactedLedger,
+                    recallSupported: true,
+                    hasRecallState: false,
+                    grant: {
+                      capabilities: ['read_search', 'manage_settings'],
+                      recallManagementGranted: true,
+                      authRev: serverAuthRev,
+                    },
+                  },
+                };
+              }
+              const granted = wireProofMode === 'remote_has_recall_granted';
+              return {
+                reqId: 'r_s',
+                ok: true,
+                data: {
+                  ledger: { ...redactedLedger, mode: 'SHARED_SQLITE', authorityEpoch: 2 },
+                  recallSupported: true,
+                  hasRecallState: true, // Remote active shared target has non-default recall state!
+                  grant: {
+                    capabilities: ['send_ref_card', 'read_search', 'write_bookmarks', 'manage_settings', 'import_delete'],
+                    recallManagementGranted: granted,
+                    authRev: serverAuthRev,
+                  },
+                },
+              };
+            }
+            if (op === 'pairing.grantRecall') {
+              serverAuthRev += 1;
+              wireProofMode = 'remote_has_recall_granted';
+              return {
+                reqId: 'r_g',
+                ok: true,
+                data: {
+                  ok: true,
+                  grant: {
+                    pairingId: 'pair_profile_b',
+                    partitionId: partTarget,
+                    profileLabel: 'Profile B',
+                    stableAccountId: '99001',
+                    displayHandle: 'alice',
+                    sessionEpoch: 1,
+                    authRev: serverAuthRev,
+                    capabilities: ['send_ref_card', 'read_search', 'write_bookmarks', 'manage_settings', 'import_delete'],
+                    recallManagementGranted: true,
+                    createdAtMs: 100,
+                    revokedAtMs: null,
+                  },
+                  token: {
+                    pairingId: 'pair_profile_b',
+                    partitionId: partTarget,
+                    sessionEpoch: 1,
+                    authRev: serverAuthRev,
+                  },
+                },
+              };
+            }
+            if (op === 'core.migrationStatus') {
+              return { reqId: 'r_ms', ok: true, data: { sha: '', received: 0 } };
+            }
+            if (op === 'core.migrateBatch' || op === 'core.migrateStageForward') {
+              return { reqId: 'r_mb', ok: true, data: { staged: true } };
+            }
+            if (op === 'core.migrateCommitForward') {
+              const cur = (await extIdb.getAuthorityState(partTarget))!;
+              return {
+                reqId: 'r_mc',
+                ok: true,
+                data: {
+                  ledger: {
+                    ...cur,
+                    mode: 'SHARED_SQLITE',
+                    authorityEpoch: 3,
+                    activeMigrationId: null,
+                    migrationPhase: 'IDLE',
+                  },
+                  mergedStats: { bookmarks: 0, validFootprints: 0, activeReminders: 0 },
+                },
+              };
+            }
+            if (op === 'core.reverseMigrateFreezeAndExport') {
+              reverseFreezeCalls += 1;
+              return { reqId: 'r_rf', ok: false, code: 'FORBIDDEN', error: 'should not reach freeze' };
+            }
+            return { reqId: 'r_err', ok: false, code: 'CORE_UNAVAILABLE', error: 'offline' };
+          },
+        }),
+      });
+
+    const rt = makeRuntime();
+    await rt.library({
+      type: 'library',
+      action: 'pair',
+      viewer: 'alice',
+      partitionId: partTarget,
+      profileLabel: 'Profile B',
+      sourceTabId: 5,
+    });
+
+    // 1. Peer missing top-level `hasRecallState` proof -> rejected BEFORE freezing even when local recall is default!
+    const noProofRes = await rt.library({
+      type: 'library',
+      action: 'migrate',
+      viewer: 'alice',
+      partitionId: partTarget,
+      confirmMigration: true,
+      sourceTabId: 5,
+    });
+    expect(noProofRes.ok).toBe(false);
+    expect(localTransactCount).toBe(0);
+    expect((await extIdb.getAuthorityState(partTarget))?.migrationPhase).toBe('IDLE');
+
+    // 2. Missing `import_delete` base capability -> rejected BEFORE freezing and zero `core.migrationStatus` probes!
+    wireProofMode = 'missing_import_delete';
+    const noImportCap = await rt.library({
+      type: 'library',
+      action: 'migrate',
+      viewer: 'alice',
+      partitionId: partTarget,
+      confirmMigration: true,
+      sourceTabId: 5,
+    });
+    expect(noImportCap.ok).toBe(false);
+    expect(localTransactCount).toBe(0);
+    expect(calledOps).not.toContain('core.migrationStatus');
+
+    // 3. Existing shared target has top-level `hasRecallState: true` (while `ledger.recall` is redacted and local is empty/default!)
+    wireProofMode = 'remote_has_recall_ungranted';
+    const previewRemoteRecall = await rt.library({
+      type: 'library',
+      action: 'previewMigrate',
+      viewer: 'alice',
+      partitionId: partTarget,
+      sourceTabId: 5,
+    });
+    expect(previewRemoteRecall.ok).toBe(false);
+    expect(previewRemoteRecall.requiresRecallGrant).toBe(true);
+    expect(localTransactCount).toBe(0);
+
+    const migrateRemoteRecall = await rt.library({
+      type: 'library',
+      action: 'migrate',
+      viewer: 'alice',
+      partitionId: partTarget,
+      confirmMigration: true,
+      sourceTabId: 5,
+    });
+    expect(migrateRemoteRecall.ok).toBe(false);
+    expect(migrateRemoteRecall.requiresRecallGrant).toBe(true);
+    expect(localTransactCount).toBe(0);
+    expect((await extIdb.getAuthorityState(partTarget))?.migrationPhase).toBe('IDLE');
+
+    // 4. Grant recall management in EXT_IDB, restart runtime, and migrate -> succeeds cleanly!
+    const granted = await rt.library({
+      type: 'library',
+      action: 'grantRecall',
+      viewer: 'alice',
+      partitionId: partTarget,
+      sourceTabId: 5,
+    });
+    expect(granted.ok).toBe(true);
+
+    const restarted = makeRuntime();
+    const migrated = await restarted.library({
+      type: 'library',
+      action: 'migrate',
+      viewer: 'alice',
+      partitionId: partTarget,
+      confirmMigration: true,
+      sourceTabId: 5,
+    });
+    expect(migrated.ok).toBe(true);
+    expect(localTransactCount).toBeGreaterThanOrEqual(3);
+    expect((await extIdb.getAuthorityState(partTarget))?.mode).toBe('SHARED_SQLITE');
+
+    // 5. Reverse migration when recall grant is subsequently revoked on Core rejects BEFORE `core.reverseMigrateFreezeAndExport`!
+    wireProofMode = 'remote_has_recall_ungranted';
+    const blockedReverse = await restarted.library({
+      type: 'library',
+      action: 'reverse',
+      viewer: 'alice',
+      partitionId: partTarget,
+      sourceTabId: 5,
+    });
+    expect(blockedReverse.ok).toBe(false);
+    expect(blockedReverse.requiresRecallGrant).toBe(true);
+    expect(reverseFreezeCalls).toBe(0);
   });
 });

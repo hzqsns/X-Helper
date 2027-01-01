@@ -1,0 +1,605 @@
+import { describe, expect, it } from 'vitest';
+import { createExtensionRecallService } from '../../../business/recall';
+import { createMemoryExtensionDbBackend } from '../../../../../../../tests/fixtures/memory';
+import { createExtensionIdbProvider } from '../../../core/storage/repositories';
+import { runIdbRecall } from '../../../core/storage/recall';
+import type { RecallReply, RecallRequest, StoredTimelineRecord } from '@xh/contracts';
+
+function makeArchivePost(overrides: Partial<StoredTimelineRecord> = {}): StoredTimelineRecord {
+  return {
+    partitionId: 'part_01mori',
+    postId: '1001',
+    authorHandle: 'mori',
+    authorName: 'Mori',
+    authorAccountId: '88001',
+    publishedDate: '2025-12-31',
+    publishedMonth: '2025-12',
+    publishedAtMs: Date.UTC(2025, 11, 31, 9, 0, 0),
+    text: '去年今天在江边看日落的完整档案正文。',
+    isExcerpt: false,
+    externalLinks: [],
+    source: 'official_archive',
+    updatedAtMs: 1_767_139_200_000,
+    ...overrides,
+  };
+}
+
+describe('ExtensionRecallService (F05 business orchestration, routing & passive timeline ingestion)', () => {
+  it('routes EXT_IDB to local storage with trusted timeZone/now injection, strips page token, and blocks internal delivery ops', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const partMori = 'part_01mori';
+    await extIdb.ensurePartition({
+      partitionId: partMori,
+      displayHandle: 'mori',
+      stableAccountId: '88001',
+      nowMs: 1000,
+    });
+
+    // Fixed timestamp: 2026-12-31T20:30:00Z -> in Asia/Shanghai (+08:00) it is 2027-01-01! In UTC it is 2026-12-31!
+    let nowMs = Date.UTC(2026, 11, 31, 10, 0, 0);
+    let currentTz = 'Asia/Shanghai';
+    let notificationPerm = false;
+    const mutated: string[] = [];
+
+    const svc = createExtensionRecallService({
+      listLocalPartitions: () => extIdb.listPartitions(),
+      getLocalLedger: id => extIdb.getAuthorityState(id),
+      runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
+      runSharedRecall: async () => ({ ok: false, error: 'MUST_NOT_CALL_SHARED' }),
+      inspectPairingAccess: async () => ({
+        paired: false,
+        reachable: false,
+        recallSupported: false,
+        canRead: false,
+        canImport: false,
+        hasManageSettings: false,
+        recallManagementGranted: false,
+        authRev: 0,
+      }),
+      requestPairingRecallGrant: async () => ({ ok: false, code: 'UNPAIRED', error: 'unpaired' }),
+      reconcileSharedRecallMutation: async () => ({ ok: true, recall: null }),
+      hasNotificationPermission: async () => notificationPerm,
+      queryTabViewer: async () => 'mori',
+      onStateMutated: id => mutated.push(id),
+      now: () => nowMs,
+      timeZone: () => currentTz,
+    });
+
+    const parts = await svc.listPartitions();
+    expect(parts).toEqual([
+      {
+        partitionId: partMori,
+        authorityEpoch: 1,
+        displayHandle: 'mori',
+        stableAccountId: '88001',
+        mode: 'EXT_IDB',
+        canManage: true,
+        canImport: true,
+        canNotify: true,
+      },
+    ]);
+
+    // Internal host delivery ops from workbench page must fail closed with FORBIDDEN
+    for (const op of ['tick', 'verify', 'settle', 'click'] as const) {
+      const blocked = await svc.runWorkbenchCommand({
+        partitionId: partMori,
+        authorityEpoch: 1,
+        querySeq: 1,
+        op,
+        token: 'page_spoofed_token',
+      });
+      expect(blocked).toMatchObject({ ok: false, error: 'FORBIDDEN' });
+    }
+
+    // Import archive post and query summary under Asia/Shanghai civil date 2026-12-31
+    const imp = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 2,
+      op: 'import',
+      ownerAccountId: '88001',
+      confirmOwner: true,
+      posts: [makeArchivePost()],
+    });
+    expect(imp.ok).toBe(true);
+    expect(mutated).toContain(partMori);
+
+    const summary = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 3,
+      op: 'summary',
+    });
+    expect(summary.ok).toBe(true);
+    if (summary.ok) {
+      expect(summary.localDate).toBe('2026-12-31');
+      expect(summary.totalCount).toBe(1);
+    }
+
+    // Advance UTC clock to 2026-12-31T16:30:00Z -> Asia/Shanghai rolls to 2027-01-01 while America/Los_Angeles is still 2026-12-31
+    nowMs = Date.UTC(2026, 11, 31, 16, 30, 0);
+    const shanghaiSummary = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 4,
+      op: 'summary',
+    });
+    expect(shanghaiSummary.ok && shanghaiSummary.localDate).toBe('2027-01-01');
+
+    currentTz = 'America/Los_Angeles';
+    const pacificSummary = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 5,
+      op: 'summary',
+    });
+    expect(pacificSummary.ok && pacificSummary.localDate).toBe('2026-12-31');
+
+    // Enabling schedule without notification permission fails closed
+    const planRes = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 6,
+      op: 'plan',
+    });
+    expect(planRes.ok).toBe(true);
+    const planVersion = planRes.ok ? (planRes.plan?.version ?? 0) : 0;
+
+    const deniedSched = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 7,
+      op: 'schedule',
+      enabled: true,
+      time: '09:00',
+      planVersion,
+    });
+    expect(deniedSched.ok).toBe(false);
+
+    notificationPerm = true;
+    const allowedSched = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 8,
+      op: 'schedule',
+      enabled: true,
+      time: '09:00',
+      planVersion,
+    });
+    expect(allowedSched.ok).toBe(true);
+  });
+
+  it('never falls back to sealed IDB in SHARED_SQLITE mode, blocks shared delivery ops, and reconciles TIMEOUT_UNCONFIRMED read-only', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const partShared = 'part_shared_alice';
+    await extIdb.ensurePartition({ partitionId: partShared, displayHandle: 'alice', nowMs: 10 });
+    await extIdb.freezeForForwardMigration({ partitionId: partShared, migrationId: 'm_1', nowMs: 20 });
+    await extIdb.confirmForwardMigrationCommitted({
+      partitionId: partShared,
+      migrationId: 'm_1',
+      newAuthorityEpoch: 2,
+      nowMs: 30,
+    });
+
+    let localRecallCalls = 0;
+    let sharedOffline = true;
+    let nextSharedReply: RecallReply = { ok: false, error: 'CORE_UNAVAILABLE', code: 'CORE_UNAVAILABLE' };
+    let reconcileResult: {
+      ok: boolean;
+      recall?: { mutationId: string; recallRev: number; superseded?: boolean } | null;
+    } = { ok: false };
+
+    const svc = createExtensionRecallService({
+      listLocalPartitions: () => extIdb.listPartitions(),
+      getLocalLedger: id => extIdb.getAuthorityState(id),
+      runLocalRecall: async () => {
+        localRecallCalls += 1;
+        return { ok: false, error: 'FROZEN_SEALED_BACKUP' };
+      },
+      runSharedRecall: async (req: RecallRequest) => {
+        if (sharedOffline) {
+          return nextSharedReply;
+        }
+        return {
+          ok: true,
+          partitionId: req.partitionId,
+          authorityEpoch: 2,
+          querySeq: req.querySeq,
+          recallRev: 4,
+          localDate: '2026-12-31',
+          enabled: true,
+          timelineEnabled: true,
+          passiveEnabled: true,
+          ownerAccountId: '99001',
+          seen: true,
+          dismissed: false,
+          muted: false,
+          hasHistory: true,
+          yearCount: 1,
+          totalCount: 1,
+          years: [{ year: 2025, count: 1 }],
+          items: [],
+        };
+      },
+      inspectPairingAccess: async () => ({
+        paired: true,
+        reachable: !sharedOffline,
+        recallSupported: true,
+        canRead: true,
+        canImport: true,
+        hasManageSettings: true,
+        recallManagementGranted: true,
+        authRev: 2,
+        remoteAuthorityEpoch: 2,
+      }),
+      requestPairingRecallGrant: async () => ({ ok: true }),
+      reconcileSharedRecallMutation: async () => reconcileResult,
+      hasNotificationPermission: async () => true,
+      queryTabViewer: async () => 'alice',
+      now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
+      timeZone: () => 'Asia/Shanghai',
+    });
+
+    const parts = await svc.listPartitions();
+    expect(parts[0]).toMatchObject({
+      partitionId: partShared,
+      mode: 'SHARED_SQLITE',
+      canManage: true,
+      canImport: true,
+      canNotify: false,
+    });
+
+    // Delivery ops on SHARED_SQLITE are rejected before RPC
+    const planOnShared = await svc.runWorkbenchCommand({
+      partitionId: partShared,
+      authorityEpoch: 2,
+      querySeq: 1,
+      op: 'plan',
+    });
+    expect(planOnShared).toMatchObject({ ok: false, error: 'FORBIDDEN' });
+
+    // Offline Core returns CORE_UNAVAILABLE honestly with 0 local IDB calls
+    const offlineRead = await svc.runWorkbenchCommand({
+      partitionId: partShared,
+      authorityEpoch: 2,
+      querySeq: 2,
+      op: 'summary',
+    });
+    expect(offlineRead).toMatchObject({ ok: false, error: 'CORE_UNAVAILABLE' });
+    expect(localRecallCalls).toBe(0);
+
+    // Write times out -> TIMEOUT_UNCONFIRMED -> locks subsequent conflicting write until reconciled
+    nextSharedReply = { ok: false, error: 'TIMEOUT_UNCONFIRMED', code: 'TIMEOUT_UNCONFIRMED' };
+    const timedOut = await svc.runWorkbenchCommand({
+      partitionId: partShared,
+      authorityEpoch: 2,
+      querySeq: 3,
+      op: 'update',
+      action: 'seen',
+      localDate: '2026-12-31',
+      expectedRev: 3,
+      mutationId: 'mut_seen_1',
+    });
+    expect(timedOut).toMatchObject({ ok: false, error: 'TIMEOUT_UNCONFIRMED' });
+
+    // Migration reconciliation gate blocks while pending recall mutation is unreconciled
+    expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(false);
+
+    // Another write while reconcile fails stays locked at TIMEOUT_UNCONFIRMED
+    const whileLocked = await svc.runWorkbenchCommand({
+      partitionId: partShared,
+      authorityEpoch: 2,
+      querySeq: 4,
+      op: 'update',
+      action: 'dismiss',
+      localDate: '2026-12-31',
+      expectedRev: 3,
+      mutationId: 'mut_dismiss_2',
+    });
+    expect(whileLocked).toMatchObject({ ok: false, error: 'TIMEOUT_UNCONFIRMED' });
+
+    // Core comes back online and read-only reconcile confirms `mut_seen_1` applied at rev 4
+    sharedOffline = false;
+    reconcileResult = {
+      ok: true,
+      recall: { mutationId: 'mut_seen_1', recallRev: 4, superseded: false },
+    };
+    const reconciled = await svc.runWorkbenchCommand({
+      partitionId: partShared,
+      authorityEpoch: 2,
+      querySeq: 5,
+      op: 'update',
+      action: 'seen',
+      localDate: '2026-12-31',
+      expectedRev: 3,
+      mutationId: 'mut_seen_1',
+    });
+    expect(reconciled.ok).toBe(true);
+    if (reconciled.ok) {
+      expect(reconciled.recallRev).toBe(4);
+    }
+    expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(true);
+    expect(localRecallCalls).toBe(0);
+  });
+
+  it('validates passive web timeline strictly against live tab viewer, bound ownerAccountId, passive switch, and excerpt non-downgrade', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const partMori = 'part_01mori';
+    await extIdb.ensurePartition({
+      partitionId: partMori,
+      displayHandle: 'mori',
+      stableAccountId: '88001',
+      nowMs: 100,
+    });
+
+    let liveTabViewer: string | null = 'mori';
+    const svc = createExtensionRecallService({
+      listLocalPartitions: () => extIdb.listPartitions(),
+      getLocalLedger: id => extIdb.getAuthorityState(id),
+      runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
+      runSharedRecall: async () => ({ ok: false, error: 'UNEXPECTED' }),
+      inspectPairingAccess: async () => ({
+        paired: false,
+        reachable: false,
+        recallSupported: false,
+        canRead: false,
+        canImport: false,
+        hasManageSettings: false,
+        recallManagementGranted: false,
+        authRev: 0,
+      }),
+      requestPairingRecallGrant: async () => ({ ok: false, code: 'UNPAIRED', error: 'unpaired' }),
+      reconcileSharedRecallMutation: async () => ({ ok: true, recall: null }),
+      hasNotificationPermission: async () => false,
+      queryTabViewer: async () => liveTabViewer,
+      now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
+      timeZone: () => 'Asia/Shanghai',
+    });
+
+    // Seed full archive post 1001 so ownerAccountId 88001 is bound
+    await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 1,
+      op: 'import',
+      ownerAccountId: '88001',
+      confirmOwner: true,
+      posts: [makeArchivePost({ postId: '1001', text: '这是一段完整的官方导出长文内容，绝不可被折叠短节选降级覆盖。', isExcerpt: false })],
+    });
+
+    // 1. Spoofed handle or mismatched authorAccountId or repost/reply-to-other are dropped, while verified self-original + self-thread + excerpt on 1001 are processed
+    const ingestRes = await svc.ingestPassiveTimeline(7, [
+      // Valid new self-original (with untrusted placeholder partitionId that SW must rewrite)
+      makeArchivePost({
+        partitionId: 'part_web_passive_untrusted',
+        postId: '2001',
+        authorHandle: 'mori',
+        authorAccountId: '88001',
+        publishedDate: '2024-12-31',
+        publishedMonth: '2024-12',
+        text: '网页新收录本人原帖',
+        source: 'web_passive',
+      }),
+      // Valid self-thread child replying to 2001 in same batch
+      makeArchivePost({
+        partitionId: 'part_web_passive_untrusted',
+        postId: '2002',
+        authorHandle: 'mori',
+        authorAccountId: '88001',
+        publishedDate: '2024-12-31',
+        publishedMonth: '2024-12',
+        text: '本人连续自串推第二条',
+        isReply: true,
+        inReplyToPostId: '2001',
+        inReplyToAccountId: '88001',
+        source: 'web_passive',
+      }),
+      // Foreign authorAccountId pretending to have handle 'mori' -> MUST BE DROPPED
+      makeArchivePost({
+        partitionId: 'part_web_passive_untrusted',
+        postId: '9991',
+        authorHandle: 'mori',
+        authorAccountId: '77777',
+        publishedDate: '2024-12-31',
+        publishedMonth: '2024-12',
+        text: '冒充账号 ID 的伪造帖',
+        source: 'web_passive',
+      }),
+      // Pure repost -> MUST BE DROPPED
+      makeArchivePost({
+        partitionId: 'part_web_passive_untrusted',
+        postId: '9992',
+        authorHandle: 'mori',
+        authorAccountId: '88001',
+        publishedDate: '2024-12-31',
+        publishedMonth: '2024-12',
+        text: '纯转发帖',
+        isRepost: true,
+        source: 'web_passive',
+      }),
+      // Reply to another user -> MUST BE DROPPED
+      makeArchivePost({
+        partitionId: 'part_web_passive_untrusted',
+        postId: '9993',
+        authorHandle: 'mori',
+        authorAccountId: '88001',
+        publishedDate: '2024-12-31',
+        publishedMonth: '2024-12',
+        text: '回复他人评论',
+        isReply: true,
+        inReplyToPostId: '5555',
+        inReplyToAccountId: '66666',
+        source: 'web_passive',
+      }),
+      // Short excerpt of existing full post 1001 -> MUST NOT downgrade existing full archive text!
+      makeArchivePost({
+        partitionId: 'part_web_passive_untrusted',
+        postId: '1001',
+        authorHandle: 'mori',
+        authorAccountId: '88001',
+        text: '短节选…',
+        isExcerpt: true,
+        source: 'web_passive',
+      }),
+    ]);
+    expect(ingestRes.ok).toBe(true);
+
+    const list = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 2,
+      op: 'list',
+    });
+    expect(list.ok).toBe(true);
+    if (list.ok) {
+      expect(list.items.map(i => i.postId)).toEqual(['1001', '2001', '2002']);
+      const post1001 = list.items.find(i => i.postId === '1001')!;
+      expect(post1001.text).toBe('这是一段完整的官方导出长文内容，绝不可被折叠短节选降级覆盖。');
+      expect(post1001.isExcerpt).toBe(false);
+      expect(post1001.source).toBe('official_archive');
+      const post2001 = list.items.find(i => i.postId === '2001')!;
+      expect(post2001.partitionId).toBe(partMori);
+      expect(post2001.source).toBe('web_passive');
+    }
+
+    // 2. Disabling passive collection stops new passive writes while keeping existing posts readable
+    const summaryBeforeDisable = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 3,
+      op: 'summary',
+    });
+    const rev = summaryBeforeDisable.ok ? summaryBeforeDisable.recallRev : 0;
+    const disabledPassive = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 4,
+      op: 'update',
+      action: 'disablePassive',
+      expectedRev: rev,
+      mutationId: 'mut_disable_passive',
+    });
+    expect(disabledPassive.ok).toBe(true);
+
+    const skippedWhileDisabled = await svc.ingestPassiveTimeline(7, [
+      makeArchivePost({
+        partitionId: 'part_web_passive_untrusted',
+        postId: '3001',
+        authorHandle: 'mori',
+        authorAccountId: '88001',
+        publishedDate: '2023-12-31',
+        publishedMonth: '2023-12',
+        text: '关闭被动采集后的新帖不入库',
+        source: 'web_passive',
+      }),
+    ]);
+    expect(skippedWhileDisabled).toEqual({ ok: true, accepted: 0 });
+
+    // 3. Tab account mismatch (content claims mori while tab is logged in as bob) is rejected with 0 writes
+    liveTabViewer = 'bob';
+    const mismatchedViewer = await svc.ingestPassiveTimeline(7, [
+      makeArchivePost({
+        partitionId: 'part_web_passive_untrusted',
+        postId: '3002',
+        authorHandle: 'mori',
+        authorAccountId: '88001',
+        publishedDate: '2023-12-31',
+        publishedMonth: '2023-12',
+        text: '切号后的迟到消息',
+        source: 'web_passive',
+      }),
+    ]);
+    expect(mismatchedViewer.accepted).toBe(0);
+
+    const listAfter = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 5,
+      op: 'list',
+    });
+    expect(listAfter.ok && listAfter.items.map(i => i.postId)).toEqual(['1001', '2001', '2002']);
+  });
+
+  it('enforces closed formal delivery release gate (canNotify=false, schedule rejected) while keeping Phase 4 manual recall & passive import active', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const extIdb = createExtensionIdbProvider(backend);
+    const partMori = 'part_01mori';
+    await extIdb.ensurePartition({
+      partitionId: partMori,
+      displayHandle: 'mori',
+      stableAccountId: '88001',
+      nowMs: 100,
+    });
+
+    const svc = createExtensionRecallService({
+      listLocalPartitions: () => extIdb.listPartitions(),
+      getLocalLedger: id => extIdb.getAuthorityState(id),
+      runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
+      runSharedRecall: async () => ({ ok: false, error: 'UNEXPECTED' }),
+      inspectPairingAccess: async () => ({
+        paired: false,
+        reachable: false,
+        recallSupported: false,
+        canRead: false,
+        canImport: false,
+        hasManageSettings: false,
+        recallManagementGranted: false,
+        authRev: 0,
+      }),
+      requestPairingRecallGrant: async () => ({ ok: false, code: 'UNPAIRED', error: 'unpaired' }),
+      reconcileSharedRecallMutation: async () => ({ ok: true, recall: null }),
+      hasNotificationPermission: async () => true,
+      isDeliveryReleaseEnabled: () => false,
+      queryTabViewer: async () => 'mori',
+      now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
+      timeZone: () => 'Asia/Shanghai',
+    });
+
+    const parts = await svc.listPartitions();
+    expect(parts[0]?.canNotify).toBe(false);
+    expect(parts[0]?.canManage).toBe(true);
+    expect(parts[0]?.canImport).toBe(true);
+
+    // Formal schedule & plan ops fail closed and never report enabled: true
+    const blockedSchedule = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 1,
+      op: 'schedule',
+      enabled: true,
+      time: '09:00',
+      planVersion: 0,
+    });
+    expect(blockedSchedule).toMatchObject({ ok: false, error: 'FORBIDDEN' });
+
+    const blockedPlan = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 2,
+      op: 'plan',
+    });
+    expect(blockedPlan).toMatchObject({ ok: false, error: 'FORBIDDEN' });
+
+    // Phase 4 manual import, summary, list, and hide still work 100%
+    const imp = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 3,
+      op: 'import',
+      ownerAccountId: '88001',
+      confirmOwner: true,
+      posts: [makeArchivePost()],
+    });
+    expect(imp.ok).toBe(true);
+    const list = await svc.runWorkbenchCommand({
+      partitionId: partMori,
+      authorityEpoch: 1,
+      querySeq: 4,
+      op: 'list',
+    });
+    expect(list.ok && list.items).toHaveLength(1);
+  });
+});

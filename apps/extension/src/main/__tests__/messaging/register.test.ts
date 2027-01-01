@@ -9,12 +9,18 @@ import {
 import {
   INSIGHTS_WATCH_PORT_NAME,
   LIBRARY_WATCH_PORT_NAME,
+  RECALL_WATCH_PORT_NAME,
   validInsightsBookmarkRatesMessage,
   validInsightsListPartitionsMessage,
   validLibraryMessage,
+  validPassiveTimelineMessage,
   validPatchPersonalMessage,
+  validRecallGrantMessage,
+  validRecallPartitionsMessage,
+  validRecallRunMessage,
   validSendRefCardMessage,
 } from '../../../messaging/registry';
+import { RECALL_ALARM_NAME } from '../../core/recall-delivery';
 
 describe('extension privileged UI sender allowlist & content sender validation', () => {
   const resolveUrl = (page: string) => `chrome-extension://abcdefghijklmnop/${page}`;
@@ -365,5 +371,260 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
     });
     capturedConnect!(existingLibPort);
     expect(existingLibPort.disconnect).not.toHaveBeenCalled();
+  });
+
+  it('synchronously registers SW lifecycle listeners, isolates recall.* to workbench top frame, and validates xh:passiveTimeline without query leakage (F05)', async () => {
+    expect(validRecallPartitionsMessage({ type: 'recall.partitions' })).toBe(true);
+    expect(validRecallPartitionsMessage({ type: 'recall.partitions', extra: 1 })).toBe(false);
+    expect(
+      validRecallGrantMessage({ type: 'recall.grant', partitionId: 'part_01mori' }),
+    ).toBe(true);
+    expect(
+      validRecallRunMessage({
+        type: 'recall.run',
+        request: { partitionId: 'part_01mori', authorityEpoch: 1, querySeq: 1, op: 'summary' },
+      }),
+    ).toBe(true);
+    // Page attempts to run internal delivery steps must fail validation
+    for (const op of ['tick', 'verify', 'settle', 'click'] as const) {
+      expect(
+        validRecallRunMessage({
+          type: 'recall.run',
+          request: { partitionId: 'part_01mori', authorityEpoch: 1, querySeq: 1, op },
+        }),
+      ).toBe(false);
+    }
+
+    const validPassivePost = {
+      partitionId: 'part_web_passive_untrusted',
+      postId: '1874001',
+      authorHandle: 'mori',
+      authorName: 'Mori',
+      authorAccountId: '88001',
+      publishedDate: '2025-12-31',
+      publishedMonth: '2025-12',
+      publishedAtMs: Date.UTC(2025, 11, 31, 9, 0, 0),
+      text: '本人原创内容',
+      isExcerpt: false,
+      externalLinks: [{ url: 'https://github.com/example/repo', label: 'example/repo' }],
+      source: 'web_passive' as const,
+      updatedAtMs: 1000,
+    };
+    expect(validPassiveTimelineMessage({ type: 'xh:passiveTimeline', posts: [validPassivePost] })).toBe(true);
+    expect(
+      validPassiveTimelineMessage({
+        type: 'xh:passiveTimeline',
+        posts: [{ ...validPassivePost, authorAccountId: null }],
+      }),
+    ).toBe(false);
+    expect(
+      validPassiveTimelineMessage({
+        type: 'xh:passiveTimeline',
+        posts: [{ ...validPassivePost, source: 'official_archive' }],
+      }),
+    ).toBe(false);
+
+    let onMessageFn: ((msg: unknown, sender: unknown, reply: (r: unknown) => void) => unknown) | undefined;
+    let onConnectFn: ((port: unknown) => void) | undefined;
+    let onStartupFn: (() => void) | undefined;
+    let onInstalledFn: (() => void) | undefined;
+    let onAlarmFn: ((alarm: { name: string }) => void) | undefined;
+    let onPermRemovedFn: ((p: { permissions?: string[] }) => void) | undefined;
+    let onNotifClickFn: ((id: string) => void) | undefined;
+    let onNotifPermLevelFn: ((level: 'granted' | 'denied') => void) | undefined;
+
+    Reflect.set(globalThis, 'chrome', {
+      runtime: {
+        id: 'abcdefghijklmnop',
+        getURL: (p: string) => `chrome-extension://abcdefghijklmnop/${p}`,
+        onMessage: {
+          addListener: (fn: typeof onMessageFn) => {
+            onMessageFn = fn;
+          },
+        },
+        onConnect: {
+          addListener: (fn: typeof onConnectFn) => {
+            onConnectFn = fn;
+          },
+        },
+        onStartup: {
+          addListener: (fn: typeof onStartupFn) => {
+            onStartupFn = fn;
+          },
+        },
+        onInstalled: {
+          addListener: (fn: typeof onInstalledFn) => {
+            onInstalledFn = fn;
+          },
+        },
+      },
+      alarms: {
+        onAlarm: {
+          addListener: (fn: typeof onAlarmFn) => {
+            onAlarmFn = fn;
+          },
+        },
+      },
+      permissions: {
+        onAdded: { addListener: vi.fn() },
+        onRemoved: {
+          addListener: (fn: typeof onPermRemovedFn) => {
+            onPermRemovedFn = fn;
+          },
+        },
+      },
+      notifications: {
+        onClicked: {
+          addListener: (fn: typeof onNotifClickFn) => {
+            onNotifClickFn = fn;
+          },
+        },
+        onPermissionLevelChanged: {
+          addListener: (fn: typeof onNotifPermLevelFn) => {
+            onNotifPermLevelFn = fn;
+          },
+        },
+      },
+    });
+
+    const wakeTriggers: string[] = [];
+    const clickedTokens: string[] = [];
+    const passiveCalls: { tabId: number; count: number }[] = [];
+    let notifyChangedCount = 0;
+
+    registerMessages(() => ({
+      library: vi.fn(),
+      insights: { listPartitions: vi.fn(), readBookmarkRates: vi.fn() },
+      recall: {
+        listPartitions: vi.fn(async () => [
+          {
+            partitionId: 'part_01mori',
+            authorityEpoch: 1,
+            displayHandle: 'mori',
+            stableAccountId: '88001',
+            mode: 'EXT_IDB' as const,
+            canManage: true,
+            canImport: true,
+            canNotify: false,
+          },
+        ]),
+        runWorkbenchCommand: vi.fn(),
+        grantRecallManagement: vi.fn(async () => true),
+        ingestPassiveTimeline: vi.fn(async (tabId: number, posts: readonly unknown[]) => {
+          passiveCalls.push({ tabId, count: posts.length });
+          return { ok: true, accepted: posts.length };
+        }),
+        reconcilePendingSharedRecall: vi.fn(async () => ({ ok: true as const })),
+      },
+      delivery: {
+        isReleaseEnabled: () => false,
+        hasEffectiveNotificationPermission: async () => false,
+        applyLocalReplySideEffects: vi.fn(async () => {}),
+        checkDueAndSync: vi.fn(async (trigger: string) => {
+          wakeTriggers.push(trigger);
+        }),
+        handleNotificationClick: vi.fn(async (tok: string) => {
+          clickedTokens.push(tok);
+          return { ok: true as const };
+        }),
+        pauseForMigration: vi.fn(async () => {}),
+        settleMigration: vi.fn(async () => {}),
+      },
+      notifyRecallChanged: () => {
+        notifyChangedCount += 1;
+      },
+      sendRefCard: vi.fn(),
+      attachWatchPort: vi.fn(),
+      attachInsightsWatchPort: vi.fn(),
+      attachRecallWatchPort: vi.fn(),
+    }));
+
+    // 1. All SW listeners (including notifications.onPermissionLevelChanged) registered synchronously before any message arrives
+    expect(onStartupFn).toBeTypeOf('function');
+    expect(onInstalledFn).toBeTypeOf('function');
+    expect(onAlarmFn).toBeTypeOf('function');
+    expect(onPermRemovedFn).toBeTypeOf('function');
+    expect(onNotifClickFn).toBeTypeOf('function');
+    expect(onNotifPermLevelFn).toBeTypeOf('function');
+
+    onStartupFn!();
+    onInstalledFn!();
+    onAlarmFn!({ name: 'unrelated_f06_alarm' });
+    onAlarmFn!({ name: RECALL_ALARM_NAME });
+    onPermRemovedFn!({ permissions: ['notifications'] });
+    onNotifPermLevelFn!('denied');
+    onNotifPermLevelFn!('granted');
+    onNotifClickFn!('rcn_token_99');
+    expect(wakeTriggers).toEqual([
+      'startup',
+      'installed',
+      'alarm',
+      'permission_revoked',
+      'permission_revoked',
+    ]);
+    expect(notifyChangedCount).toBe(1);
+    expect(clickedTokens).toEqual(['rcn_token_99']);
+
+    // 2. Popup and content script are blocked from `recall.partitions` and `xh.recall.watch`
+    const popupReply = vi.fn();
+    onMessageFn!(
+      { type: 'recall.partitions' },
+      { id: 'abcdefghijklmnop', frameId: 0, url: 'chrome-extension://abcdefghijklmnop/popup.html' },
+      popupReply,
+    );
+    expect(popupReply).toHaveBeenCalledWith({ ok: false, error: 'FORBIDDEN' });
+
+    const contentReply = vi.fn();
+    onMessageFn!(
+      { type: 'recall.partitions' },
+      { id: 'abcdefghijklmnop', frameId: 0, url: 'https://x.com/home', tab: { id: 9 } },
+      contentReply,
+    );
+    expect(contentReply).not.toHaveBeenCalled();
+
+    const popupRecallPort = {
+      name: RECALL_WATCH_PORT_NAME,
+      sender: { id: 'abcdefghijklmnop', frameId: 0, url: 'chrome-extension://abcdefghijklmnop/popup.html' },
+      disconnect: vi.fn(),
+      postMessage: vi.fn(),
+      onDisconnect: { addListener: vi.fn() },
+    };
+    onConnectFn!(popupRecallPort);
+    expect(popupRecallPort.disconnect).toHaveBeenCalledTimes(1);
+
+    // 3. Workbench top frame succeeds without any open X tab
+    const wbReply = vi.fn();
+    expect(
+      onMessageFn!(
+        { type: 'recall.partitions' },
+        { id: 'abcdefghijklmnop', frameId: 0, url: 'chrome-extension://abcdefghijklmnop/workbench.html?section=recall' },
+        wbReply,
+      ),
+    ).toBe(true);
+    await new Promise(r => setTimeout(r, 10));
+    expect(wbReply).toHaveBeenCalledWith(
+      expect.objectContaining({ ok: true, partitions: [expect.objectContaining({ partitionId: 'part_01mori' })] }),
+    );
+
+    // 4. `xh:passiveTimeline` accepts ONLY top-frame `https://x.com` and replies with minimal `{ ok: true }` (zero query leak)
+    const iframePassiveReply = vi.fn();
+    onMessageFn!(
+      { type: 'xh:passiveTimeline', posts: [validPassivePost] },
+      { id: 'abcdefghijklmnop', frameId: 1, url: 'https://x.com/home', tab: { id: 5 } },
+      iframePassiveReply,
+    );
+    expect(passiveCalls).toHaveLength(0);
+
+    const xTopReply = vi.fn();
+    expect(
+      onMessageFn!(
+        { type: 'xh:passiveTimeline', posts: [validPassivePost] },
+        { id: 'abcdefghijklmnop', frameId: 0, url: 'https://x.com/mori', tab: { id: 5 } },
+        xTopReply,
+      ),
+    ).toBe(true);
+    await new Promise(r => setTimeout(r, 10));
+    expect(passiveCalls).toEqual([{ tabId: 5, count: 1 }]);
+    expect(xTopReply).toHaveBeenCalledWith({ ok: true });
   });
 });

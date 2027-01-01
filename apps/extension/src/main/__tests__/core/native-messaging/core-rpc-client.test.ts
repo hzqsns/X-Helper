@@ -172,4 +172,129 @@ describe('SharedCoreRpcClient.openRefCard strict receipt verification (rejects f
 
     unsub();
   });
+
+  it('blocks local delivery ops on store.recall, enforces 120s timeout on pairing.grantRecall, and parses recall reconcile & authority inspection', async () => {
+    const sentOps: string[] = [];
+    const client = createSharedCoreRpcClient({
+      rpcTimeoutMs: 25,
+      connectNative: () => {
+        const listeners = new Set<(msg: unknown) => void>();
+        return {
+          postMessage(raw: unknown) {
+            const frame = raw as { reqId: string; op: string };
+            sentOps.push(frame.op);
+            if (frame.op === 'pairing.grantRecall') {
+              // Respond after 45ms (> default 25ms rpcTimeoutMs!) to prove 120s human-approval timeout applies
+              setTimeout(() => {
+                for (const fn of listeners) {
+                  fn({
+                    reqId: frame.reqId,
+                    ok: true,
+                    data: {
+                      ok: true,
+                      grant: {
+                        pairingId: AUTH.pairingId,
+                        profileLabel: 'Test Chrome',
+                        partitionId: AUTH.partitionId,
+                        stableAccountId: '88001',
+                        displayHandle: 'mori',
+                        sessionEpoch: AUTH.sessionEpoch,
+                        authRev: 2,
+                        capabilities: ['read_search', 'manage_settings', 'import_delete'],
+                        recallManagementGranted: true,
+                        createdAtMs: 100,
+                        revokedAtMs: null,
+                      },
+                      token: { ...AUTH, authRev: 2 },
+                    },
+                  });
+                }
+              }, 45);
+              return;
+            }
+            if (frame.op === 'store.reconcileMutation') {
+              queueMicrotask(() => {
+                for (const fn of listeners) {
+                  fn({
+                    reqId: frame.reqId,
+                    ok: true,
+                    data: {
+                      applied: null,
+                      recall: { mutationId: 'mut_r_1', recallRev: 7, superseded: true },
+                    },
+                  });
+                }
+              });
+              return;
+            }
+            if (frame.op === 'core.getAuthorityState') {
+              queueMicrotask(() => {
+                for (const fn of listeners) {
+                  fn({
+                    reqId: frame.reqId,
+                    ok: true,
+                    data: {
+                      ledger: null,
+                      recallSupported: true,
+                      hasRecallState: true,
+                      grant: {
+                        capabilities: ['read_search', 'manage_settings'],
+                        recallManagementGranted: false,
+                        authRev: 99,
+                      },
+                    },
+                  });
+                }
+              });
+            }
+          },
+          disconnect() {},
+          onMessage(fn) {
+            listeners.add(fn);
+          },
+          onDisconnect() {},
+        };
+      },
+    });
+
+    // Local delivery ops are rejected client-side without touching Native Host
+    for (const op of ['plan', 'schedule', 'tick', 'verify', 'settle', 'click'] as const) {
+      const blocked = await client.recall(AUTH, {
+        partitionId: AUTH.partitionId,
+        authorityEpoch: 1,
+        querySeq: 1,
+        op,
+      });
+      expect(blocked).toMatchObject({ ok: false, error: 'FORBIDDEN' });
+    }
+    expect(sentOps).toHaveLength(0);
+
+    // 120s timeout allows pairing.grantRecall to succeed past the 25ms normal RPC timeout
+    const granted = await client.requestRecallGrant(AUTH);
+    expect(granted.ok).toBe(true);
+    if (granted.ok) {
+      expect(granted.token.authRev).toBe(2);
+      expect(granted.grant.recallManagementGranted).toBe(true);
+    }
+
+    // Reconcile parses recall receipt
+    const recon = await client.reconcileMutation(AUTH, 'mut_r_1');
+    expect(recon).toEqual({
+      ok: true,
+      applied: null,
+      recall: { mutationId: 'mut_r_1', recallRev: 7, superseded: true },
+    });
+
+    // Authority inspection never infers recallManagementGranted from high authRev
+    const inspected = await client.inspectAuthorityState(AUTH.partitionId, AUTH);
+    expect(inspected.ok).toBe(true);
+    if (inspected.ok) {
+      expect(inspected.recallSupported).toBe(true);
+      expect(inspected.hasRecallState).toBe(true);
+      expect(inspected.grant?.authRev).toBe(99);
+      expect(inspected.grant?.recallManagementGranted).toBe(false);
+    }
+
+    client.disconnectNow();
+  });
 });
