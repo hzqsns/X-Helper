@@ -68,6 +68,7 @@ jobs:
           pnpm test:desktop 2>&1 | tee test-results/desktop.log
           pnpm test:shared-core 2>&1 | tee test-results/shared-core.log
           pnpm test:linked 2>&1 | tee test-results/linked.log
+          pnpm test:recall 2>&1 | tee test-results/recall.log
       - name: Prepare Chrome for the Intel DMG smoke test
         if: matrix.target == 'mac-x64'
         run: pnpm build:extension

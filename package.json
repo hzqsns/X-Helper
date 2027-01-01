@@ -15,6 +15,7 @@
     "check": "pnpm check:arch && pnpm typecheck && pnpm lint && pnpm build:desktop && pnpm test && pnpm build",
     "host:install": "node scripts/native-host.mjs",
     "test:linked": "node tests/e2e/linked.mjs",
+    "test:recall": "node tests/e2e/recall-storage.mjs && node tests/e2e/recall.mjs",
     "test:idb": "node tests/e2e/indexeddb.mjs",
     "test:extension": "node tests/e2e/extension.mjs",
     "test:desktop": "esbuild tests/fixtures/demo.ts --format=esm --outfile=test-results/demo.mjs && node tests/e2e/desktop-e2e.mjs",
