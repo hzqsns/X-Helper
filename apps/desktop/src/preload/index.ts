@@ -32,6 +32,7 @@ const bridge: XHelperDesktopBridge = {
   pinReferenceCard: (row: SearchResultRow) => ipcRenderer.invoke('xh:pinReferenceCard', row),
   saveReferenceCard: input => ipcRenderer.invoke('xh:saveReferenceCard', input),
   closeReferenceCard: (cardId: string) => ipcRenderer.invoke('xh:closeReferenceCard', cardId),
+  deleteBookmark: params => ipcRenderer.invoke('xh:deleteBookmark', params),
   updateBookmarkStatus: params => ipcRenderer.invoke('xh:updateBookmarkStatus', params),
   openWorkbenchSection: (section: DesktopWorkbenchSection) =>
     ipcRenderer.invoke('xh:openWorkbenchSection', section),

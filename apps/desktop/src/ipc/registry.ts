@@ -1,5 +1,6 @@
 import type {
   PartitionSearchOutput,
+  SourceEpochSnapshot,
   PartitionSummary,
   RecallPartition,
   RecallReply,
@@ -151,6 +152,20 @@ export interface PaletteFocusReceiptResult {
   reason?: string;
 }
 
+export type DesktopSearchOutput = PartitionSearchOutput & { sourceEpochSnapshot?: SourceEpochSnapshot };
+
+export interface DesktopBookmarkTarget {
+  partitionId: string;
+  postId: string;
+  saveId: string;
+  authorityEpoch: number;
+  expectedStatus: 'unread' | 'read' | 'archived';
+}
+
+export interface DesktopBookmarkChange extends DesktopBookmarkTarget {
+  status: DesktopBookmarkTarget['expectedStatus'];
+}
+
 export interface XHelperDesktopBridge {
   searchPartition: (input: {
     partitionId: string;
@@ -158,7 +173,7 @@ export interface XHelperDesktopBridge {
     querySeq: number;
     scope?: SearchScope;
     bookmarkFilter?: SearchBookmarkFilter;
-  }) => Promise<PartitionSearchOutput>;
+  }) => Promise<DesktopSearchOutput>;
   getBookmarkLiveInsights: (
     input: DesktopInsightsQueryInput,
   ) => Promise<DesktopBookmarkLiveInsightsOutput>;
@@ -180,20 +195,18 @@ export interface XHelperDesktopBridge {
   saveReferenceCard: (input: {
     cardId: string;
     confirmCrossPartition?: boolean;
+    restoreToken?: string;
   }) => Promise<{
     ok: boolean;
     requiresConfirm?: boolean;
+    restoreToken?: string;
     savedHandle?: string;
     error?: string;
     state: DesktopBootstrapState;
   }>;
   closeReferenceCard: (cardId: string) => Promise<DesktopBootstrapState>;
-  updateBookmarkStatus: (params: {
-    partitionId: string;
-    postId: string;
-    saveId?: string;
-    status: 'unread' | 'read' | 'archived';
-  }) => Promise<{ ok: boolean; error?: string; state: DesktopBootstrapState }>;
+  deleteBookmark: (params: DesktopBookmarkTarget) => Promise<{ ok: boolean; error?: string }>;
+  updateBookmarkStatus: (params: DesktopBookmarkChange) => Promise<{ ok: boolean; error?: string; state: DesktopBootstrapState }>;
   openWorkbenchSection: (section: DesktopWorkbenchSection) => Promise<void>;
   reportPaletteInputFocused: (payload: {
     wakeupNonce: number;

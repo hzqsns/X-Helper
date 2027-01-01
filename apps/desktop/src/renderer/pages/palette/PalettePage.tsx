@@ -1,3 +1,4 @@
+import type { ChangeBookmark } from '../../shared/useBookmarkActions';
 import { usePalette } from './model/usePalette';
 import { type LibrarySearchProps } from '../../shared/useLibrarySearch';
 import { classifyResultEnterAction, isSafeHttpsUrl } from '@xh/domain';
@@ -16,10 +17,7 @@ export interface QuickPaletteHostAdapter {
   copyText: (text: string) => Promise<void>;
   openExternalHttps: (url: string) => Promise<{ ok: boolean; error?: string }>;
   pinToReferenceWindow?: (row: SearchResultRow) => Promise<void>;
-  updateBookmarkStatus?: (
-    row: SearchResultRow,
-    status: 'unread' | 'read' | 'archived',
-  ) => Promise<void>;
+  updateBookmarkStatus?: ChangeBookmark;
   openWorkbenchSection?: (section: 'search' | 'library' | 'settings' | 'recall') => Promise<void>;
   dismissAndRestoreFocus: (reason: 'copy_complete' | 'escape_cancel') => Promise<void>;
 }
@@ -356,6 +354,7 @@ export function QuickPaletteView(props: QuickPaletteViewProps) {
               key={act.id}
               type="button"
               role="menuitem"
+              disabled={act.disabled}
               aria-selected={aIdx === submenuIndex}
               className="xh-action-btn"
               onMouseEnter={() => setSubmenuIndex(aIdx)}
@@ -373,7 +372,7 @@ export function QuickPaletteView(props: QuickPaletteViewProps) {
       <footer className="xh-palette-foot">
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
           <BrandLogo size={16} />
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--xh-text-secondary)', fontWeight: 500 }}>
+          <span role="status" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--xh-text-secondary)', fontWeight: 500 }}>
             {feedback || 'X-Helper'}
           </span>
         </div>

@@ -1,5 +1,6 @@
+import { bookmarkLabels, useBookmarkActions } from '../../shared/useBookmarkActions';
 import { useLibrarySearch } from '../../shared/useLibrarySearch';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { isSafeHttpsUrl, searchSinglePartition } from '@xh/domain';
 import { ArrowLeftIcon, CheckIcon, CopyIcon, ExternalIcon, LinkIcon, PinIcon } from '../../shared/Icons';
 import type { DesktopWorkbenchViewProps, LibraryCategory } from '../../shared/workbench';
@@ -19,6 +20,7 @@ export function LibraryPage({
   onCopyText,
   onOpenExternal,
   onUpdateBookmarkStatus,
+  onDeleteBookmark,
   records,
   selectedPartitionId,
   search,
@@ -81,10 +83,24 @@ export function LibraryPage({
   const activeRow = filteredItems.find(r => r.postId === selectedPostId) ?? filteredItems[0] ?? null;
   const title = category === 'footprints' ? '浏览足迹' : category === 'timeline' ? '个人时间轴' : '我的收藏';
 
-  async function flashNotice(msg: string) {
+  function flashNotice(msg: string) {
     setNotice(msg);
-    setTimeout(() => setNotice(''), 2200);
   }
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(''), 2200);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => setNotice(''), [selectedPartitionId, activeRow?.postId, activeRow?.saveId]);
+
+  const bookmark = useBookmarkActions(
+    activeRow, searchOut, selectedPartitionId, storageStatus === 'ready' ? onUpdateBookmarkStatus : undefined,
+    status => flashNotice(`收藏已更新为「${bookmarkLabels[status]}」`),
+    category === 'bookmarks' ? onDeleteBookmark : undefined,
+  );
+  const { deletion } = bookmark;
 
   const shortcutAlert = (!prefs.shortcutRegistered || prefs.shortcutError) && (
     <div role="alert" className="xh-banner xh-banner-danger" style={{ marginBottom: 12 }}>
@@ -145,7 +161,7 @@ export function LibraryPage({
   }
 
   const safeLinks = activeRow?.externalLinks.filter(l => !l.isShortLink && isSafeHttpsUrl(l.url)) ?? [];
-  const isUnread = activeRow?.memoryBadges.bookmarkStatus === 'unread';
+  const current = activeRow?.memoryBadges.bookmarkStatus;
 
   return (
     <>
@@ -240,6 +256,7 @@ export function LibraryPage({
                     </div>
                     <div className="xh-tabular" style={{ fontSize: 11.5, color: 'var(--xh-text-muted)', display: 'flex', alignItems: 'center', gap: 5, flex: 'none' }}>
                       {rowUnread && <span className="xh-dot" title="未读" />}
+                      {row.memoryBadges.bookmarkStatus && <span>{bookmarkLabels[row.memoryBadges.bookmarkStatus]}</span>}
                       <span>{row.publishedDate}</span>
                     </div>
                   </div>
@@ -371,30 +388,46 @@ export function LibraryPage({
               )}
             </div>
 
+            {deletion?.confirming ? (
+              <div className="xh-wb-detail-foot xh-delete-confirm" role="group" aria-label="确认删除收藏">
+                <span>删除后，桌面和扩展都将移除这条本机收藏，X 上的书签不受影响。</span>
+                <div style={{ display: 'flex', gap: 6, flex: 'none' }}>
+                  <button type="button" className="xh-btn" onClick={deletion.cancel}>取消</button>
+                  <button type="button" className="xh-btn xh-btn-danger" disabled={deletion.disabled}
+                    onClick={() => void deletion.confirm()}>确认删除</button>
+                </div>
+              </div>
+            ) : (
             <footer className="xh-wb-detail-foot">
               <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                <span className="xh-dot" />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {notice || (storageStatus === 'unmigrated_sample' ? '演示样本 · 本地预览' : '已保存到本机')}
+                {current && (
+                  <span className="xh-tag" data-testid="desktop-bookmark-status">{bookmarkLabels[current]}</span>
+                )}
+                <span role={bookmark.error ? 'alert' : 'status'} title={bookmark.error || undefined}
+                  style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {bookmark.error || notice || (storageStatus === 'unmigrated_sample' ? '演示样本 · 本地预览' : '已保存到本机')}
                 </span>
               </div>
-
-              {onUpdateBookmarkStatus && activeRow.memoryBadges.bookmarkSavedDate && (
-                <button
-                  type="button"
-                  className={isUnread ? 'xh-btn-primary' : 'xh-btn'}
-                  style={{ height: 26 }}
-                  onClick={() => {
-                    const next = isUnread ? 'read' : 'unread';
-                    void onUpdateBookmarkStatus(activeRow, next).then(() =>
-                      flashNotice(next === 'read' ? '已标为已读' : '已恢复未读'),
-                    );
-                  }}
-                >
-                  <CheckIcon size={14} /> {isUnread ? '标为已读' : '已读'}
-                </button>
-              )}
+              <div style={{ display: 'flex', gap: 6, flex: 'none' }}>
+                {deletion && (
+                  <button type="button" className="xh-btn-ghost" style={{ height: 26 }}
+                    disabled={deletion.disabled} onClick={deletion.begin}>删除收藏</button>
+                )}
+                {bookmark.actions.map(action => (
+                  <button
+                    key={action.id}
+                    type="button"
+                    className={action.id === 'read' ? 'xh-btn-primary' : 'xh-btn'}
+                    style={{ height: 26 }}
+                    disabled={action.disabled}
+                    onClick={() => void action.run()}
+                  >
+                    {action.id === 'read' && <CheckIcon size={14} />} {action.label}
+                  </button>
+                ))}
+              </div>
             </footer>
+            )}
           </>
         ) : (
           <div className="xh-wb-detail-body">

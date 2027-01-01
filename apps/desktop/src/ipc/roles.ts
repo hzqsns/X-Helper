@@ -9,7 +9,7 @@ export const allowed: Record<Role, readonly (keyof XHelperDesktopBridge)[]> = {
   workbench: [...shared, 'searchPartition', 'getBookmarkLiveInsights', 'listRecallPartitions', 'runRecall',
     'grantRecallManagement', 'requestRecallNotificationPermission', 'clearRecallNotice', 'selectPartition',
     'setTheme', 'setShortcut', 'toggleSimulatedPairing', 'openExternalHttps', 'summonPalette', 'pinReferenceCard',
-    'updateBookmarkStatus', 'setDiagnosticsEnabled', 'clearDiagnostics', 'getDiagnosticsMetrics'],
+    'updateBookmarkStatus', 'deleteBookmark', 'setDiagnosticsEnabled', 'clearDiagnostics', 'getDiagnosticsMetrics'],
 };
 
 export function isAllowed(role: Role, name: string) {

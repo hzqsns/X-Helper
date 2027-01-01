@@ -1,3 +1,4 @@
+import type { ChangeBookmark, DeleteBookmark } from './useBookmarkActions';
 import { type LibrarySearchProps } from './useLibrarySearch';
 import type {
   DesktopBookmarkLiveInsightsOutput,
@@ -54,6 +55,7 @@ export interface DesktopWorkbenchViewProps extends LibrarySearchProps {
   onPinReferenceCard: (row: SearchResultRow) => Promise<void>;
   onCopyText?: (text: string) => Promise<void>;
   onOpenExternal?: (url: string) => Promise<{ ok: boolean; error?: string }>;
-  onUpdateBookmarkStatus?: (row: SearchResultRow, status: 'unread' | 'read' | 'archived') => Promise<void>;
+  onUpdateBookmarkStatus?: ChangeBookmark;
+  onDeleteBookmark?: DeleteBookmark;
   activeSection?: DesktopWorkbenchSection;
 }

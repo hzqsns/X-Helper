@@ -159,3 +159,47 @@ describe('validArgument for getBookmarkLiveInsights, recall IPC, and openWorkben
     ).toBe(false);
   });
 });
+
+it('only accepts scoped desktop bookmark changes bound to a save generation and authority epoch', () => {
+  const change = {
+    partitionId: 'part_01mori', postId: '1234', saveId: 'save-1234', authorityEpoch: 2, status: 'archived', expectedStatus: 'unread',
+  };
+  for (const status of ['archived', 'read', 'unread']) {
+    expect(validArgument('updateBookmarkStatus', { ...change, status, expectedStatus: status === 'unread' ? 'read' : 'unread' })).toBe(true);
+  }
+  for (const mismatch of [
+    { partitionId: '../' }, { postId: '' }, { saveId: undefined }, { saveId: '' }, { saveId: 'a:b' },
+    { saveId: 'x'.repeat(129) }, { authorityEpoch: undefined }, { authorityEpoch: 0 }, { authorityEpoch: 1.5 },
+    { expectedStatus: undefined }, { expectedStatus: 'deleted' }, { expectedStatus: 'archived' },
+    { status: 'deleted' }, { mutationId: 'forged' }, { requestCreatedAtMs: 1 }, { nowMs: 1 },
+  ]) {
+    expect(validArgument('updateBookmarkStatus', { ...change, ...mismatch })).toBe(false);
+  }
+});
+
+it('requires the exact delete target without renderer mutation IDs, clocks or wildcard fields', () => {
+  const target = {
+    partitionId: 'part_01mori', postId: '1234', saveId: 'save_1234', authorityEpoch: 2, expectedStatus: 'unread',
+  };
+  for (const expectedStatus of ['unread', 'read', 'archived']) {
+    expect(validArgument('deleteBookmark', { ...target, expectedStatus })).toBe(true);
+  }
+  for (const mismatch of [
+    { saveId: undefined }, { saveId: 'a:b' }, { partitionId: '' }, { postId: '*' }, { expectedStatus: 'any' },
+    { authorityEpoch: -1 }, { nowMs: 2 }, { mutationId: 'forged' }, { status: 'read' }, { confirmed: true },
+  ]) {
+    expect(validArgument('deleteBookmark', { ...target, ...mismatch })).toBe(false);
+  }
+  expect(validArgument('deleteBookmark', { partitionId: target.partitionId })).toBe(false);
+  expect(validArgument('deleteBookmark', null)).toBe(false);
+});
+
+it('allows one opaque reference restoration token but no renderer tombstone overrides', () => {
+  const save = { cardId: 'ref_11', confirmCrossPartition: false };
+  expect(validArgument('saveReferenceCard', save)).toBe(true);
+  expect(validArgument('saveReferenceCard', { ...save, restoreToken: 'desk_ref_11' })).toBe(true);
+  for (const extras of [{ deletedSaveId: 'old' }, { clearTombstone: true }, { restoreToken: '' },
+    { restoreToken: 'x'.repeat(129) }, { authorityEpoch: 1 }, { requestCreatedAtMs: 1 }]) {
+    expect(validArgument('saveReferenceCard', { ...save, ...extras })).toBe(false);
+  }
+});

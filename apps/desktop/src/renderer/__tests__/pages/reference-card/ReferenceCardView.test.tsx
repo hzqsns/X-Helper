@@ -231,3 +231,36 @@ describe('ReferenceCardView card replacement & async save race isolation (P2-01)
     await act(async () => root.unmount());
   });
 });
+
+it('asks separately to restore a deleted save, cancels safely, and clears the offer on card replacement', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const calls: Array<[string, boolean | undefined, string | undefined]> = [];
+  async function render(card: ReferenceCardData) {
+    await act(async () => root.render(
+      <ReferenceCardView theme="light" card={card} currentDesktopPartitionId="part_01alice"
+        onCopyText={async () => {}} onCloseDestroy={async () => {}}
+        onSaveCard={async (cardId, cross, token) => {
+          calls.push([cardId, cross, token]);
+          return token ? { ok: true } : { ok: false, restoreToken: 'desk_ref_' + calls.length };
+        }} />,
+    ));
+  }
+  const button = (name: string) => [...container.querySelectorAll<HTMLButtonElement>('button')]
+    .find(b => b.textContent?.trim() === name);
+  const click = (name: string) => act(async () => button(name)!.click());
+  await render(makeCard('ref_1', '4003'));
+  await click('保存收藏');
+  expect(container.textContent).toContain('这条本机收藏已删除');
+  await click('取消');
+  expect(calls).toHaveLength(1);
+  await click('保存收藏');
+  await render(makeCard('ref_2', '4004'));
+  expect(button('重新保存到本机')).toBeUndefined();
+  await click('保存收藏');
+  await click('重新保存到本机');
+  expect(calls.at(-1)).toEqual(['ref_2', false, 'desk_ref_3']);
+  expect(button('已保存到 @alice')).toBeDefined();
+  await act(async () => root.unmount());
+});

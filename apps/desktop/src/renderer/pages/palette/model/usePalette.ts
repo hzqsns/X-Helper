@@ -1,3 +1,4 @@
+import { bookmarkLabels, useBookmarkActions } from '../../../shared/useBookmarkActions';
 import { useLibrarySearch } from '../../../shared/useLibrarySearch';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
@@ -19,6 +20,7 @@ interface SubmenuAction {
   id: string;
   label: string;
   hint: string;
+  disabled?: boolean;
   run: () => Promise<void>;
 }
 
@@ -150,6 +152,15 @@ export function usePalette({
   const clampedIndex = navEntries.length > 0 ? Math.min(selectedIndex, navEntries.length - 1) : 0;
   const activeEntry = navEntries[clampedIndex] ?? null;
 
+  const bookmark = useBookmarkActions(
+    activeEntry?.kind === 'row' ? activeEntry.row : null, output, selectedPartitionId,
+    storageStatus === 'ready' ? host.updateBookmarkStatus : undefined,
+    status => {
+      setFeedback(`收藏已更新为「${bookmarkLabels[status]}」`);
+      setSubmenuMode('none');
+    },
+  );
+
   function buildSubmenuActions(row: SearchResultRow, mode: 'links' | 'actions'): SubmenuAction[] {
     const safeLinks = row.externalLinks.filter(l => !l.isShortLink && isSafeHttpsUrl(l.url));
     if (mode === 'links') {
@@ -237,19 +248,8 @@ export function usePalette({
         },
       });
     }
-    if (host.updateBookmarkStatus && row.memoryBadges.bookmarkSavedDate) {
-      const nextStatus = row.memoryBadges.bookmarkStatus === 'read' ? 'unread' : 'read';
-      actions.push({
-        id: 'toggle_read_status',
-        label: nextStatus === 'read' ? '标为已读' : '标为未读',
-        hint: '⌘/Ctrl+M',
-        run: async () => {
-          try { await host.updateBookmarkStatus!(row, nextStatus); }
-          catch { setFeedback('收藏状态未更新，请检查本地服务'); return; }
-          setFeedback(nextStatus === 'read' ? '已将该收藏标为已读' : '已恢复为未读');
-          setSubmenuMode('none');
-        },
-      });
+    for (const [index, action] of bookmark.actions.entries()) {
+      actions.push({ ...action, hint: index === 0 ? '⌘/Ctrl+M' : '收藏' });
     }
     if (row.memoryBadges.selfTimelineMonth) {
       actions.push({
@@ -400,19 +400,9 @@ export function usePalette({
     }
 
     // Unified shortcut: Cmd/Ctrl + M -> Toggle Bookmark Read / Unread Status
-    if (
-      (e.metaKey || e.ctrlKey) &&
-      e.key.toLowerCase() === 'm' &&
-      activeEntry?.kind === 'row' &&
-      host.updateBookmarkStatus &&
-      activeEntry.row.memoryBadges.bookmarkSavedDate
-    ) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'm' && bookmark.actions[0]) {
       e.preventDefault();
-      const nextStatus =
-        activeEntry.row.memoryBadges.bookmarkStatus === 'read' ? 'unread' : 'read';
-      try { await host.updateBookmarkStatus(activeEntry.row, nextStatus); }
-      catch { setFeedback('收藏状态未更新，请检查本地服务'); return; }
-      setFeedback(nextStatus === 'read' ? '已将该收藏标为已读' : '已恢复为未读');
+      if (!e.repeat) await bookmark.actions[0].run();
       return;
     }
 
@@ -431,7 +421,7 @@ export function usePalette({
     }
   }
 
-  return { query, setQuery, inputRef, feedback, setFeedback, setSelectedIndex, submenuMode, setSubmenuMode,
+  return { query, setQuery, inputRef, feedback: bookmark.error || feedback, setFeedback, setSelectedIndex, submenuMode, setSubmenuMode,
     submenuIndex, setSubmenuIndex, digestExpanded, setDigestExpanded, output, navEntries, clampedIndex,
     submenuActions, executePrimaryEnter, handleKeyDown };
 }

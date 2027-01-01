@@ -22,3 +22,9 @@ describe('desktop IPC role least-privilege matrix', () => {
     expect(isAllowed('reference', 'openWorkbenchSection')).toBe(false);
   });
 });
+
+it('limits destructive bookmark actions to the library workbench', () => {
+  expect(isAllowed('workbench', 'deleteBookmark')).toBe(true);
+  expect(isAllowed('palette', 'deleteBookmark')).toBe(false);
+  expect(isAllowed('reference', 'deleteBookmark')).toBe(false);
+});

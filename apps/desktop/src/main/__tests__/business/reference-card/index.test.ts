@@ -520,6 +520,84 @@ describe('Desktop DT-01 reference card session manager (real render readiness, c
     expect(upserts).toHaveLength(1);
   });
 
+  it('requires a one-shot rejected save from the same card, account, epoch and deletion generation to restore', async () => {
+    const { manager, coordinator } = setupHarness();
+    const partitionId = 'part_01mori';
+    const grant: PairingGrant = {
+      pairingId: 'pair_full', profileLabel: 'Full', partitionId, stableAccountId: null,
+      displayHandle: 'mori', sessionEpoch: 1, authRev: 1, capabilities: ['send_ref_card', 'write_bookmarks'],
+      createdAtMs: 1, revokedAtMs: null,
+    };
+    const opened = await manager.openFromExtension({
+      pairingId: grant.pairingId, partitionId, sourceDisplayHandle: 'mori', reqId: 'open_1',
+      grantCapabilities: grant.capabilities, displayedPost: makeDisplayedPost('4004'),
+    });
+    if (!opened.ok) throw Error(opened.code);
+    const writes: BookmarkUpsertInput[] = [];
+    let deletedSaveId: string | undefined;
+    let authorityEpoch = 2;
+    let selected = partitionId;
+    let nowMs = 500;
+    const save = (restoreToken?: string, confirmCrossPartition = false, cardId = opened.cardId) => manager.saveActiveCard({
+      cardId, restoreToken, confirmCrossPartition, nowMs: ++nowMs, getCurrentSelectedPartitionId: () => selected,
+      createMutationId: () => 'mut_' + nowMs, isCoreReady: () => true, listPairings: async () => [grant],
+      persistToOriginPartition: req => saveReferenceToOriginPartition(req, {
+        getAuthorityState: async () => ({
+          partitionId, displayHandle: 'mori', displayName: 'Mori', stableAccountId: null,
+          mode: 'SHARED_SQLITE', authorityEpoch, activeMigrationId: null, migrationPhase: 'IDLE',
+          footprintState: 'off', dailyDigestEnabled: true, clearEpoch: 1, footprintMutationRev: 0, updatedAtMs: 200,
+        }),
+        bookmarkUpsert: async input => {
+          writes.push(input);
+          if (!input.clearTombstone || input.deletedSaveId !== deletedSaveId) {
+            return { ok: false, code: 'TOMBSTONE_SUPPRESSED', deletedSaveId, error: '已删除' };
+          }
+          return { ok: true, saveId: 'new_save', postId: input.post.postId, status: 'unread', updatedRev: 1 };
+        },
+      }),
+    });
+    const getOffer = async (cross = false) => {
+      const out = await save(undefined, cross);
+      if (out.ok || !out.restoreToken) throw Error('no offer');
+      return out.restoreToken;
+    };
+    expect(await save('forged')).toMatchObject({ ok: false, code: 'STALE_CONTEXT' });
+    expect(writes).toHaveLength(0);
+    expect(await save()).not.toHaveProperty('restoreToken');
+    deletedSaveId = 'old_1';
+    const previous = await getOffer();
+    deletedSaveId = 'old_2';
+    expect(await save(previous)).toMatchObject({ ok: false, code: 'TOMBSTONE_SUPPRESSED' });
+    expect(writes.at(-1)?.deletedSaveId).toBe('old_1');
+    expect(await save(previous)).toMatchObject({ ok: false, code: 'STALE_CONTEXT' });
+    const beforeMigration = await getOffer();
+    authorityEpoch++;
+    expect(await save(beforeMigration)).toMatchObject({ ok: false, code: 'EPOCH_MISMATCH' });
+    const beforeRevoke = await getOffer();
+    grant.revokedAtMs = 400;
+    expect(await save(beforeRevoke)).toMatchObject({ ok: false, code: 'UNPAIRED' });
+    grant.revokedAtMs = null;
+    const beforeSwitch = await getOffer();
+    selected = 'part_02work';
+    expect(await save(beforeSwitch, true)).toMatchObject({ ok: false, code: 'STALE_CONTEXT' });
+    expect(await save()).toMatchObject({ ok: false, requiresConfirm: true });
+    const cross = await getOffer(true);
+    expect(await save(cross, false)).toMatchObject({ ok: false, requiresConfirm: true });
+    const token = await getOffer(true);
+    const original = writes.at(-1)!;
+    expect(original.clearTombstone).toBeUndefined();
+    expect(await save(token, true)).toMatchObject({ ok: true, savedHandle: 'mori' });
+    expect(writes.at(-1)).toMatchObject({ partitionId, authorityEpoch, trigger: 'manual', deletedSaveId, clearTombstone: true });
+    expect(writes.at(-1)!.mutationId).not.toBe(original.mutationId);
+    expect(writes.at(-1)!.requestCreatedAtMs).toBeGreaterThan(original.requestCreatedAtMs);
+    const lastToken = await getOffer(true);
+    const count = writes.length;
+    const next = coordinator.pinReferenceCard({ sourcePartitionId: partitionId, sourceDisplayHandle: 'mori',
+      row: buildEphemeralReferenceRow(partitionId, makeDisplayedPost('4321')) });
+    expect(await save(lastToken, true, next.cardId)).toMatchObject({ ok: false, code: 'STALE_CONTEXT' });
+    expect(writes).toHaveLength(count);
+  });
+
   it('extracts normalized GitHub repo keys without resolving short links in buildEphemeralReferenceRow', () => {
     const row = buildEphemeralReferenceRow('part_01mori', {
       postId: '5001',

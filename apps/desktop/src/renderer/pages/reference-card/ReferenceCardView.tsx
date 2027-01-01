@@ -8,9 +8,10 @@ export interface ReferenceCardViewProps {
   card: ReferenceCardData | null;
   currentDesktopPartitionId: string | null;
   onCopyText: (text: string) => Promise<void>;
-  onSaveCard?: (cardId: string, confirmCrossPartition?: boolean) => Promise<{
+  onSaveCard?: (cardId: string, confirmCrossPartition?: boolean, restoreToken?: string) => Promise<{
     ok: boolean;
     requiresConfirm?: boolean;
+    restoreToken?: string;
     savedHandle?: string;
     error?: string;
   }>;
@@ -29,6 +30,9 @@ export function ReferenceCardView({
   const [foldedCardId, setFoldedCardId] = useState<string | null>(null);
   const [savedCardId, setSavedCardId] = useState<string | null>(null);
   const [confirmingCardId, setConfirmingCardId] = useState<string | null>(null);
+  const [offer, setOffer] = useState<{
+    cardId: string; selected: string | null; token: string; crossConfirmed: boolean;
+  } | null>(null);
   const [savingCardId, setSavingCardId] = useState<string | null>(null);
   const [noticeState, setNoticeState] = useState<{ cardId: string; text: string } | null>(null);
 
@@ -48,6 +52,11 @@ export function ReferenceCardView({
     };
   }, []);
 
+  useEffect(() => {
+    setOffer(null);
+    setConfirmingCardId(null);
+  }, [currentCardId, currentDesktopPartitionId]);
+
   if (!card) {
     return (
       <div className="xh-root xh-refcard" data-xh-theme={theme}>
@@ -62,6 +71,7 @@ export function ReferenceCardView({
   const folded = foldedCardId === card.cardId;
   const saved = savedCardId === card.cardId;
   const confirmingSave = confirmingCardId === card.cardId;
+  const restore = offer?.cardId === card.cardId && offer.selected === currentDesktopPartitionId ? offer : null;
   const saving = savingCardId === card.cardId;
   const notice = noticeState?.cardId === card.cardId ? noticeState.text : '';
 
@@ -93,7 +103,7 @@ export function ReferenceCardView({
     showScopedNotice(targetCardId, label, 2200);
   }
 
-  async function handleSave(confirmed = false) {
+  async function handleSave(confirmed = false, restoreToken?: string) {
     if (!onSaveCard || saving) return;
     const targetCard = card!;
     const targetCardId = targetCard.cardId;
@@ -101,20 +111,33 @@ export function ReferenceCardView({
       setConfirmingCardId(targetCardId);
       return;
     }
+    setOffer(null);
     setSavingCardId(targetCardId);
     try {
-      const res = await onSaveCard(targetCardId, confirmed);
+      const res = await onSaveCard(targetCardId, confirmed, restoreToken);
       if (!mountedRef.current || activeCardIdRef.current !== targetCardId) return;
       if (res.requiresConfirm) {
         setConfirmingCardId(targetCardId);
         return;
       }
       setConfirmingCardId(prev => (prev === targetCardId ? null : prev));
+      if (!res.ok) setSavedCardId(null);
+      if (!res.ok && res.restoreToken && !restoreToken) {
+        setNoticeState(null);
+        setOffer({ cardId: targetCardId, selected: currentDesktopPartitionId,
+          token: res.restoreToken, crossConfirmed: confirmed });
+        return;
+      }
       if (res.ok) {
         setSavedCardId(targetCardId);
         showScopedNotice(targetCardId, `已保存到 @${targetCard.sourceDisplayHandle}`);
       } else if (res.error) {
         showScopedNotice(targetCardId, res.error);
+      }
+    } catch {
+      if (mountedRef.current && activeCardIdRef.current === targetCardId) {
+        setSavedCardId(null);
+        showScopedNotice(targetCardId, '收藏结果待核对，请重新查看');
       }
     } finally {
       if (mountedRef.current) {
@@ -168,6 +191,17 @@ export function ReferenceCardView({
       {!folded && (
         <>
           <div className="xh-refcard-body">
+            {restore && (
+              <div className="xh-banner xh-banner-warn" role="group" aria-label="确认重新收藏"
+                style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+                <span>这条本机收藏已删除。重新保存将为 @{card.sourceDisplayHandle} 创建一条新收藏。</span>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                  <button type="button" className="xh-btn" onClick={() => setOffer(null)}>取消</button>
+                  <button type="button" className="xh-btn-primary" disabled={saving}
+                    onClick={() => void handleSave(restore.crossConfirmed, restore.token)}>重新保存到本机</button>
+                </div>
+              </div>
+            )}
             {confirmingSave && (
               <div
                 className="xh-banner xh-banner-warn"
@@ -284,7 +318,7 @@ export function ReferenceCardView({
                 type="button"
                 className={saved ? 'xh-btn' : 'xh-btn-primary'}
                 style={{ height: 26, fontSize: 12 }}
-                disabled={saving}
+                disabled={saving || !!restore}
                 onClick={() => void handleSave(false)}
               >
                 {saved ? (

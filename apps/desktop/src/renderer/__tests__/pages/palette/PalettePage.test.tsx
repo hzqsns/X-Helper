@@ -184,3 +184,43 @@ it('does not show a false empty or unavailable state during a slow or stale sear
   expect(container.textContent).not.toContain('本地数据服务暂时不可读');
   await act(async () => root.unmount());
 });
+
+it('archives from the actions menu and guards a repeated read shortcut using the shared epoch', async () => {
+  const partition = PHASE1_SYNTHETIC_PARTITIONS[0]!;
+  const partitionId = partition.partitionId;
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const update = vi.fn(async () => ({ ok: true }));
+  await act(async () => {
+    root.render(<QuickPaletteView theme="light" partitions={[partition]} records={[]} storageStatus="ready"
+      selectedPartitionId={partitionId} onSelectPartition={() => {}}
+      host={{ copyText: vi.fn(), openExternalHttps: vi.fn(), dismissAndRestoreFocus: vi.fn(), updateBookmarkStatus: update }}
+      search={async () => ({
+        status: 'ok', selectedPartition: partition, commands: [], dailyDigest: [], emptyReason: null,
+        normalizedRepoQuery: null, sourceEpochSnapshot: { authorityEpoch: 2, clearEpoch: 1, footprintMutationRev: 0 },
+        items: [{
+          partitionId, postId: '123', saveId: 'save_123', text: '临时测试', publishedDate: '2027-01-01',
+          isExcerpt: false, isSyntheticSample: false, postUrl: 'https://x.com/mori/status/123',
+          authorName: 'Mori', authorHandle: 'mori', matchedRepoKeys: [], externalLinks: [],
+          memoryBadges: { bookmarkSavedDate: '2027-01-01', bookmarkStatus: 'unread' },
+        }],
+      })}
+    />);
+  });
+  const input = container.querySelector('input')!;
+  await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true })); });
+  const archive = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+    .find(b => b.textContent?.includes('归档'));
+  await act(async () => archive!.click());
+  const target = { partitionId, postId: '123', saveId: 'save_123', authorityEpoch: 2, expectedStatus: 'unread' };
+  expect(update).toHaveBeenCalledExactlyOnceWith({ ...target, status: 'archived' });
+  update.mockClear();
+  await act(async () => {
+    for (const repeat of [true, false, false]) {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', bubbles: true, metaKey: true, repeat }));
+    }
+  });
+  expect(update).toHaveBeenCalledExactlyOnceWith({ ...target, status: 'read' });
+  await act(async () => root.unmount());
+});

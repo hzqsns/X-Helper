@@ -105,6 +105,7 @@ export type OpenRefCardOutcome =
 export type SaveRefCardFailure = {
   ok: false;
   requiresConfirm?: boolean;
+  restoreToken?: string;
   savedHandle?: string;
   code?: string;
   error: string;
@@ -130,6 +131,7 @@ export interface ReferenceCardSessionDeps {
 export interface SaveActiveReferenceCardParams {
   cardId: string | undefined;
   confirmCrossPartition?: boolean;
+  restoreToken?: string;
   getCurrentSelectedPartitionId: () => string | null;
   createMutationId: () => string;
   nowMs: number;
@@ -140,8 +142,11 @@ export interface SaveActiveReferenceCardParams {
     row: SearchResultRow;
     mutationId: string;
     nowMs: number;
+    restore?: { authorityEpoch: number; deletedSaveId: string };
     verifyBeforeWrite: () => SaveRefCardFailure | null;
-  }) => Promise<StorageResult<object> | SaveRefCardFailure>;
+  }) => Promise<StorageResult<object> | (SaveRefCardFailure & {
+    restoreEvidence?: { authorityEpoch: number; deletedSaveId: string };
+  })>;
   allowDemoSyntheticSave?: (card: ReferenceCardData) => boolean;
 }
 
@@ -154,6 +159,12 @@ export function createReferenceCardSessionManager(deps: ReferenceCardSessionDeps
   const inFlightByPairing = new Map<string, Map<string, Promise<OpenRefCardOutcome>>>();
   // Tracks whether the current cardId has confirmed DOM readiness at least once and how many requests are actively awaiting it.
   let confirmedCardId: string | null = null;
+  // At most one rejected manual save may offer a one-shot restore. Never retain the post body.
+  let pendingRestore: {
+    token: string; cardId: string; partitionId: string; pairingId?: string; postId: string;
+    selected: string | null; evidence: { authorityEpoch: number; deletedSaveId: string };
+  } | null = null;
+  let saveSequence = 0;
   const activeWaitersByCardId = new Map<string, number>();
 
   function lookupReceipt(pairingId: string, reqId: string): string | undefined {
@@ -350,9 +361,21 @@ export function createReferenceCardSessionManager(deps: ReferenceCardSessionDeps
       };
     }
 
+    const sequence = ++saveSequence;
+    const offered = pendingRestore;
+    pendingRestore = null;
+    if (params.restoreToken !== undefined && (!offered || !params.restoreToken ||
+        offered.token !== params.restoreToken || offered.cardId !== initialCard.cardId ||
+        offered.partitionId !== initialCard.sourcePartitionId || offered.postId !== initialCard.row.postId ||
+        offered.pairingId !== initialCard.originPairingId || offered.selected !== params.getCurrentSelectedPartitionId() ||
+        initialCard.row.isSyntheticSample)) {
+      return { ok: false, code: 'STALE_CONTEXT', error: '恢复请求已失效，请重新保存收藏' };
+    }
+
     const verifyCardAndPartitionUnchanged = (): SaveRefCardFailure | null => {
       const liveCard = deps.getActiveCard();
-      if (!liveCard || !sameCardBindingAndSnapshot(initialCard, liveCard)) {
+      if (sequence !== saveSequence || !liveCard || !sameCardBindingAndSnapshot(initialCard, liveCard) ||
+          (params.restoreToken && offered?.selected !== params.getCurrentSelectedPartitionId())) {
         return {
           ok: false,
           error: '参考卡已关闭或已更新',
@@ -429,14 +452,25 @@ export function createReferenceCardSessionManager(deps: ReferenceCardSessionDeps
     }
 
     // 2. Delegate persistence to shared origin-partition writer, re-verifying active card & live desktop partition after ledger await
+    const mutationId = params.createMutationId();
     const res = await params.persistToOriginPartition({
       sourcePartitionId: initialCard.sourcePartitionId,
       row: initialCard.row,
-      mutationId: params.createMutationId(),
+      mutationId,
+      ...(params.restoreToken && offered ? { restore: offered.evidence } : {}),
       nowMs: params.nowMs,
       verifyBeforeWrite: verifyCardAndPartitionUnchanged,
     });
     if (!res.ok) {
+      if (!params.restoreToken && !initialCard.row.isSyntheticSample && res.code === 'TOMBSTONE_SUPPRESSED' &&
+          'restoreEvidence' in res && res.restoreEvidence) {
+        const stale = verifyCardAndPartitionUnchanged();
+        if (stale) return stale;
+        pendingRestore = { token: mutationId, cardId: initialCard.cardId, partitionId: initialCard.sourcePartitionId,
+          pairingId: initialCard.originPairingId, postId: initialCard.row.postId,
+          selected: params.getCurrentSelectedPartitionId(), evidence: res.restoreEvidence };
+        return { ok: false, code: res.code, restoreToken: mutationId, error: '这条本机收藏已删除' };
+      }
       if ('requiresConfirm' in res && res.requiresConfirm) {
         return res;
       }
@@ -454,6 +488,8 @@ export function createReferenceCardSessionManager(deps: ReferenceCardSessionDeps
   }
 
   function clearAll() {
+    pendingRestore = null;
+    saveSequence++;
     receiptsByPairing.clear();
     inFlightByPairing.clear();
     confirmedCardId = null;

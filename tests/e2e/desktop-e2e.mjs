@@ -164,6 +164,14 @@ try {
       await workbench.getByRole('heading', { name: '我的收藏', exact: true }).waitFor({ timeout: 3000 });
     }
 
+    // The explicit demo may display sample bookmarks, but cannot acknowledge a status write.
+    assert.equal(await workbench.getByRole('button', { name: '归档', exact: true }).count(), 0);
+    const demoChange = await workbench.evaluate(() => window.xhelperDesktop.updateBookmarkStatus({
+      partitionId: 'part_01mori', postId: '900101', authorityEpoch: 1, saveId: 'sample', status: 'archived', expectedStatus: 'unread',
+    }));
+    assert.equal(demoChange.ok, false);
+    assert.equal(demoChange.state.storageStatus, 'unmigrated_sample');
+
     // 4. Pin Reference Card with unique runtime canary -> verify strict window content isolation & non-focusable click!
     const canaryPinState = await workbench.evaluate(async canary => {
       return await window.xhelperDesktop.pinReferenceCard({
@@ -304,11 +312,24 @@ try {
     const beforeBlur = await workbench.evaluate(() => window.xhelperDesktop.getDiagnosticsMetrics());
     assert.equal(beforeBlur.paletteWindowVisible, true);
 
-    await app.evaluate(({ BrowserWindow }) => {
-      const wb = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('window=workbench'));
-      wb?.focus();
+    // Wait for the real native event. A webContents focus check alone cannot verify
+    // that the OS has switched the key window, especially with a macOS panel.
+    await app.evaluate(async ({ BrowserWindow }) => {
+      const windows = BrowserWindow.getAllWindows();
+      const wb = windows.find(w => w.webContents.getURL().includes('window=workbench'));
+      const panel = windows.find(w => w.webContents.getURL().includes('window=palette'));
+      if (!wb || !panel) throw Error('Expected workbench and palette windows');
+      const describe = () => windows.map(w => w.isDestroyed() ? 'closed' :
+        [w.id, w.isVisible(), w.isFocused(), w.isFocusable(), w.isMinimized()]);
+      const before = describe();
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error('Native blur not observed: ' +
+          JSON.stringify({ before, after: describe() }))), 3000);
+        panel.once('blur', () => { clearTimeout(timer); resolve(); });
+        wb.show();
+        wb.focus();
+      });
     });
-    await new Promise(r => setTimeout(r, 150));
     const metricsAfterRealBlur = await workbench.evaluate(() =>
       window.xhelperDesktop.getDiagnosticsMetrics(),
     );

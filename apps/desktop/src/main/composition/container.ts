@@ -1,6 +1,7 @@
 import { pairingMenu } from './pairing-menu';
-import { saveReferenceToOriginPartition, updateStatus } from '../business/bookmarks';
+import { deleteBookmark, saveReferenceToOriginPartition, updateStatus } from '../business/bookmarks';
 import { createReferenceCardSessionManager, prepareReference } from '../business/reference-card';
+import { isDesktopBookmarkChange, isDesktopBookmarkDelete } from '../../ipc/handlers/validate';
 import { registerWindowHandlers } from '../../ipc/handlers/windows';
 import { createDesktopWindows } from '../core/windows/factory';
 import { createShortcuts } from '../core/shortcuts/binding';
@@ -624,49 +625,47 @@ export function startDesktop() {
       }
     });
 
+    handle('xh:deleteBookmark', async (_event, raw: unknown) => {
+      if (!isDesktopBookmarkDelete(raw)) return { ok: false, error: '收藏删除参数无效' };
+      if (!localCore?.isReady() || !coreLibrarySnapshot.hasSharedPartitions ||
+          getEffectiveDesktopDataset().storageStatus !== 'ready' || raw.partitionId !== getEffectiveSelectedPartitionId()) {
+        return { ok: false, error: '未连接当前共享资料库，收藏未删除' };
+      }
+      try {
+        const result = await deleteBookmark({ ...raw, mutationId: 'desk_delete_' + randomUUID() },
+          () => getEffectiveSelectedPartitionId(), localCore);
+        if (!result.ok) return { ok: false, error: result.error };
+        await refreshCoreLibrarySnapshot();
+        broadcastState();
+        return { ok: true };
+      } catch {
+        return { ok: false, error: '收藏删除结果待核对，请重新查看' };
+      }
+    });
+
     handle('xh:updateBookmarkStatus', async (event, rawParams: unknown) => {
       const finishOp = isFromPalette(event) ? coordinator.beginPaletteOperation() : null;
       try {
-        if (!rawParams || typeof rawParams !== 'object') {
-          return { ok: false, error: '参数无效', state: buildScopedBootstrapState(event.sender) };
-        }
-        const { partitionId, postId, status } = rawParams as {
-          partitionId?: unknown;
-          postId?: unknown;
-          status?: unknown;
-        };
-        if (
-          typeof partitionId !== 'string' ||
-          typeof postId !== 'string' ||
-          (status !== 'unread' && status !== 'read' && status !== 'archived')
-        ) {
+        if (!isDesktopBookmarkChange(rawParams)) {
           return { ok: false, error: '收藏状态参数无效', state: buildScopedBootstrapState(event.sender) };
         }
-
-        if (partitionId !== getEffectiveSelectedPartitionId() || coreUnavailable) {
-          return { ok: false, error: '分区已切换或服务不可用', state: buildScopedBootstrapState(event.sender) };
+        if (rawParams.partitionId !== getEffectiveSelectedPartitionId() || coreUnavailable ||
+            !localCore?.isReady() || !coreLibrarySnapshot.hasSharedPartitions) {
+          return { ok: false, error: '未连接当前共享资料库，状态未更新', state: buildScopedBootstrapState(event.sender) };
         }
-        if (localCore?.isReady() && coreLibrarySnapshot.hasSharedPartitions) {
-          const res = await updateStatus({
-            saveId: (rawParams as { saveId?: string }).saveId ?? '',
-            partitionId,
-            mutationId: `desk_${randomUUID()}`,
-            requestCreatedAtMs: Date.now(),
-            postId,
-            status,
-          }, () => getEffectiveSelectedPartitionId(), localCore);
-          if (!res.ok) {
-            return { ok: false, error: res.error, state: buildScopedBootstrapState(event.sender) };
-          }
-          await refreshCoreLibrarySnapshot();
-        } else if (getEffectiveDesktopDataset().storageStatus === 'unmigrated_sample') {
-          syntheticBookmarkStatusOverrides.set(`${partitionId}:${postId}`, status);
-        } else {
-          return { ok: false, error: '本地数据服务不可用，状态未更新', state: buildScopedBootstrapState(event.sender) };
+        const res = await updateStatus({
+          ...rawParams,
+          mutationId: `desk_${randomUUID()}`,
+          requestCreatedAtMs: Date.now(),
+        }, () => getEffectiveSelectedPartitionId(), localCore);
+        if (!res.ok) {
+          return { ok: false, error: res.error, state: buildScopedBootstrapState(event.sender) };
         }
-
+        await refreshCoreLibrarySnapshot();
         broadcastState();
         return { ok: true, state: buildScopedBootstrapState(event.sender) };
+      } catch {
+        return { ok: false, error: '收藏状态待核对，请重新查看', state: buildScopedBootstrapState(event.sender) };
       } finally {
         finishOp?.();
       }
@@ -678,30 +677,22 @@ export function startDesktop() {
     });
 
     handle('xh:saveReferenceCard', async (event, rawInput: unknown) => {
-      const { cardId, confirmCrossPartition } = (rawInput ?? {}) as {
+      const { cardId, confirmCrossPartition, restoreToken } = (rawInput ?? {}) as {
         cardId?: string;
         confirmCrossPartition?: boolean;
+        restoreToken?: string;
       };
       const core = localCore;
       const outcome = await refSession.saveActiveCard({
         cardId,
         confirmCrossPartition,
+        restoreToken,
         getCurrentSelectedPartitionId: () => getEffectiveSelectedPartitionId(),
         createMutationId: () => `desk_ref_${randomUUID()}`,
         nowMs: testClockNowMs ?? Date.now(),
         isCoreReady: () => Boolean(core?.isReady() && !coreUnavailable),
         listPairings: () => (core ? core.listPairings() : Promise.resolve([])),
-        persistToOriginPartition: req =>
-          saveReferenceToOriginPartition(
-            {
-              sourcePartitionId: req.sourcePartitionId,
-              row: req.row,
-              mutationId: req.mutationId,
-              nowMs: req.nowMs,
-              verifyBeforeWrite: req.verifyBeforeWrite,
-            },
-            core!,
-          ),
+        persistToOriginPartition: req => saveReferenceToOriginPartition(req, core!),
         allowDemoSyntheticSave:
           getEffectiveDesktopDataset().storageStatus === 'unmigrated_sample'
             ? card => {
@@ -716,6 +707,7 @@ export function startDesktop() {
       if (!outcome.ok) {
         return {
           ok: false,
+          ...(outcome.restoreToken ? { restoreToken: outcome.restoreToken } : {}),
           ...(outcome.requiresConfirm ? { requiresConfirm: true } : {}),
           ...(outcome.savedHandle ? { savedHandle: outcome.savedHandle } : {}),
           error: outcome.error,

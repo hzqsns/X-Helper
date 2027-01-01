@@ -452,6 +452,8 @@
   right: 10px;
   bottom: 46px;
   width: 296px;
+  max-height: calc(100% - 62px);
+  overflow-y: auto;
   background: var(--xh-floating);
   border-radius: 11px;
   box-shadow: var(--xh-shadow-popover), var(--xh-inset-top);
@@ -815,6 +817,14 @@
   font-size: 12px;
   color: var(--xh-text-muted);
   flex: none;
+}
+
+.xh-wb-detail-foot.xh-delete-confirm {
+  height: auto;
+  min-height: 44px;
+  padding-block: 9px;
+  line-height: 1.5;
+  color: var(--xh-danger-text);
 }
 
 /* Full-width Settings Column inside Workbench */

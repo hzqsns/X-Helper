@@ -116,16 +116,7 @@ export function DesktopRoot() {
           pinToReferenceWindow: async row => {
             await bridge.pinReferenceCard(row);
           },
-          updateBookmarkStatus: async (row, status) => {
-            const res = await bridge.updateBookmarkStatus({
-              partitionId: row.partitionId,
-              postId: row.postId,
-              saveId: row.saveId,
-              status,
-            });
-            setState(res.state);
-            if (!res.ok) throw new Error(res.error);
-          },
+          updateBookmarkStatus: bridge.updateBookmarkStatus,
           openWorkbenchSection: async sec => {
             await bridge.openWorkbenchSection(
               sec === 'settings' ? 'settings' : sec === 'recall' ? 'recall' : 'library',
@@ -145,8 +136,8 @@ export function DesktopRoot() {
         card={state.activeReferenceCard}
         currentDesktopPartitionId={state.selectedPartitionId}
         onCopyText={text => bridge.copyText(text)}
-        onSaveCard={async (cardId, confirmCrossPartition) => {
-          const res = await bridge.saveReferenceCard({ cardId, confirmCrossPartition });
+        onSaveCard={async (cardId, confirmCrossPartition, restoreToken) => {
+          const res = await bridge.saveReferenceCard({ cardId, confirmCrossPartition, restoreToken });
           setState(prev => (prev?.activeReferenceCard?.cardId === cardId ? res.state : prev));
           return res;
         }}
@@ -209,16 +200,8 @@ export function DesktopRoot() {
       }}
       onCopyText={text => bridge.copyText(text)}
       onOpenExternal={url => bridge.openExternalHttps(url)}
-      onUpdateBookmarkStatus={async (row, status) => {
-        const res = await bridge.updateBookmarkStatus({
-          partitionId: row.partitionId,
-          postId: row.postId,
-          saveId: row.saveId,
-          status,
-        });
-        setState(res.state);
-        if (!res.ok) throw new Error(res.error);
-      }}
+      onUpdateBookmarkStatus={bridge.updateBookmarkStatus}
+      onDeleteBookmark={bridge.deleteBookmark}
     />
   );
 }
