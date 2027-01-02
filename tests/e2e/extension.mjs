@@ -81,17 +81,44 @@ try {
   const workbench = await wbPromise;
   await workbench.getByText('首页过滤与个人名单').waitFor();
   await workbench.getByRole('switch').check();
+  const editorButton = name => workbench.getByRole('button', { name, exact: true });
   const blocked = workbench.locator('[name=blocked]');
-  const save = workbench.getByRole('button', { name: '保存设置' });
+  const save = editorButton('保存设置');
+  const apply = editorButton('应用更改');
+  await editorButton('批量编辑').click();
   await blocked.fill('@example\n*');
-  await save.click();
+  await apply.click();
   await workbench.getByRole('alert').waitFor();
   await count(0);
   await blocked.fill('@example\n@protected\n@unknown\n@allowed\n@reader');
-  await workbench.getByText('白名单 · 始终显示', { exact: true }).click();
-  await workbench.locator('[name=allowed]').fill('@allowed');
+  await apply.click();
+  await editorButton('添加账号').click();
+  await workbench.getByLabel('添加用户名').fill('@mori');
+  await editorButton('添加').click();
+  const search = workbench.getByRole('searchbox');
+  await search.fill('MORI');
+  await editorButton('从个人过滤移除 @mori').waitFor();
+  assert.equal(await editorButton('从个人过滤移除 @example').count(), 0);
+  await editorButton('从个人过滤移除 @mori').click();
+  await search.fill('');
+  await editorButton('从个人过滤移除 @example').waitFor();
+  await editorButton('白名单').click();
+  await editorButton('导入文本').click();
+  await workbench.getByLabel('选择文本文件').setInputFiles({
+    name: 'allow.txt', mimeType: 'text/plain', buffer: Buffer.from('@allowed\n@ALLOWED'),
+  });
+  await workbench.waitForFunction(() => document.querySelector('[name=allowed]')?.value.includes('@allowed'));
+  await apply.click();
+  assert.equal(await editorButton('从白名单移除 @allowed').count(), 1);
+  await editorButton('个人过滤').click();
+  await editorButton('从个人过滤移除 @protected').waitFor();
   await save.click();
   await workbench.getByText('已保存 · 首页过滤已开启').waitFor();
+  await workbench.setViewportSize({ width: 780, height: 600 });
+  for (const title of ['个人过滤', '白名单', '我的收藏', '设置与存储']) {
+    const icon = editorButton(title).locator('svg');
+    assert.equal(await icon.isVisible(), true, 'compact navigation: ' + title);
+  }
   await workbench.setViewportSize({ width: 1080, height: 700 });
   await workbench.screenshot({ path: out + '/extension-workbench.png' });
   await page.bringToFront();
@@ -349,7 +376,7 @@ try {
   const staleWb = await ctx.newPage();
   await staleWb.goto('chrome-extension://' + id + '/workbench.html?tabId=999999&viewer=reader&section=rules');
   await staleWb.getByText(/请保持一个已登录的 X 标签页/).waitFor();
-  assert.equal(await staleWb.locator('textarea[name="blocked"]').count(), 0);
+  assert.equal(await staleWb.getByRole('searchbox').count(), 0);
   assert.equal((await staleWb.locator('body').innerText()).includes('@example'), false);
   await staleWb.close();
 
@@ -520,7 +547,7 @@ try {
   await workbench.reload();
   await workbench.getByRole('button', { name: '确认本次会话使用 @reader 的名单' }).click();
   await hidden(2);
-  const removeMute = workbench.getByRole('button', { name: '移除 @unknown' });
+  const removeMute = workbench.getByRole('button', { name: '移除 @unknown', exact: true });
   await removeMute.waitFor();
   await workbench.getByText('当前关联的推荐流页面已收起 2 条帖子').waitFor();
   await workbench.screenshot({ path: out + '/timeline-workbench.png' });

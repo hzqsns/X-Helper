@@ -534,6 +534,25 @@ it('mounts shield only on unique focal status post off /home with zero covers an
     }),
   ).toEqual({ ok: false, code: 'STALE_CONTEXT' });
 
+  const snapshot = (viewer: string) => callVerify({ type: 'library.snapshot', viewer });
+  const focal = column.querySelector('#focal-7001')!;
+  focal.insertAdjacentHTML('beforeend', `
+    <div data-testid="quoteTweet"><button data-testid="tweet-text-show-more-link">显示更多</button></div>
+  `);
+  expect(await snapshot('bob')).toBeNull();
+  expect(await snapshot('alice')).toMatchObject({ authorName: 'Demo', isExcerpt: false });
+  const body = focal.querySelector('[data-testid="tweetText"]')!;
+  body.insertAdjacentHTML('beforeend', `
+    <span hidden>隐藏内容</span><button data-testid="tweet-text-show-more-link">显示更多</button>
+  `);
+  expect(await snapshot('alice')).toMatchObject({
+    postId: '7001', text: '主帖详情可见正文', isExcerpt: true,
+  });
+  body.textContent = '长'.repeat(16_001);
+  expect(await snapshot('alice')).toMatchObject({ text: body.textContent, isExcerpt: false });
+  body.textContent = '长'.repeat(64_001);
+  expect(await snapshot('alice')).toBeNull();
+
   // Attempting to verify a reply post (`7002`) on focal detail route `/demo/status/7001` MUST be rejected!
   expect(
     await callVerify({

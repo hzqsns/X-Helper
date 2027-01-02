@@ -15,6 +15,7 @@ interface MockEnvState {
   createReply: LibraryReply;
   saveHandler: (req: LibraryRequest) => LibraryReply | Promise<LibraryReply>;
   requests: LibraryRequest[];
+  local?: Record<string, unknown>;
 }
 
 function installChromeMock(env: MockEnvState) {
@@ -34,7 +35,7 @@ function installChromeMock(env: MockEnvState) {
     },
     storage: {
       local: {
-        get: vi.fn(async () => ({})),
+        get: vi.fn(async () => env.local ?? {}),
       },
     },
     tabs: {
@@ -92,6 +93,38 @@ describe('Popup quickSaveCurrentPost partition safety & reconciliation truth (P1
     installChromeMock(env);
   });
 
+  it('reads back a changed toggle on a lost receipt without another write', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Popup />));
+    await flush();
+    const toggle = host.querySelector<HTMLInputElement>('[role=switch]')!;
+    vi.mocked(chrome.runtime.sendMessage).mockClear().mockRejectedValueOnce(new Error('Message port closed'));
+    env.local = { 'filter.v1.alice': { enabled: true, blocked: [], allowed: [] } };
+    await act(async () => toggle.click());
+    await flush();
+    expect(host.textContent).toContain('已重新读取本机设置');
+    expect(toggle.checked).toBe(true);
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'filter.save' }));
+    await act(async () => root.unmount());
+  });
+
+  it('isolates a filter read failure from the verified account and bookmark actions', async () => {
+    vi.mocked(chrome.storage.local.get).mockRejectedValueOnce(new Error('local read failed'));
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Popup />));
+    await flush();
+    expect(host.textContent).toContain('@alice');
+    expect(host.textContent).toContain('无法读取过滤名单');
+    expect(host.querySelector<HTMLInputElement>('[role=switch]')?.disabled).toBe(true);
+    const save = [...host.querySelectorAll('button')].find(b => b.textContent === '保存当前原帖');
+    expect(save?.disabled).toBe(false);
+    await act(async () => root.unmount());
+  });
+
   it('never creates a new partition when listing partitions fails (P1-01)', async () => {
     env.listReply = { ok: false, message: '本机资料库打开失败' };
     const container = document.createElement('div');
@@ -138,6 +171,56 @@ describe('Popup quickSaveCurrentPost partition safety & reconciliation truth (P1
     expect(env.requests[2]?.partitionId).toBe('part_01alice_created01');
     expect(saveBtn.textContent).toBe('已保存到本机');
 
+    await act(async () => root.unmount());
+  });
+
+  it('keeps ambiguous receipts separate from a confirmed save and a definite failure', async () => {
+    env.listReply = { ok: true, message: 'ok', partitions: [
+      { partitionId: 'part_alice_shared', displayHandle: 'alice', mode: 'SHARED_SQLITE' },
+    ] };
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Popup />));
+    const save = [...host.querySelectorAll('button')].find(b => b.textContent === '保存当前原帖')!;
+    const status = host.querySelector('[role="status"]')!;
+    expect(status.textContent).toBe('与桌面共享');
+    env.saveHandler = () => ({ ok: true, saveOutcome: 'saved_current', savedPostId: '111', message: '已保存到本机' });
+    await act(async () => save.click());
+    expect(host.textContent).not.toContain('已保存到本机');
+    expect(status.textContent).toContain('状态待核对');
+    env.saveHandler = async () => { throw new Error('lost reply'); };
+    await act(async () => save.click());
+    expect(status.textContent).toContain('状态待核对');
+    expect(save.textContent).toBe('保存当前原帖');
+    const message = '桌面服务已退出，本机未保存。启动 X-Helper 后可重试';
+    env.saveHandler = () => ({ ok: false, saveOutcome: 'failed', message });
+    await act(async () => save.click());
+    expect(status.textContent).toBe(message);
+    expect(save.textContent).toBe('保存当前原帖');
+    expect(env.requests.filter(r => r.action === 'save')).toHaveLength(3);
+    await act(async () => root.unmount());
+  });
+
+  it('moves focus to the library choice and back on Escape without saving', async () => {
+    env.listReply = { ok: true, message: 'ok', requiresExplicitSelection: true, partitions: [
+      { partitionId: 'part_alice_local', displayHandle: 'alice', mode: 'EXT_IDB' },
+    ] };
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<Popup />));
+    const save = [...host.querySelectorAll('button')].find(b => b.textContent === '保存当前原帖')!;
+    save.focus();
+    await act(async () => save.click());
+    const select = host.querySelector('select')!;
+    expect(document.activeElement).toBe(select);
+    await act(async () => {
+      select.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(host.querySelector('select')).toBeNull();
+    expect(document.activeElement).toBe(save);
+    expect(env.requests.every(req => req.action === 'list')).toBe(true);
     await act(async () => root.unmount());
   });
 

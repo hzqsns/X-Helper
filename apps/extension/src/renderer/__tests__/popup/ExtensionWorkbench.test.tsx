@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
+import type { Settings } from '@xh/domain';
 import { ExtensionWorkbench } from '../../popup/ExtensionWorkbench';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -15,7 +16,8 @@ interface TabEntry {
 function setupWorkbenchEnv(options: {
   search: string;
   tabs: TabEntry[];
-  storageByViewer: Record<string, { enabled: boolean; blocked: string[]; allowed: string[] }>;
+  storageByViewer: Record<string, Settings>;
+  muteSettings?: Settings;
 }) {
   window.history.replaceState({}, '', `/workbench.html${options.search}`);
   const saveCalls: unknown[] = [];
@@ -25,6 +27,7 @@ function setupWorkbenchEnv(options: {
       getURL: (page: string) => `chrome-extension://testext/${page}`,
       sendMessage: vi.fn(async (msg: unknown) => {
         const req = msg as { type?: string };
+        if (req.type === 'filter.read') return options.muteSettings;
         if (req.type === 'filter.save') {
           saveCalls.push(msg);
           return { ok: true, settings: { enabled: true, blocked: ['mori'], allowed: [] } };
@@ -73,6 +76,31 @@ async function flush() {
   }
 }
 
+async function mountList() {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => root.render(<ExtensionWorkbench />));
+  await flush();
+  async function click(label: string) {
+    const button = [...container.querySelectorAll('button')].find(
+      item => (item.getAttribute('aria-label') ?? item.textContent) === label,
+    );
+    expect(button, label).toBeTruthy();
+    await act(async () => button!.click());
+    await flush();
+  }
+  async function type(selector: string, text: string) {
+    const input = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!;
+    const prototype = input instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(input, text);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  return { root, container, click, type };
+}
+
 afterEach(() => {
   document.body.replaceChildren();
   window.history.replaceState({}, '', '/');
@@ -98,7 +126,7 @@ describe('ExtensionWorkbench live source X tab verification (P1-03)', () => {
     });
     await flush();
 
-    expect(container.querySelector('textarea[name="blocked"]')).toBeNull();
+    expect(container.querySelector('input[type="search"]')).toBeNull();
     expect(container.textContent).not.toContain('@mori');
     expect(container.textContent).not.toContain('trusted_friend');
     expect(container.textContent).toContain('未连接 X 页');
@@ -129,7 +157,7 @@ describe('ExtensionWorkbench live source X tab verification (P1-03)', () => {
     });
     await flush();
 
-    expect(container.querySelector('textarea[name="blocked"]')).toBeNull();
+    expect(container.querySelector('input[type="search"]')).toBeNull();
     expect(container.textContent).not.toContain('@mori');
     expect(container.textContent).not.toContain('@example');
 
@@ -156,9 +184,8 @@ describe('ExtensionWorkbench live source X tab verification (P1-03)', () => {
     });
     await flush();
 
-    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[name="blocked"]')!;
-    expect(textarea).toBeTruthy();
-    expect(textarea.value).toContain('@mori');
+    expect(container.querySelector('input[type="search"]')).toBeTruthy();
+    expect(container.querySelector('ul')?.textContent).toContain('@mori');
 
     // Now tab 42 switches account from @alice to @bob and user focuses back on the workbench
     tabs[0]!.viewer = 'bob';
@@ -167,12 +194,186 @@ describe('ExtensionWorkbench live source X tab verification (P1-03)', () => {
     });
     await flush();
 
-    expect(container.querySelector('textarea[name="blocked"]')).toBeNull();
+    expect(container.querySelector('input[type="search"]')).toBeNull();
     expect(container.textContent).not.toContain('@mori');
     expect(container.textContent).not.toContain('@other');
     expect(container.textContent).toContain('来源 X 标签页已关闭或登录账号已变化');
     expect(saveCalls).toHaveLength(0);
 
+    await act(async () => root.unmount());
+  });
+
+  it('filters locally, previews list changes and saves both drafts after switching lists', async () => {
+    const { saveCalls } = setupWorkbenchEnv({
+      search: '?tabId=42&viewer=alice&section=rules',
+      tabs: [{ id: 42, url: 'https://x.com/home', viewer: 'alice' }],
+      storageByViewer: { alice: { enabled: true, blocked: ['mori', 'bob'], allowed: ['mori'] } },
+    });
+    const { container, root, click, type } = await mountList();
+    expect(container.textContent).toContain('白名单优先');
+    expect(container.querySelector('main img')).toBeNull();
+    await type('input[type=search]', '@Mo');
+    expect(container.querySelector('ul')?.textContent).not.toContain('@bob');
+    await click('从个人过滤移除 @mori');
+    expect(container.textContent).toContain('没有匹配的账号');
+    await click('批量编辑');
+    expect(container.querySelector('textarea')?.value).toBe('@bob');
+    await type('textarea', '@bob\n*');
+    await click('应用更改');
+    expect(container.querySelector('[role=alert]')?.textContent).toContain('第 2 行');
+    await type('textarea', '@BOB\n@mori\n@bob');
+    expect(container.textContent).toContain('新增 1 个 · 移除 0 个');
+    await click('白名单');
+    expect(container.textContent).toContain('请先完成「个人过滤」的编辑');
+    await click('导入文本');
+    await type('textarea', '# comment\n@_cat\n@Mori');
+    await click('应用更改');
+    await click('个人过滤');
+    expect(container.querySelector('textarea')?.value).toBe('@BOB\n@mori\n@bob');
+    await click('应用更改');
+    await click('添加账号');
+    await type('input[aria-label="添加用户名"]', 'EXAMPLE');
+    await click('添加');
+    expect(saveCalls).toHaveLength(0);
+    expect(container.querySelector('ul')?.textContent).toContain('@example');
+    await click('保存设置');
+    expect(saveCalls).toEqual([expect.objectContaining({
+      viewer: 'alice', sourceTabId: 42, enabled: true, blocked: '@bob\n@mori\n@example',
+      allowed: '@mori\n@_cat',
+    })]);
+    expect(container.textContent).toContain('已保存 · 首页过滤已开启');
+    await act(async () => root.unmount());
+  });
+
+  it('keeps the draft revision on focus and prevents overwriting a newer list', async () => {
+    const stored = { enabled: true, blocked: ['mori'], allowed: [], revision: 'before' };
+    const { saveCalls } = setupWorkbenchEnv({
+      search: '?tabId=42&viewer=alice&section=rules',
+      tabs: [{ id: 42, url: 'https://x.com/home', viewer: 'alice' }],
+      storageByViewer: { alice: stored },
+    });
+    const { container, root, click } = await mountList();
+    await click('从个人过滤移除 @mori');
+    stored.revision = 'after';
+    stored.blocked = ['other'];
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await flush();
+    expect(container.textContent).toContain('名单已在其他地方更新');
+    await click('保存设置');
+    expect(saveCalls).toHaveLength(0);
+    await click('放弃草稿');
+    expect(container.querySelector('ul')?.textContent).toContain('@other');
+    await act(async () => root.unmount());
+  });
+
+  it('keeps a verified library available if only the filter settings fail to load', async () => {
+    setupWorkbenchEnv({
+      search: '?tabId=42&viewer=alice&section=rules',
+      tabs: [{ id: 42, url: 'https://x.com/home', viewer: 'alice' }],
+      storageByViewer: {},
+    });
+    vi.mocked(chrome.storage.local.get).mockRejectedValueOnce(new Error('local read failed'));
+    const { root, container, click } = await mountList();
+    expect(container.textContent).toContain('无法读取过滤名单');
+    expect(container.textContent).toContain('@alice');
+    expect(container.querySelector('[role=switch]')).toBeNull();
+    await click('重试');
+    expect(container.querySelector('[role=switch]')).not.toBeNull();
+    await click('我的收藏');
+    expect(container.querySelector('[aria-label="资料库选择"]')).not.toBeNull();
+    await act(async () => root.unmount());
+  });
+
+  it('retains a manual edit made while an import file is being read', async () => {
+    setupWorkbenchEnv({
+      search: '?tabId=42&viewer=alice&section=rules',
+      tabs: [{ id: 42, url: 'https://x.com/home', viewer: 'alice' }], storageByViewer: {},
+    });
+    const { root, container, click, type } = await mountList();
+    await click('导入文本');
+    const input = container.querySelector<HTMLInputElement>('input[type=file]')!;
+    let done!: (value: string) => void;
+    const file = new File(['@slow'], 'names.txt');
+    vi.spyOn(file, 'text').mockReturnValue(new Promise(resolve => { done = resolve; }));
+    Object.defineProperty(input, 'files', { value: [file] });
+    await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+    await type('textarea', '@manual');
+    await act(async () => done('@slow'));
+    expect(container.querySelector('textarea')?.value).toBe('@manual');
+    await act(async () => root.unmount());
+  });
+
+  it('accepts a pending same-account save after workbench focus returns', async () => {
+    setupWorkbenchEnv({
+      search: '?tabId=42&viewer=alice&section=rules',
+      tabs: [{ id: 42, url: 'https://x.com/home', viewer: 'alice' }], storageByViewer: {},
+    });
+    const { root, container, click, type } = await mountList();
+    await click('添加账号');
+    await type('[aria-label="添加用户名"]', '@mori');
+    await click('添加');
+    let done!: (value: unknown) => void;
+    vi.mocked(chrome.runtime.sendMessage).mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+    await click('保存设置');
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await act(async () => done({ ok: true, settings: { enabled: false, blocked: ['mori'], allowed: [], revision: 'after' } }));
+    await flush();
+    expect(container.textContent).toContain('已保存 · 首页过滤已关闭');
+    expect(container.textContent).not.toContain('放弃草稿');
+    await act(async () => root.unmount());
+  });
+
+  it('retains a verified draft when the save receipt is lost and clears it on account change', async () => {
+    const tab = { id: 42, url: 'https://x.com/home', viewer: 'alice' };
+    setupWorkbenchEnv({
+      search: '?tabId=42&viewer=alice&section=rules', tabs: [tab],
+      storageByViewer: { alice: { enabled: true, blocked: [], allowed: [] } },
+    });
+    const { root, container, click, type } = await mountList();
+    await click('添加账号');
+    await type('[aria-label="添加用户名"]', '@mori');
+    await click('添加');
+    vi.mocked(chrome.runtime.sendMessage).mockRejectedValueOnce(new Error('Message port closed'));
+    await click('保存设置');
+    expect(container.textContent).toContain('保存状态待核对');
+    expect(container.querySelector('ul')?.textContent).toContain('@mori');
+    tab.viewer = 'bob';
+    await click('保存设置');
+    expect(container.textContent).not.toContain('@mori');
+    expect(container.textContent).toContain('登录账号已变化');
+    await act(async () => root.unmount());
+  });
+
+  it('returns keyboard focus on Escape and keeps ordinary edits separate from immediate mute removal', async () => {
+    const stored = {
+      enabled: true, blocked: ['mori'], allowed: [], revision: 'before',
+      mutePartitionId: 'part_12345678-1234-1234-1234-123456789abc',
+    };
+    const { saveCalls } = setupWorkbenchEnv({
+      search: '?tabId=42&viewer=alice&section=rules',
+      tabs: [{ id: 42, url: 'https://x.com/home', viewer: 'alice' }],
+      storageByViewer: { alice: stored },
+      muteSettings: { ...stored, forYouMuted: ['bob'] },
+    });
+    const { container, root, click, type } = await mountList();
+    await click('批量编辑');
+    await act(async () => {
+      container.querySelector('textarea')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.activeElement?.textContent).toBe('批量编辑');
+    await click('添加账号');
+    await type('input[aria-label="添加用户名"]', 'EXAMPLE');
+    await act(async () => {
+      container.querySelector('input[aria-label="添加用户名"]')!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      );
+    });
+    await click('移除 @bob');
+    expect(saveCalls).toEqual([expect.objectContaining({ blocked: '@mori', removeMute: 'bob', expectedRevision: 'before' })]);
+    expect(container.querySelector('ul')?.textContent).toContain('@example');
+    expect(container.textContent).toContain('更改尚未保存');
+    await click('保存设置');
+    expect(saveCalls[1]).toMatchObject({ blocked: '@mori\n@example', expectedRevision: '' });
     await act(async () => root.unmount());
   });
 

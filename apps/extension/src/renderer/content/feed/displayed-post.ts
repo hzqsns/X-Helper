@@ -332,7 +332,7 @@ function extractOuterVisibleLinks(article: HTMLElement, realLayout: boolean): Ex
  * - Rejects posts with indeterminate CSS overflow truncation (`max-height`/`line-clamp`/`ellipsis`)
  * - Performs zero background fetch or `t.co` expansion
  */
-export function readDisplayedRefPost(article: HTMLElement): DisplayedRefCardPost | null {
+function readVisiblePost(article: HTMLElement): DisplayedRefCardPost | null {
   const post = readPost(article);
   if (!post) return null;
   const realLayout = hasRealBrowserLayout(article);
@@ -407,5 +407,18 @@ export function readDisplayedRefPost(article: HTMLElement): DisplayedRefCardPost
     isExcerpt,
     externalLinks,
   };
+  return candidate;
+}
+
+export function readDisplayedRefPost(article: HTMLElement): DisplayedRefCardPost | null {
+  const candidate = readVisiblePost(article);
   return isValidDisplayedRefCardPost(candidate) ? candidate : null;
+}
+
+// Manual bookmarks and reference cards see the same outer post. The smaller
+// reference card payload cap must not truncate or reject a long bookmark.
+export function readDisplayedBookmark(article: HTMLElement): DisplayedRefCardPost | null {
+  const post = readVisiblePost(article);
+  if (!post?.text || post.text.length > 64_000) return null;
+  return { ...post, externalLinks: post.externalLinks.slice(0, 32) };
 }

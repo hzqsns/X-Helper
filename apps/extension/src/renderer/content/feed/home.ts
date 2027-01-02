@@ -18,7 +18,7 @@ import type {
   SendRefCardResult,
 } from '../../../messaging/registry';
 import { readSettings } from '../../runtime/settings';
-import { readDisplayedRefPost } from './displayed-post';
+import { readDisplayedBookmark, readDisplayedRefPost } from './displayed-post';
 import {
   activeHomeTab,
   articleSelector,
@@ -740,16 +740,7 @@ export function startHome() {
         return post && post.id === route[2] && post.author === route[1]?.toLowerCase();
       });
       const article = hits.length === 1 ? hits[0] : null;
-      const textNode = article?.querySelector<HTMLElement>('[data-testid="tweetText"]');
-      const text = textNode?.innerText.trim();
-      if (!article || !textNode || !text || text.length > 64000 || textNode.closest('article') !== article ||
-          textNode.closest('[data-testid="quoteTweet"]')) return reply(null);
-      const date = article.querySelector('time')?.getAttribute('datetime')?.slice(0, 10);
-      const author = route[1]!.toLowerCase();
-      const externalLinks = [...textNode.querySelectorAll('a[href^="https://"]')].slice(0, 32)
-        .map(link => ({ url: link.getAttribute('href')!, label: link.textContent ?? '' }));
-      return reply({ postId: route[2], authorHandle: author, authorName: '@' + author,
-        publishedDate: date ?? '', text, externalLinks });
+      return reply(article ? readDisplayedBookmark(article) : null);
     }
     if (msg?.type === 'filter.visibility') {
       const { action, viewer: requested } = message as { action?: unknown; viewer?: unknown };
