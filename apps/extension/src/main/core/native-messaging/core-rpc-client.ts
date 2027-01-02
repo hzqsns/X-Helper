@@ -10,6 +10,7 @@ import {
   ALL_PAIRING_CAPABILITIES,
   isRecallDeliveryOp,
   isValidPartitionId,
+  isValidPostId,
   type AuthRequestToken,
   type AuthorityLedgerRecord,
   type BookmarkDeleteInput,
@@ -88,6 +89,51 @@ type BookmarkReceipt = {
   status: StoredBookmarkRecord['status'];
   updatedRev: number;
 });
+
+function unconfirmedBookmark() {
+  return { ok: false, code: 'TIMEOUT_UNCONFIRMED', error: '收藏操作回执不完整，状态待核对' } as const;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validBookmarkReceipt(value: Record<string, unknown>): boolean {
+  if (!isValidPostId(value.postId) || typeof value.saveId !== 'string' ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(value.saveId) ||
+      (value.superseded !== undefined && typeof value.superseded !== 'boolean')) return false;
+  // Earlier Core versions did not tag the operation on applied_mutations rows.
+  return value.operation === 'delete' ||
+    ((value.operation === undefined || value.operation === 'upsert' || value.operation === 'state') &&
+      (value.status === 'unread' || value.status === 'read' || value.status === 'archived') &&
+      isCount(value.updatedRev) && value.updatedRev > 0);
+}
+
+function matchesBookmarkWrite(
+  data: unknown,
+  input: BookmarkUpsertInput | BookmarkUpdateStateInput | BookmarkDeleteInput,
+): boolean {
+  // Direct writes are correlated by transport reqId. Replays may also carry the business IDs.
+  if (!isRecord(data) || data.ok !== true ||
+      (data.partitionId !== undefined && data.partitionId !== input.partitionId) ||
+      (data.mutationId !== undefined && data.mutationId !== input.mutationId)) return false;
+  if ('post' in input) {
+    return validBookmarkReceipt(data) && (data.operation === undefined || data.operation === 'upsert') &&
+      data.postId === input.post.postId && data.saveId !== input.deletedSaveId;
+  }
+  if (data.postId !== input.postId) return false;
+  if ('status' in input) {
+    return validBookmarkReceipt(data) && (data.operation === undefined || data.operation === 'state') &&
+      data.saveId === input.saveId && data.status === input.status && isCount(data.cancelledReminders);
+  }
+  return (data.operation === undefined || data.operation === 'delete') &&
+    data.deletedSaveId === input.saveId && isCount(data.deletedAtMs) &&
+    (data.superseded === undefined || typeof data.superseded === 'boolean');
+}
 
 interface PendingRpc {
   resolve: (msg: Record<string, unknown>) => void;
@@ -546,13 +592,16 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
 
     async reconcileMutation(auth: AuthRequestToken, mutationId: string) {
       const res = await invokeRaw('store.reconcileMutation', { partitionId: auth.partitionId, mutationId }, auth);
-      if (!res.ok) {
+      if (res.ok === false) {
         return mapFailure<{ applied: BookmarkReceipt | null; recall?: RecallReconcileReceipt | null }>(res);
       }
-      const data = (res.data && typeof res.data === 'object' ? res.data : {}) as {
-        applied?: BookmarkReceipt | null;
-        recall?: unknown;
-      };
+      const data = res.data;
+      // Only an explicit null confirms absence. Keep the pending mutation on an incomplete frame.
+      if (res.ok !== true || !isRecord(data) || (data.applied !== null &&
+          (!isRecord(data.applied) || data.applied.partitionId !== auth.partitionId ||
+           data.applied.mutationId !== mutationId || !validBookmarkReceipt(data.applied)))) {
+        return unconfirmedBookmark();
+      }
       let recall: RecallReconcileReceipt | null | undefined = data.recall === null ? null : undefined;
       if (data.recall && typeof data.recall === 'object' && !Array.isArray(data.recall)) {
         const r = data.recall as Record<string, unknown>;
@@ -573,7 +622,7 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
           };
         }
       }
-      return { ok: true as const, applied: data.applied ?? null, recall };
+      return { ok: true as const, applied: data.applied as BookmarkReceipt | null, recall };
     },
 
     async recall(auth: AuthRequestToken, request: RecallRequest): Promise<RecallReply> {
@@ -627,23 +676,25 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
 
     async bookmarkUpsert(auth: AuthRequestToken, input: BookmarkUpsertInput) {
       const res = await invokeRaw('store.bookmarkUpsert', input, auth);
-      if (!res.ok) {
+      if (res.ok === false) {
         return mapFailure<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number }>(
           res,
           true,
         );
       }
+      if (res.ok !== true || !matchesBookmarkWrite(res.data, input)) return unconfirmedBookmark();
       return res.data as StorageResult<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number }>;
     },
 
     async bookmarkUpdateState(auth: AuthRequestToken, input: BookmarkUpdateStateInput) {
       const res = await invokeRaw('store.bookmarkUpdateState', input, auth);
-      if (!res.ok) {
+      if (res.ok === false) {
         return mapFailure<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number; cancelledReminders: number }>(
           res,
           true,
         );
       }
+      if (res.ok !== true || !matchesBookmarkWrite(res.data, input)) return unconfirmedBookmark();
       return res.data as StorageResult<{
         saveId: string;
         superseded?: boolean;
@@ -656,7 +707,8 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
 
     async bookmarkDelete(auth: AuthRequestToken, input: BookmarkDeleteInput) {
       const res = await invokeRaw('store.bookmarkDelete', input, auth);
-      if (!res.ok) return mapFailure<{ deletedSaveId: string; superseded?: boolean; postId: string; deletedAtMs: number }>(res);
+      if (res.ok === false) return mapFailure<{ deletedSaveId: string; superseded?: boolean; postId: string; deletedAtMs: number }>(res);
+      if (res.ok !== true || !matchesBookmarkWrite(res.data, input)) return unconfirmedBookmark();
       return res.data as StorageResult<{ deletedSaveId: string; superseded?: boolean; postId: string; deletedAtMs: number }>;
     },
 

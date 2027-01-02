@@ -323,6 +323,35 @@ describe('F06/F08 explicit workbench mark read', () => {
 });
 
 describe('extension library composition (P1-01 & P1-02)', () => {
+  it('keeps the shared checkpoint when the save reply refers to another post', async () => {
+    const backend = createMemoryExtensionDbBackend();
+    const db = createExtensionIdbProvider(backend);
+    const partitionId = 'part_receipt';
+    await db.ensurePartition({ partitionId, displayHandle: 'alice' });
+    await db.freezeForForwardMigration({ partitionId, migrationId: 'mig_init', nowMs: 10 });
+    await db.confirmForwardMigrationCommitted({ partitionId, migrationId: 'mig_init', newAuthorityEpoch: 2, nowMs: 11 });
+    let binding: Binding = { token: { pairingId: 'pair_alice', partitionId, sessionEpoch: 1, authRev: 1 } };
+    const lib = assembleLibrary({
+      backend,
+      bindingStore: async (_id, next) => (binding = next ?? binding),
+      activeTabFn: async () => 7,
+      activePostFn: async () => ({ postId: '2002', authorHandle: 'mori', authorName: '@mori',
+        publishedDate: '2026-12-28', text: 'Current Post', externalLinks: [] }),
+      createMutationId: () => 'mut_pending',
+      sharedRpc: createStubSharedRpc({
+        async bookmarkUpsert() {
+          return { ok: true, postId: '1001', saveId: 'old', status: 'unread', updatedRev: 1 };
+        },
+      }),
+    });
+    const result = await lib({ type: 'library', action: 'save', viewer: 'alice', partitionId,
+      expectedPostId: '2002', sourceTabId: 7 });
+    expect(result).toMatchObject({ ok: false, saveOutcome: 'pending_unconfirmed' });
+    expect(result.savedPostId).toBeUndefined();
+    expect(binding.pendingMutation).toBe('mut_pending');
+    expect(await db.getBookmark(partitionId, '2002')).toBeNull();
+  });
+
   it('returns explicit createdPartitionId when adding a second same-handle partition and never falls back on offline shared partition', async () => {
     const backend = createMemoryExtensionDbBackend();
     const extIdb = createExtensionIdbProvider(backend);

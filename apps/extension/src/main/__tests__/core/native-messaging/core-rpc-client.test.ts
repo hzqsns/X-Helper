@@ -61,6 +61,59 @@ it('never confirms a shared recall write from a partial, misrouted or stale succ
   }
 });
 
+describe('shared bookmark receipts', () => {
+  const request = { partitionId: AUTH.partitionId, authorityEpoch: 2, mutationId: 'mut_1', requestCreatedAtMs: 123 };
+  const write = { ...request, trigger: 'manual' as const, post: PAYLOAD.displayedPost };
+  const target = { postId: write.post.postId, saveId: 'save_1' };
+  const saved = { ...target, ok: true, status: 'unread', updatedRev: 1 };
+  const applied = { ...target, partitionId: AUTH.partitionId, mutationId: request.mutationId };
+  const uncertain = { ok: false, code: 'TIMEOUT_UNCONFIRMED' };
+
+  it('rejects incomplete and mismatched upserts, including restoration of the deleted generation', async () => {
+    for (const data of ['__OMIT_DATA__', {}, { ...saved, postId: '1002' }, { ...saved, saveId: '' },
+      { ...saved, status: 'unknown' }, { ...saved, updatedRev: -1 }, { ...saved, superseded: 'false' },
+      { ...saved, mutationId: 'other' }, { ...saved, partitionId: 'part_other' }]) {
+      const client = createSharedCoreRpcClient({ connectNative: () => createResponderPort(() => data) });
+      expect(await client.bookmarkUpsert(AUTH, write)).toMatchObject(uncertain);
+      client.disconnectNow();
+    }
+    const client = createSharedCoreRpcClient({ connectNative: () => createResponderPort(() => saved) });
+    expect(await client.bookmarkUpsert(AUTH, write)).toEqual(saved);
+    expect(await client.bookmarkUpsert(AUTH, { ...write, clearTombstone: true, deletedSaveId: target.saveId }))
+      .toMatchObject(uncertain);
+    client.disconnectNow();
+  });
+
+  it('does not acknowledge another status or deleted generation and accepts valid superseded replays', async () => {
+    const status = { ...saved, cancelledReminders: 0 };
+    const removed = { ok: true, deletedSaveId: target.saveId, postId: target.postId, deletedAtMs: 456 };
+    const replies = [status, { ...removed, deletedSaveId: 'other' }, { ...status, superseded: true }, removed];
+    const client = createSharedCoreRpcClient({ connectNative: () => createResponderPort(() => replies.shift()) });
+    expect(await client.bookmarkUpdateState(AUTH, { ...request, ...target, status: 'read' })).toMatchObject(uncertain);
+    expect(await client.bookmarkDelete(AUTH, { ...request, ...target })).toMatchObject(uncertain);
+    expect(await client.bookmarkUpdateState(AUTH, { ...request, ...target, status: 'unread' }))
+      .toMatchObject({ ok: true, superseded: true });
+    expect(await client.bookmarkDelete(AUTH, { ...request, ...target })).toEqual(removed);
+    client.disconnectNow();
+  });
+
+  it('requires explicit absence or a matching receipt and accepts pre-operation and deletion receipts', async () => {
+    const legacy = { ...applied, status: 'read', updatedRev: 2 };
+    for (const data of ['__OMIT_DATA__', {}, { applied: false }, { applied },
+      { applied: { ...legacy, mutationId: 'other' } }, { applied: { ...legacy, partitionId: 'part_other' } },
+      { applied: { ...legacy, operation: 'other' } }]) {
+      const client = createSharedCoreRpcClient({ connectNative: () => createResponderPort(() => data) });
+      expect(await client.reconcileMutation(AUTH, request.mutationId)).toMatchObject(uncertain);
+      client.disconnectNow();
+    }
+    for (const receipt of [null, legacy, { ...applied, operation: 'delete', superseded: true }]) {
+      const client = createSharedCoreRpcClient({ connectNative: () => createResponderPort(() => ({ applied: receipt })) });
+      expect(await client.reconcileMutation(AUTH, request.mutationId)).toMatchObject({ ok: true, applied: receipt });
+      client.disconnectNow();
+    }
+  });
+});
+
 describe('SharedCoreRpcClient.openRefCard strict receipt verification (rejects fake/partial receipts)', () => {
   it.each([
     ['missing data field', '__OMIT_DATA__', 'INVALID_RECEIPT'],

@@ -10,6 +10,7 @@ import {
   recallUtf8ByteLength,
   type AuthorityMode,
   type DisplayedRefCardPost,
+  type ExternalLink,
   type RecallPartition,
   type RecallRequest,
   type StoredTimelineRecord,
@@ -237,6 +238,9 @@ export interface LibraryReply {
     read: boolean;
     bookmarkStatus?: 'unread' | 'read' | 'archived';
     authorHandle?: string;
+    authorName?: string;
+    externalLinks?: readonly ExternalLink[];
+    hasImageSnapshot?: boolean;
     publishedDate?: string;
     postUrl?: string;
   }[];

@@ -405,7 +405,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         ...(partitions.length < candidates.length ? { requiresExplicitSelection: true } : {}),
       };
     }
-    if (!isValidPartitionId(partitionId)) return failure('请先选择分区');
+    if (!isValidPartitionId(partitionId)) return failure('请先选择资料库');
     const ledger = await extIdb.getAuthorityState(partitionId);
     if (!ledger || ledger.displayHandle !== viewer) return failure('账号已变更，请重新打开面板', 'STALE_CONTEXT');
     const boundOwner = ledger.stableAccountId;
@@ -544,7 +544,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       const out = await router.pairWithSharedCore({ profileLabel: input.profileLabel?.trim() ?? '',
         ...(knownOwner ? { incomingStableAccountId: knownOwner, confirmVerifiedRename: true } : {}),
         incomingHandle: viewer, requestedPartitionId: partitionId });
-      if (!out.ok || out.token.partitionId !== partitionId) return failure('未获授权，请检查本机 Host、桌面确认和账号分区');
+      if (!out.ok || out.token.partitionId !== partitionId) return failure('未获授权。请确认桌面端和浏览器连接组件正在运行，在桌面弹窗核对账号、资料库尾号和权限后确认。');
       await bindingStore(partitionId, { ...linked, token: out.token });
       notifyRecallChanged();
       return { ok: true, message: linked?.pendingMutation ? '已重新配对，请核对上次操作' : '已配对，存储位置保持不变' };
@@ -688,6 +688,9 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         read: row.memoryBadges.bookmarkStatus === 'read',
         bookmarkStatus: row.memoryBadges.bookmarkStatus,
         authorHandle: row.authorHandle,
+        authorName: row.authorName,
+        externalLinks: row.externalLinks,
+        hasImageSnapshot: row.memoryBadges.hasImageSnapshot,
         publishedDate: row.publishedDate,
         postUrl: row.postUrl,
       });
@@ -779,6 +782,9 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     }
     const out = await saveRouter.bookmarkUpsert({ partitionId, post, mutationId, authorityEpoch: ledger.authorityEpoch,
       trigger: 'manual', requestCreatedAtMs: now() });
+    if (out.ok && (out.postId !== post.postId || !out.saveId)) {
+      return { ok: false, saveOutcome: 'pending_unconfirmed', message: '保存状态待核对，请在「我的收藏」中确认。' };
+    }
     if (linked?.pendingMutation && (out.ok || out.code !== 'TIMEOUT_UNCONFIRMED')) {
       delete linked.pendingMutation;
       await bindingStore(partitionId, linked);
@@ -787,7 +793,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       if (out.superseded) {
         return { ok: false, saveOutcome: 'superseded', message: '该次收藏已失效' };
       }
-      return { ok: true, saveOutcome: 'saved_current', savedPostId: post.postId, message: '已保存到本机' };
+      return { ok: true, saveOutcome: 'saved_current', savedPostId: out.postId, message: '已保存到本机' };
     }
     if (out.code === 'TOMBSTONE_SUPPRESSED' && historyEnabled && boundOwner &&
         sourceTab === input.sourceTabId && out.deletedSaveId && await matchesOwner()) {
@@ -823,7 +829,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       return runPerformSafely(input);
     }
     const key = input.partitionId ?? input.viewer;
-    if (busy.has(key)) return failure('当前分区正在处理上一项操作');
+    if (busy.has(key)) return failure('当前资料库正在处理上一项操作');
     busy.add(key);
     const shouldBroadcastLocalChange =
       input.action === 'create' || input.action === 'createVerified' ||
