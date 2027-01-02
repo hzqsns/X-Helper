@@ -45,13 +45,32 @@ export async function nextMedia(backend: ExtensionDbBackend, rpc: SharedCoreRpcC
     message: '媒体尚未完成，剩余 ' + current.queue.length + ' 项。请保留原始副本，连接桌面后继续' });
   async function defer() {
     if (!current || !job) return failed();
-    (current.failed ??= []).push(job);
+    // Source loss can precede the media RPC that would normally report STALE_CONTEXT.
+    // An unavailable Core (or a revoked grant) is not evidence of deletion.
+    let obsolete = false;
+    if (!current.reverse) {
+      const reply = await rpc.getBookmark(link.token, postId).catch(() => null);
+      if (reply?.ok) {
+        const bm = reply.bookmark;
+        obsolete = bm === null || (bm?.partitionId === partitionId && bm.postId === postId &&
+          typeof bm.saveId === 'string' && bm.saveId.length > 0 && Array.isArray(bm.mediaSha256s) &&
+          bm.mediaSha256s.every(value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) &&
+          (bm.saveId !== saveId || !bm.mediaSha256s.includes(hash)));
+      }
+    }
+    if (!obsolete) (current.failed ??= []).push(job);
     current.queue.shift();
     current.index = 0;
     delete current.parts;
+    if (!current.queue.length && !current.failed?.length) delete link.media;
     await store(partitionId, link);
-    return { ok: true, pendingMedia: current.queue.length, failedMedia: current.failed.map(item => item.postId),
-      message: '媒体缺失或校验失败，请保留副本并重试。未完成 ' + current.failed.length + ' 项' };
+    if (obsolete) {
+      return { ok: true, pendingMedia: current.queue.length, failedMedia: current.failed?.map(item => item.postId) ?? [],
+        message: '已核实原收藏不再引用该媒体，已跳过旧任务' };
+    }
+    const deferred = current.failed ?? [];
+    return { ok: true, pendingMedia: current.queue.length, failedMedia: deferred.map(item => item.postId),
+      message: '媒体缺失或校验失败，请保留原始副本，恢复文件并连接原配对后重试。未完成 ' + deferred.length + ' 项' };
   }
   let skip = false;
   try {

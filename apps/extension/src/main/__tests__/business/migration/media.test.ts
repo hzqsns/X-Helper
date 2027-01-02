@@ -38,3 +38,47 @@ test('heals a switched ledger after suspension, defers a missing file, continues
   expect(await nextMedia(backend, rpc, link)).toMatchObject({ pendingMedia: 0 });
   expect(link.media).toBeUndefined();
 });
+
+test('only retires unreadable forward jobs after the original authority confirms the reference is stale', async () => {
+  const partitionId = 'part_recheck';
+  const postId = '123';
+  const sha256 = 'a'.repeat(64);
+  const backend = createMemoryExtensionDbBackend();
+  const idb = createExtensionIdbProvider(backend);
+  await idb.ensurePartition({ partitionId, displayHandle: 'mori' });
+  await idb.bookmarkUpsert({ partitionId, authorityEpoch: 1, trigger: 'manual', requestCreatedAtMs: 1,
+    mutationId: 'save_123', post: { postId, authorHandle: 'mori', authorName: 'Mori',
+      publishedDate: '2026-12-22', text: 'media', externalLinks: [] } });
+  const saved = await idb.getBookmark(partitionId, postId);
+  if (!saved) throw Error('bookmark');
+  const live = { ...saved, mediaSha256s: [sha256] };
+  const rpc = createSharedCoreRpcClient({ connectNative: () => { throw Error('offline'); } });
+  const read = vi.spyOn(rpc, 'getBookmark');
+  const job = { postId, saveId: saved.saveId, sha256 };
+  const makeLink = (): Binding => ({
+    token: { partitionId, pairingId: 'pair_original', sessionEpoch: 1, authRev: 1 },
+    media: { id: 'fwd_1', reverse: false, total: 1, index: 1, parts: 2, queue: [job] },
+  });
+  vi.mocked(sourcePart).mockRejectedValue(new DOMException('missing', 'NotFoundError'));
+  const deferred = makeLink();
+  read.mockResolvedValueOnce({ ok: false, code: 'CORE_UNAVAILABLE', error: 'offline' })
+    .mockResolvedValueOnce({ ok: false, code: 'FORBIDDEN', error: 'revoked' })
+    .mockResolvedValueOnce({ ok: true, bookmark: { ...live, partitionId: 'other' } })
+    .mockResolvedValueOnce({ ok: true, bookmark: live });
+  for (let n = 0; n < 4; n++) {
+    expect(await nextMedia(backend, rpc, deferred)).toMatchObject({ failedMedia: [postId] });
+    expect(deferred.media).toMatchObject({ index: 0, failed: [job], queue: [] });
+    expect(read).toHaveBeenLastCalledWith(deferred.token, postId);
+  }
+  read.mockResolvedValueOnce({ ok: true, bookmark: null });
+  expect(await nextMedia(backend, rpc, deferred)).toMatchObject({ pendingMedia: 0, failedMedia: [] });
+  expect(deferred.media).toBeUndefined();
+  vi.mocked(sourcePart).mockRejectedValue(new Error('INVALID_MEDIA'));
+  for (const bookmark of [{ ...live, saveId: 'new_save' }, { ...live, mediaSha256s: [] }]) {
+    const link = makeLink();
+    read.mockResolvedValueOnce({ ok: true, bookmark });
+    expect(await nextMedia(backend, rpc, link)).toMatchObject({ ok: true, pendingMedia: 0, failedMedia: [] });
+    expect(link.media).toBeUndefined();
+    expect(binding).toHaveBeenLastCalledWith(partitionId, { token: link.token });
+  }
+});
