@@ -403,8 +403,12 @@ export function evaluateUnifiedPartitionSearch(params: {
     fpByPost.set(fp.postId, fp);
   }
   const tmByPost = new Map<string, StoredTimelineRecord>();
-  for (const tm of params.timelines) {
-    if (tm.partitionId === ledger.partitionId) tmByPost.set(tm.postId, tm);
+  // Legacy partitions have no recall settings. Only an explicit timeline opt-out hides this source.
+  const showTimeline = ledger.recall?.timelineEnabled !== false;
+  if (showTimeline) {
+    for (const tm of params.timelines) {
+      if (tm.partitionId === ledger.partitionId) tmByPost.set(tm.postId, tm);
+    }
   }
 
   const digestPostIds = summary.dailyDigestEnabled
@@ -516,7 +520,9 @@ export function evaluateUnifiedPartitionSearch(params: {
 
   const q = params.query.trim();
   const currentYear = params.currentYear ?? new Date(nowMs).getUTCFullYear();
-  const commands = matchDeterministicCommands(q, summary, currentYear);
+  const commands = matchDeterministicCommands(q, summary, currentYear)
+    .filter(cmd => showTimeline || cmd.id !== 'jump_timeline_month');
+  const timelineDisabled = scope === 'timeline' && !showTimeline;
   const repoKey = normalizeRepoKey(q);
   const monthFilter = parseMonthQuery(q, currentYear);
 
@@ -534,7 +540,7 @@ export function evaluateUnifiedPartitionSearch(params: {
       commands: [],
       dailyDigest,
       items: orderedRows.slice(0, 50),
-      emptyReason: orderedRows.length === 0 ? 'checked_no_match' : null,
+      emptyReason: timelineDisabled ? 'sources_disabled' : orderedRows.length === 0 ? 'checked_no_match' : null,
     };
   }
 
@@ -559,7 +565,9 @@ export function evaluateUnifiedPartitionSearch(params: {
 
   let emptyReason: EmptyStateReason | null = null;
   if (matched.length === 0 && commands.length === 0) {
-    if (scope === 'bookmarks' || scope === 'timeline') {
+    if (timelineDisabled) {
+      emptyReason = 'sources_disabled';
+    } else if (scope === 'bookmarks' || scope === 'timeline') {
       emptyReason = 'checked_no_match';
     } else {
       emptyReason = ledger.footprintState === 'off' ? 'sources_disabled' : 'checked_no_match';

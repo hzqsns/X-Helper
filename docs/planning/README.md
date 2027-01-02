@@ -43,7 +43,7 @@ X-Helper 是面向桌面深度读者的开源 X 阅读降噪与跨应用知识�
 | 3. **[ARCHITECTURE.md](./ARCHITECTURE.md)** | 扩展/桌面/薄 Native Host/唯一 Core 分层拓扑图、10 态生命周期矩阵、双 Profile 单写主锁与 Chrome 105+ 连接策略、迁移状态机及五点崩溃推演、四条带失败分支的核心时序图 |
 | 4. **[DATA-AND-CONTRACTS.md](./DATA-AND-CONTRACTS.md)** | `EXT_IDB` 与 `SHARED_SQLITE` 双模式 7 类数据归属表、内容寻址媒体 `ref_count` 事务与单清媒体、备份/回迁/意外卸载恢复、分动作授权及完整 `filter.*` / `store.*` / `core.*` / `desk.*` 契约表 |
 | 5. **[FEATURES.md](./FEATURES.md)** | `F01–F07` 与 `DT-01/DT-02` 功能规格与全量 `AC-*` 验收用例（含 Q2 新五态足迹表、Q6 原生书签四态与墓碑、Q7 图文快照、Q10 三种再读机制、Q11 首版时间轴被动增量） |
-| 6. **[DESIGN-SYSTEM.md](./DESIGN-SYSTEM.md)** | `X-Helper-UI-02` 明暗 Token、六大交互载体、桌面五种窗口收起/退出区分、全端统一键盘快捷键表（`⌥⇧Space` / `Enter` / `⌘Enter` / `⌘O`）及全异常状态标准文案字典 |
+| 6. **[DESIGN-SYSTEM.md](./DESIGN-SYSTEM.md)** | `X-Helper-UI-03` 明暗 Token、六大交互载体、桌面五种窗口收起/退出区分、全端统一键盘快捷键表（`⌥⇧Space` / `Enter` / `⌘Enter` / `⌘O`）及全异常状态标准文案字典 |
 | 7. **[CONFIG-AND-GOVERNANCE.md](./CONFIG-AND-GOVERNANCE.md)** | 五层设置作用域（分区共享 vs 扩展过滤 vs 设备全局）、远程纯数据防投毒预览确认矩阵、单人独立个人公开数据仓 → 免费 GitHub Org 治理路线与私密上报门禁 |
 | 8. **[PRIVACY-AND-METRICS.md](./PRIVACY-AND-METRICS.md)** | 平台官方规范核验（2026-12-25）、最小权限清单、业务数据 / 可关可清本机纯整数使用洞察 / 9 项统一分母短期内存诊断三类边界、四大体验对照验收与常驻资源基线表 |
 | 9. **[QUALITY-AND-RELEASE.md](./QUALITY-AND-RELEASE.md)** | 未跟踪原型只读基线保护、首页实站 `G1` 判定表与三组虚构演算、已开页/休眠页撤订崩溃恢复、桌面首周 5 项必测（三窗全屏焦点优先）及迁移五点崩溃与防脑裂测试矩阵 |

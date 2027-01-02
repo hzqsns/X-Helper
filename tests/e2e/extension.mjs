@@ -7,7 +7,9 @@ import { resolve } from 'node:path';
 const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const path = resolve('.output/chrome-mv3');
 const manifest = JSON.parse(await readFile(path + '/manifest.json', 'utf8'));
-assert.deepEqual([...manifest.permissions].sort(), ['nativeMessaging', 'storage']);
+assert.deepEqual([...manifest.permissions].sort(), ['alarms', 'nativeMessaging', 'storage']);
+assert.deepEqual(manifest.optional_permissions, ['notifications']);
+assert.deepEqual(manifest.optional_host_permissions ?? [], []);
 assert.deepEqual(manifest.content_scripts[0].matches, ['https://x.com/*']);
 assert(!manifest.host_permissions);
 const out = resolve('test-results');
@@ -79,17 +81,44 @@ try {
   const workbench = await wbPromise;
   await workbench.getByText('首页过滤与个人名单').waitFor();
   await workbench.getByRole('switch').check();
+  const editorButton = name => workbench.getByRole('button', { name, exact: true });
   const blocked = workbench.locator('[name=blocked]');
-  const save = workbench.getByRole('button', { name: '保存设置' });
+  const save = editorButton('保存设置');
+  const apply = editorButton('应用更改');
+  await editorButton('批量编辑').click();
   await blocked.fill('@example\n*');
-  await save.click();
+  await apply.click();
   await workbench.getByRole('alert').waitFor();
   await count(0);
   await blocked.fill('@example\n@protected\n@unknown\n@allowed\n@reader');
-  await workbench.getByText('白名单 · 始终显示', { exact: true }).click();
-  await workbench.locator('[name=allowed]').fill('@allowed');
+  await apply.click();
+  await editorButton('添加账号').click();
+  await workbench.getByLabel('添加用户名').fill('@mori');
+  await editorButton('添加').click();
+  const search = workbench.getByRole('searchbox');
+  await search.fill('MORI');
+  await editorButton('从个人过滤移除 @mori').waitFor();
+  assert.equal(await editorButton('从个人过滤移除 @example').count(), 0);
+  await editorButton('从个人过滤移除 @mori').click();
+  await search.fill('');
+  await editorButton('从个人过滤移除 @example').waitFor();
+  await editorButton('白名单').click();
+  await editorButton('导入文本').click();
+  await workbench.getByLabel('选择文本文件').setInputFiles({
+    name: 'allow.txt', mimeType: 'text/plain', buffer: Buffer.from('@allowed\n@ALLOWED'),
+  });
+  await workbench.waitForFunction(() => document.querySelector('[name=allowed]')?.value.includes('@allowed'));
+  await apply.click();
+  assert.equal(await editorButton('从白名单移除 @allowed').count(), 1);
+  await editorButton('个人过滤').click();
+  await editorButton('从个人过滤移除 @protected').waitFor();
   await save.click();
   await workbench.getByText('已保存 · 首页过滤已开启').waitFor();
+  await workbench.setViewportSize({ width: 780, height: 600 });
+  for (const title of ['个人过滤', '白名单', '我的收藏', '设置与存储']) {
+    const icon = editorButton(title).locator('svg');
+    assert.equal(await icon.isVisible(), true, 'compact navigation: ' + title);
+  }
   await workbench.setViewportSize({ width: 1080, height: 700 });
   await workbench.screenshot({ path: out + '/extension-workbench.png' });
   await page.bringToFront();
@@ -265,13 +294,89 @@ try {
   await page.locator('x-helper-overlay [data-action="undo"]').click();
   await hidden(1);
   await page.locator('#post71').evaluate(el => el.closest('[data-testid="cellInnerDiv"]').remove());
-  await page.evaluate(() => window.scrollTo(0, 0));
+
+  // DT-01 standalone unpaired & real Chromium CSS/DOM privacy checks:
+  // 1) class-styled display:none / visibility:hidden / opacity:0 / content-visibility:hidden + unmarked nested <article> excluded
+  // 2) indeterminate CSS max-height + overflow:hidden truncation rejected before send
+  // 3) explicit shield click in unpaired standalone mode prompts pairing cleanly with zero background noise
+  await append(`
+    <style id="xh-dt01-style">
+      .xh-c-none { display: none; }
+      .xh-c-vis { visibility: hidden; }
+      .xh-c-op { opacity: 0; }
+      .xh-c-cv { content-visibility: hidden; }
+      .xh-c-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; }
+    </style>
+    <div data-testid="cellInnerDiv" id="xh-dt01-row72">
+      <article data-testid="tweet" tabindex="0" id="post72">
+        <div data-testid="User-Name"><a href="/linmo/status/172">@linmo <time datetime="2026-12-28T08:00:00Z">1h</time></a></div>
+        <div data-testid="tweetText">shown<span class="xh-c-none"> HIDDEN_NONE <a href="https://example.com/none">none</a></span><span class="xh-c-vis"> HIDDEN_VIS <a href="https://example.com/vis">vis</a></span><span class="xh-c-op"> HIDDEN_OP <a href="https://example.com/op">op</a></span><span class="xh-c-cv"> HIDDEN_CV <a href="https://example.com/cv">cv</a></span> <a href="https://github.com/electron/fuses">electron/fuses</a></div>
+        <article>
+          <div data-testid="User-Name"><a href="/nested_acc/status/999">@nested_acc <time>2h</time></a></div>
+          <div data-testid="tweetText">HIDDEN_NESTED_ART <a href="https://example.com/nested">nested</a></div>
+        </article>
+      </article>
+    </div>
+    <div data-testid="cellInnerDiv" id="xh-dt01-row73">
+      <article data-testid="tweet" tabindex="0" id="post73">
+        <div data-testid="User-Name"><a href="/linmo/status/173">@linmo <time datetime="2026-12-28T08:05:00Z">1h</time></a></div>
+        <div data-testid="tweetText" class="xh-c-clamp" style="max-height:18px;overflow:hidden;line-height:20px">第一行可见文字<br>第二行被 CSS max-height 裁切且无法在 DOM 唯一确定截断位置的隐藏溢出文字<br>第三行溢出文字</div>
+      </article>
+    </div>`);
+  assert.equal(await page.locator('#post72 article x-helper-shield').count(), 0);
+  const dt01RealBrowserExtract = await popup.evaluate(async () => {
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    let xTabId = null;
+    for (const t of tabs) {
+      if (t.id === undefined) continue;
+      const v = await chrome.tabs.sendMessage(t.id, { type: 'filter.viewer' }, { frameId: 0 }).catch(() => null);
+      if (v === 'reader') {
+        xTabId = t.id;
+        break;
+      }
+    }
+    if (xTabId === null) throw new Error('X tab not found');
+    const clean72 = await chrome.tabs.sendMessage(
+      xTabId,
+      { type: 'ref.verifyAndReadPost', viewer: 'reader', postId: '172', authorHandle: 'linmo', routePathname: '/home' },
+      { frameId: 0 },
+    );
+    const truncated73 = await chrome.tabs.sendMessage(
+      xTabId,
+      { type: 'ref.verifyAndReadPost', viewer: 'reader', postId: '173', authorHandle: 'linmo', routePathname: '/home' },
+      { frameId: 0 },
+    );
+    return { clean72, truncated73 };
+  });
+  assert.equal(dt01RealBrowserExtract.clean72?.ok, true);
+  assert.equal(dt01RealBrowserExtract.clean72?.livePost?.text, 'shown electron/fuses');
+  assert.deepEqual(dt01RealBrowserExtract.clean72?.livePost?.externalLinks, [
+    { url: 'https://github.com/electron/fuses', label: 'electron/fuses' },
+  ]);
+  assert.equal(dt01RealBrowserExtract.truncated73?.ok, false);
+  assert.equal(dt01RealBrowserExtract.truncated73?.code, 'INVALID_INPUT');
+
+  await page.locator('#post73').scrollIntoViewIfNeeded();
+  await page.locator('#post73 x-helper-shield button').click();
+  await page.locator('x-helper-overlay [data-action="send-ref-card"]').click();
+  await page.locator('x-helper-overlay .toast-msg').filter({ hasText: '无法唯一读取原帖可见内容，未发送' }).waitFor();
+
+  await page.locator('#post72').scrollIntoViewIfNeeded();
+  await page.locator('#post72 x-helper-shield button').click();
+  await page.locator('x-helper-overlay [data-action="send-ref-card"]').click();
+  await page.locator('x-helper-overlay .toast-msg').filter({ hasText: '完成桌面配对' }).waitFor();
+  await page.evaluate(() => {
+    document.querySelector('#xh-dt01-style')?.remove();
+    document.querySelector('#xh-dt01-row72')?.remove();
+    document.querySelector('#xh-dt01-row73')?.remove();
+    window.scrollTo(0, 0);
+  });
 
   // P1-03: Workbench opened with a closed/invalid sourceTabId MUST NOT expose @reader's personal blocklist
   const staleWb = await ctx.newPage();
   await staleWb.goto('chrome-extension://' + id + '/workbench.html?tabId=999999&viewer=reader&section=rules');
   await staleWb.getByText(/请保持一个已登录的 X 标签页/).waitFor();
-  assert.equal(await staleWb.locator('textarea[name="blocked"]').count(), 0);
+  assert.equal(await staleWb.getByRole('searchbox').count(), 0);
   assert.equal((await staleWb.locator('body').innerText()).includes('@example'), false);
   await staleWb.close();
 
@@ -313,8 +418,148 @@ try {
   assert.deepEqual(await stableLayout(), layout);
   assert.deepEqual((await height()).slice(0, 6), before);
   assert.equal(await page.locator('[inert]').count(), 0);
+  // AC-F01-10: ordinary @unknown never masks without evidence. Only the
+  // separately confirmed opt-in can change that, including after a page reload.
+  const openMute = async () => {
+    await page.locator('#post3 x-helper-shield button').click();
+    await page.locator('x-helper-overlay [data-action="toggle-mute"]').click();
+    await page.locator('x-helper-overlay [data-action="confirm-mute"]').waitFor();
+  };
+  const confirmMute = async () => {
+    await page.locator('x-helper-overlay [data-action="confirm-mute"]').click();
+    await page.locator('#post3').waitFor({ state: 'hidden' });
+  };
+  await page.bringToFront();
+  await page.reload();
+  await openMute();
+  await page.locator('x-helper-overlay [role="dialog"]').screenshot({ path: out + '/timeline-confirm.png' });
+  // A synthetic click on the shared DOM must not count as user confirmation.
+  await page.locator('x-helper-overlay [data-action="confirm-mute"]').evaluate(el => el.click());
+  await page.locator('x-helper-overlay [data-action="confirm-mute"]').waitFor();
+  await hidden(0);
+  await page.keyboard.press('Escape');
+  await hidden(0);
+  await openMute();
+  await confirmMute();
+  await hidden(2);
+  await page.locator('x-helper-overlay [data-action="undo"]').click();
+  await hidden(0);
+  await openMute();
+  await confirmMute();
+  await hidden(2);
+  await page.reload();
+  await hidden(2);
+  assert.equal(await page.locator('#post3').isVisible(), false);
+  // Live X uses a second User-Name inside a focusable quoted card with no quoteTweet test id.
+  const quote = '<div role="link" tabindex="0"><div data-testid="User-Name">@unknown<time>1h</time></div></div>';
+  await append(post(900, 'unknown', '').replace('</article>', quote + '</article>') +
+    post(901, 'other', '').replace('</article>', quote + '</article>'));
+  await hidden(3);
+  assert.equal(await page.locator('#post900').isVisible(), false);
+  assert.equal(await page.locator('#post901').isVisible(), true);
+  assert.equal(await page.locator('#post901 [role=link] x-helper-shield').count(), 0);
+  await page.locator('#post900, #post901').evaluateAll(nodes => nodes.forEach(node => node.parentElement.remove()));
+  await hidden(2);
+  await setRecommended(false);
+  await hidden(0);
+  await setRecommended(true);
+  await hidden(2);
+  await page.bringToFront();
+  await popup.reload();
+  await popup.getByText('本页已隐藏 2 条').waitFor();
+  await popup.getByRole('button', { name: '临时显示' }).click();
+  await hidden(0);
+  await popup.getByRole('button', { name: '恢复隐藏' }).click();
+  await hidden(2);
+  // A user-opened native More menu can supply a positive relationship signal.
+  // X renders its menu in #layers outside the tweet, after the click.
+  await popup.getByRole('button', { name: '临时显示' }).click();
+  await hidden(0);
+  await page.locator('#post3').evaluate(el => {
+    const layers = document.createElement('div');
+    layers.id = 'layers';
+    document.body.append(layers);
+    const more = document.createElement('button');
+    more.setAttribute('data-testid', 'caret');
+    more.setAttribute('aria-expanded', 'false');
+    more.textContent = '更多';
+    more.addEventListener('click', () => {
+      more.setAttribute('aria-expanded', 'true');
+      requestAnimationFrame(() => {
+        layers.innerHTML = '<div role="menu"><div role="menuitem">取消关注 @unknown</div></div>';
+      });
+    });
+    el.append(more);
+  });
+  await page.locator('#post3 [data-testid="caret"]').click();
+  await page.locator('#layers [role="menuitem"]').waitFor();
+  await page.locator('#post3 [data-testid="caret"]').evaluate(el => {
+    el.setAttribute('aria-expanded', 'false');
+    document.getElementById('layers').replaceChildren();
+  });
+  // A focused row falls back to a compact reveal strip. Leave it before
+  // testing the protection decision and make sure neither effect is active.
+  await profile.focus();
+  await popup.getByRole('button', { name: '恢复隐藏' }).click();
+  await hidden(1);
+  await count(0);
+  assert.equal(await page.locator('#post3').isVisible(), true);
+  await profile.evaluate(el => el.href = '/second');
+  await hidden(0);
+  await profile.evaluate(el => el.href = '/reader');
+  await hidden(2);
+  // 50 independent targets, 30 protected reposts, 20 non-targets. Synthetic
+  // stream only. Verify each row, not just the total number of collapses.
+  for (let batch = 0; batch < 5; batch++) {
+    const rows = Array.from({ length: 20 }, (_, i) => {
+      const seq = 1000 + batch * 20 + i;
+      return i < 10 ? post(seq, 'unknown', '') :
+        i < 16 ? post(seq, 'unknown', '', '<span data-testid="socialContext">转发</span>') : post(seq, 'safe', '');
+    });
+    await append(rows.join(''));
+    await hidden(2 + 10 * (batch + 1));
+    await page.locator('#post' + (1019 + batch * 20)).scrollIntoViewIfNeeded();
+  }
+  const observed = await page.locator('article').evaluateAll(nodes =>
+    nodes.slice(6).map(el => el.getBoundingClientRect().height === 0));
+  assert.deepEqual(observed, Array.from({ length: 100 }, (_, i) => i % 20 < 10));
+  await append(post(1200, 'unknown', 'unfollow'));
+  await hidden(1);
+  assert.equal(await page.locator('#post3').isVisible(), true);
+  await page.locator('#post1200').evaluate(el => el.closest('[data-testid=cellInnerDiv]').remove());
+  await append(post(1201, 'unknown', ''));
+  await page.locator('#post1201 x-helper-shield').waitFor({ state: 'attached' });
+  assert.equal(await page.locator('#post1201').isVisible(), true);
+  await hidden(1);
+  await page.reload();
+  await hidden(2);
+  // G1 must still observe the original ordinary rules, excluding the opt-in.
+  await workbench.getByRole('button', { name: '开启诊断' }).click();
+  await count(1);
+  await hidden(0);
+  assert.equal(await page.locator('#post3').isVisible(), true);
+  await workbench.getByRole('button', { name: '关闭清空' }).click();
+  await hidden(2);
+  // Simulate a lost session permission, retaining local data.
+  await workbench.evaluate(() => chrome.storage.session.clear());
+  await page.reload();
+  await hidden(1);
+  await workbench.reload();
+  await workbench.getByRole('button', { name: '确认本次会话使用 @reader 的名单' }).click();
+  await hidden(2);
+  const removeMute = workbench.getByRole('button', { name: '移除 @unknown', exact: true });
+  await removeMute.waitFor();
+  await workbench.getByText('当前关联的推荐流页面已收起 2 条帖子').waitFor();
+  await workbench.screenshot({ path: out + '/timeline-workbench.png' });
+  await removeMute.click();
+  await hidden(1);
+  assert.equal(await page.locator('#post3').isVisible(), true);
+  await page.reload();
+  await hidden(1);
+  assert.equal(await page.locator('#post3').isVisible(), true);
   assert.deepEqual(errors, []);
-  assert.deepEqual(requests, ['https://x.com/home', 'https://x.com/home']);
+  assert.deepEqual(requests, Array(7).fill('https://x.com/home'));
+  console.log('PASS · synthetic opt-in 50/50, protected 0/30, non-target 0/20, same-author and user-opened menu protection, undo, reload, tabs, account, G1, session loss and removal');
   console.log('PASS · offline MV3 For You, on-post shield hide/block/undo, 30-row collapse, temporary display, shared/fixed rows, diagnostics, recycle, account switch, routes, disable');
 } finally {
   await ctx.close();

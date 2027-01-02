@@ -7,6 +7,12 @@
 
 ---
 
+## F01 扩展本地逐作者偏好
+
+保留 `filter.v1.<viewer>` 的普通名单和开关。扩展后台串行写入新版本号 `revision` 和引用 `mutePartitionId`。由扩展随机生成的本地标识仅用于过滤偏好，与资料库分区独立。作者数组只保存在 `filter.mutes.<id>`，附所属设置键，两份记录同批更新。白名单优先。旧表单的版本冲突、损坏数据和失效撤销不得覆盖新设置。原帖确认须核对顶层标签页、当前账号、推荐栏目、外层作者及帖子 ID。
+
+浏览器会话内以 `storage.session` 记录明确确认的本机绑定。会话丢失时返回锁定状态，工作台核对用户名后再激活，不依据同名跨会话自动关联。仅保存用户名偏好，不能识别同一会话内用户名易主。关注保护仅驻留当前页面内存。没有桌面端、Core、IPC 或迁移协议联动。
+
 ## 方案 C 已接入的契约与版本
 
 此节对应 [ADR-010](./DECISIONS.md#adr-010)。下文列有后续产品接口，当前可调用方法以 [存储契约](../../packages/contracts/storage.ts)、[分片契约](../../packages/contracts/transfer.ts)、[RPC 分发器](../../packages/data-service/server/dispatcher.ts) 和 [角色表](../../apps/desktop/src/ipc/roles.ts) 为准。
@@ -16,12 +22,12 @@
 | 身份 | `partitionId` 不随显示名变化。`core.ping` 仅报告就绪。`core.pairProfile` 接受配置名称、账号、分区和能力申请。桌面默认拒绝，确认后 Core 签发随机配对标识。每次 RPC 核验配对、认证版本、会话纪元、能力和目标分区。迁移还要核对发起配对和方向。 |
 | 配对与时间 | 同时只受理一项桌面配对确认。已有分区句柄或稳定账号 ID 冲突时拒绝请求。Socket 使用 Core 墙钟，忽略来端 `nowMs` 并将请求创建时间限制在当前时刻以内。 |
 | 收藏 | 提醒写入须提供 `authorityEpoch`。同分区请求编号不能跨帖子、保存、状态更新和删除操作复用。`mutationId` 用于请求去重，`saveId` 标识收藏代次。更新正文、状态、提醒、媒体及迁移均延续原代次。删除保留 `deletedSaveId`。自动采集遇墓碑返回 `TOMBSTONE_SUPPRESSED`。手动恢复须同时提交 `clearTombstone`、匹配的删除代次和更新的请求时间。回执清单随正文双向迁移。重放失效成功请求返回 `superseded`。 |
-| 检索 | 仅查询授权分区，混合数据在存储侧统一匹配和排序。SQLite 对适用的 ASCII 正文查询预选 FTS 候选，中文、短词和索引查询失败走规则匹配。桌面启动消息只含分区摘要、空记录与失效版本，样本仅限显式演示。界面丢弃过时序号。 |
-| 持久化 | IDB v2 从 `snapshot_kv/state_v1` 升级为实体对象仓。升级异常中止整个版本事务。SQLite 将历史未登记和 v1 结构升级到 v2，为收藏、墓碑、提醒、媒体链接和已应用请求补代次。提醒按分区及提醒 ID 联合去重。SQLite v2 增补状态请求标记表和检索索引，旧版缺失代次的孤立提醒停止调度。拒绝未知后续版本。 |
+| 检索 | 仅查询授权分区，混合数据在存储侧统一匹配和排序。SQLite 对适用的 ASCII 正文查询预选 FTS 候选，中文、短词和索引查询失败走规则匹配。桌面启动消息只含分区摘要、空记录与失效版本，样本仅限显式演示。界面丢弃过时序号。已打开且可见的扩展共享工作台在存在已执行检索时，经 `store.watchPartition` / `store.unwatchPartition`（核验 `read_search` 与 `SHARED_SQLITE`）按单分区订阅无正文失效事件 `core.partitionInvalidated`，隐藏即退订、恢复可见补查。 |
+| 持久化 | IDB v2 从 `snapshot_kv/state_v1` 升级为实体对象仓。升级异常中止整个版本事务。SQLite 将历史未登记和 v1 结构升级到 v2，为收藏、墓碑、提醒、媒体链接和已应用请求补代次。提醒按分区及提醒 ID 联合去重。SQLite v2 增补状态请求标记表和检索索引，旧版缺失代次的孤立提醒停止调度。当前两端均为 **v3**。IDB 校验旧账本、重建时间轴索引，缺失的发帖时刻保留为空。SQLite 增加回顾状态、默认关闭的回顾管理授权及时间轴元数据，按有效日期回填月日和年份。拒绝未知后续版本。升级前完成在途迁移，停写并保留两端一致的库与媒体备份。升级失败回滚版本事务，勿用旧客户端打开 v3。若要回退，在隔离环境用旧版本与配套的升级前副本核验，保留新版原件和升级后新增数据。 |
 | 切换权威 | 仅配对不会改变写主。先冻结源端，再按 `migrationId` 传送 160 KiB 原始字节分片，逐片和整包校验 SHA-256。完整 Native 帧含 4 字节长度头上限 1 MiB。正向从 Core 已收连续分片继续，回迁在扩展临时 IDB 暂存已验分片。Core 将会话回执、写主切换和新 `authorityEpoch` 放入同一事务。 |
 | 迁移设置 | 整包校验覆盖 `settings` 的 `footprintState`、`clearEpoch`、`footprintMutationRev`、`dailyDigestEnabled`。双端须一起升级，升级前完成旧协议在途操作。非权威 Core 接受不低于封存纪元的源快照并替换旧行。只有活跃共享分区做增量合并，沿用目标清空纪元，任一方关闭足迹时保持关闭。回迁以 Core 当前设置替换扩展旧账本。 |
 | 用户中止 | 仅 `FWD_COPY_VERIFY` 可从扩展离线取消。桌面可中止尚未提交的复制或回迁冻结，撤权会同步清理该授权的未提交暂存。已提交的切换和回执保留。 |
-| 中断 | 本地先记 `FWD_COMMITTING` 或 `REV_COMMITTING`。重连查询 `core.migrationStatus`，若同一会话仍处于已暂存阶段则重发同号提交。方向、分区、纪元或回执未核实前保持冻结。普通写操作已发出但没收到回执时返回 `TIMEOUT_UNCONFIRMED`，重连通过 `store.reconcileMutation` 只读核对。 |
+| 中断 | 本地先记 `FWD_COMMITTING` 或 `REV_COMMITTING`。重连查询 `core.migrationStatus`，若同一会话仍处于已暂存阶段则重发同号提交。方向、分区、纪元或回执未核实前保持冻结。普通写操作已发出但没收到回执时返回 `TIMEOUT_UNCONFIRMED`，重连通过 `store.reconcileMutation` 只读核对。共享回顾更新和导入（含网页补入）发送前，在扩展配对库按分区保存配对 ID、权威纪元、请求 ID、请求摘要、操作种类与所需权限标记，不存正文。重启后仍在冲突写、换配对和迁移前核对。拒绝用其他配对、缺失字段或无权读取的空结果解除保护。 |
 | 已归档媒体 | 正文切换后，单独按代次和哈希搬运扩展源 `media/<sha256>` 与桌面内容寻址文件。显示剩余项，按片持久化检查点。文件缺失或校验失败时列出未完成的原帖，其他媒体可继续处理，用户可显式重试。扩展删除时跨分区检查引用，保留封存或回迁暂存仍需的文件。关闭面板或点击暂停可停止后续片。正文中的哈希只表示清单，已验证链接才可标记可用。引用数量从 `bm_media_links` 派生，启动时校验并回收超过一小时的无引用文件。保留源副本，不请求在线原帖。 |
 
 ## 1. 四类数据分层与两种运行模式下的唯一归属表
@@ -75,6 +81,7 @@
    - `write_footprints`：允许向共享库写入浏览足迹（与收藏写权严格分开！）；
    - `manage_settings`：允许跨端请求切换过滤/足迹开关；
    - `import_delete`：允许执行档案批量导入、单删/清空与媒体清理。
+   - 从共享库回迁导出须同时具备 `read_search` 与 `import_delete`。冻结、每片读取、提交及回迁媒体读取都复核发起配对与实时权限。含受保护回顾状态时另核对回顾管理授权。正向上传媒体按已提交会话的真实方向校验，不能借正向授权读取回迁数据。
 2. **切号防混存与单 Profile 独立撤权**：置顶参考卡创建时绑定原始 `(sourcePartitionId, sourceDisplayHandle)`，切分区时隐藏或醒目标识，绝不混写进另一分区；撤销某一个 Chrome Profile 的 `pairingId` 不得影响同一分区下另一个已确认连接 Profile 的写入归属；「断开配对」与「删除本机资料」严格分离。
 
 ---
@@ -104,8 +111,8 @@
 | `store.bookmarkUpdateState` / `delete` | 扩展工作台 / 桌面浮窗或工作台 | `{ partitionId, authorityEpoch, mutationId, postId, status?: 'unread'\|'read'\|'archived', remindAt?: number \| null, delete?: bool }` | 校验分区与 `authorityEpoch`；**删除操作同步写入 `bm_tombstones(partitionId, postId, deletedAt)`**，使删除前发出的在途改已读/媒体/自动采集旧请求全部失效，并在单线程 Worker 队列内安全递减媒体 `ref_count` | `{ ok: true, updatedRev }` | 已被删除的帖子拒绝一切早于 `deletedAt` 的迟到更新，绝不复活 |
 | `store.footprintRecord` | **仅 `x.com` 内容脚本** | `{ partitionId, authorityEpoch, clearEpoch, postSnapshot }` |校验 `write_footprints` 授权、足迹处于 `active`、`authorityEpoch` 与 `clearEpoch` 均匹配 | `{ ok: true }`（按 7天/1000条 同事务淘汰最旧项） | 共享模式下若 Core 已退出暂停：直接停止采样不积压正文 |
 | `store.footprintControl` | 扩展工作台 / 已配对桌面 | `{ partitionId, authorityEpoch, action: 'pause'\|'resume'\|'disable'\|'delete_one'\|'clear_partition', postId? }` | • **`disable`（关闭）仅修改状态位停记并隐藏，不删除底层未过期数据**；<br/>• **`clear_partition`（清空）才在同一事务内删除当前 `partitionId` 键区间记录并递增 `clearEpoch`**；<br/>• **`delete_one`（单删）递增 `footprintMutationRev` 使包含该帖的在途查询响应即刻失效** | `{ ok: true, clearEpoch, footprintMutationRev }` | 在途旧记录与旧查询结果因 `clearEpoch / footprintMutationRev` 失配立即作废 |
-| `store.timelineImport` / `recordPassiveSelf` / `queryMonth` | 导入限两端工作台（分批 `<=200` 条/批，不走单条巨型消息）；被动增量允许 `x.com` 内容脚本 | `{ viewer, authorityEpoch, batchPosts[] \| singlePost, monthAnchor? }` | 硬校验本人归属与共用六类原创分类器；**短节选绝不覆盖完整正文，重导旧包缺少某条绝不倒删本地已有记录** | `{ ok: true, added, updated, skipped, monthWindow }` | 批次中途断开可原样重放（按 `[viewer, postId]` 幂等合并） |
-| `store.searchPartition` | 扩展工作台 / 桌面快捷浮窗或工作台 | `{ viewer, querySeq, query, filterType?: 'all'\|'repo'\|'todo', commandMode? }` | **强制要求明确传入单个 `viewer` 分区**（未传或多分区未选直接拒回 `PARTITION_REQUIRED`）；**一律使用权威存储方当前时钟 `now()` 实时剥离过期足迹与已关模块字段** | `{ ok: true, viewer, querySeq, sourceEpochSnapshot, items[], emptyReason?: 'no_match'\|'sources_disabled'\|'migration_incomplete' }` | UI 核对返回包的 `(viewer, querySeq, sourceEpochSnapshot)` 与当前完全一致才渲染；展示期间若用户清空足迹或到点过期，剥离足迹独有外链，仅保留独立收藏与档案 |
+| `store.timelineImport` / `recordPassiveSelf` / `queryMonth` | 导入限两端工作台（分批 `<=200` 条/批，不走单条巨型消息）；被动增量允许 `x.com` 内容脚本 | `{ viewer, authorityEpoch, batchPosts[] \| singlePost, monthAnchor? }` | 硬校验本人归属与共用六类原创分类器；**短节选绝不覆盖完整正文，重导旧包缺少某条绝不倒删本地已有记录** | `{ ok: true, added, updated, skipped, monthWindow }` | 批次中途断开可原样重放。被动补入的当次响应可带 `accepted`，含已核实且无需改写的重复项，`imported` 仅计新增或变化项。旧版本与历史回执缺少 `accepted` 时保守采用 `imported`，部分接收不得猜测成功的帖子。 |
+| `store.searchPartition` | 扩展工作台 / 桌面快捷浮窗或工作台 | `{ viewer, querySeq, query, filterType?: 'all'\|'repo'\|'todo', commandMode? }` | **强制要求明确传入单个 `viewer` 分区**（未传或多分区未选直接拒回 `PARTITION_REQUIRED`）；**一律使用权威存储方当前时钟 `now()` 实时剥离过期足迹与已关模块字段**。关闭个人时间轴后，检索、跨来源合并、排序与每日回顾均排除该来源。仅关闭「那年今日」不隐藏时间轴 | `{ ok: true, viewer, querySeq, sourceEpochSnapshot, items[], emptyReason?: 'no_match'\|'sources_disabled'\|'migration_incomplete' }` | UI 核对返回包的 `(viewer, querySeq, sourceEpochSnapshot)` 与当前完全一致才渲染；展示期间若用户清空足迹或到点过期，剥离足迹独有外链，仅保留独立收藏与档案 |
 | `store.insightsGet` / `setEnabled` / `clear` | 两端工作台 | `{ viewer?, action }` | 仅读写纯整数聚合计数表 | `{ ok: true, counters, storageBytes }` | 清空立即物理置零 |
 
 ---

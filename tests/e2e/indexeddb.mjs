@@ -15,5 +15,5 @@ try {
   await page.goto('https://example.test/');
   await page.addScriptTag({ content: bundle.outputFiles[0].text });
   assert.equal(await page.evaluate(() => window.idbTest.run()), true);
-  console.log('PASS Chrome IndexedDB contract, 20k keyed writes, OPFS GC, v1 import and abort rollback');
+  console.log('PASS Chrome IndexedDB contract, 20k keyed writes, OPFS GC, v1/v2 upgrades and abort rollback');
 } finally { await browser.close(); }

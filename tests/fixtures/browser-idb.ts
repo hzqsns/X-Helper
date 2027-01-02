@@ -1,5 +1,6 @@
 import { createExtensionIdbProvider } from '@extension/main/core/storage/repositories';
-import { createIndexedDbExtensionBackend } from '@extension/main/core/storage/idb-backend';
+import { createIndexedDbExtensionBackend, openExtensionDatabase, TIMELINE_MDY_INDEX,
+  TIMELINE_MONTH_INDEX } from '@extension/main/core/storage/idb-backend';
 import { sha256 } from '@extension/main/core/storage/digest';
 import { generationContract, scopedCategorySearchContract, verifiedMediaContract } from '../contracts/generation';
 
@@ -30,7 +31,64 @@ function seed(name: string, corrupt: boolean) {
   });
 }
 
+// A late failure after the first row was reindexed must roll back both data and schema.
+async function verifyTimelineUpgrade(corrupt: boolean) {
+  const name = corrupt ? 'v2_conflict' : 'v2_upgrade';
+  const id = 'part_legacy';
+  const first = { partitionId: id, postId: '101', authorHandle: 'mori', authorName: 'Mori',
+    text: 'legacy', publishedDate: '2024-02-29', publishedMonth: '2024-02', isExcerpt: false,
+    source: 'official_archive', externalLinks: [], updatedAtMs: 1 };
+  await new Promise<void>((resolve, reject) => {
+    const req = indexedDB.open(name, 2);
+    req.onupgradeneeded = () => {
+      for (const store of ['bookmarks', 'tombstones', 'reminders', 'footprints', 'appliedMutations', 'reverseStaging']) {
+        req.result.createObjectStore(store);
+      }
+      req.result.createObjectStore('ledgers').put({ partitionId: id, displayHandle: 'mori', displayName: 'Mori',
+        stableAccountId: '12345', mode: 'EXT_IDB', authorityEpoch: 1, migrationPhase: 'IDLE',
+        activeMigrationId: null, footprintState: 'off', dailyDigestEnabled: false, clearEpoch: 1,
+        footprintMutationRev: 0, updatedAtMs: 1 }, id);
+      const posts = req.result.createObjectStore('timelines');
+      posts.put(first, id + ':101');
+      posts.put({ ...first, postId: '102', authorAccountId: corrupt ? '54321' : '12345' }, id + ':102');
+    };
+    req.onsuccess = () => { req.result.close(); resolve(); };
+    req.onerror = () => reject(req.error);
+  });
+  const upgraded = await openExtensionDatabase(name).catch(error => {
+    if (!corrupt || error.message !== 'IDB_OPEN_FAILED') throw error;
+    return null;
+  });
+  if (corrupt && upgraded) throw Error('v2 conflicting owner accepted');
+  const db = upgraded ?? await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open(name);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  try {
+    const posts = db.transaction('timelines').objectStore('timelines');
+    if (db.version !== (corrupt ? 2 : 3)) throw Error('wrong IndexedDB version');
+    if (corrupt && posts.indexNames.length) throw Error('partial schema upgrade');
+    if (!corrupt && !posts.indexNames.contains(TIMELINE_MONTH_INDEX)) throw Error('missing month index');
+    const rows = await new Promise<unknown[]>((resolve, reject) => {
+      const req = corrupt ? posts.getAll() : posts.index(TIMELINE_MDY_INDEX).getAll();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const row = rows[0];
+    if (rows.length !== 2 || !row || typeof row !== 'object' || !('text' in row) ||
+        row.text !== first.text || ('authorAccountId' in row && row.authorAccountId != null)) {
+      throw Error('lost or misattributed v2 timeline');
+    }
+    if (corrupt && JSON.stringify(row) !== JSON.stringify(first)) throw Error('partial v2 row rewrite');
+  } finally {
+    db.close();
+  }
+}
+
 export async function run() {
+  await verifyTimelineUpgrade(false);
+  await verifyTimelineUpgrade(true);
   await seed('upgrade', false);
   const backend = createIndexedDbExtensionBackend('upgrade');
   const db = createExtensionIdbProvider(backend);

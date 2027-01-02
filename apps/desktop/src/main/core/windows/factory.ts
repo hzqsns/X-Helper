@@ -14,6 +14,7 @@ export function createDesktopWindows(options: {
   quitting: () => boolean;
   theme: () => string;
   onChange: () => void;
+  onWorkbenchFocus?: () => void;
 }) {
   const { preloadPath, localHtmlPath, isMac, disableBlurDismiss, nowMs, customIdleEvictMs, initialDiagnosticsEnabled } = options;
   const EPHEMERAL_REFERENCE_PARTITION = 'xh-ephemeral-reference';
@@ -143,6 +144,11 @@ export function createDesktopWindows(options: {
     attachNavigationGuards(win.webContents, localHtmlPath);
     configureFloatingPanel(win, 'floating');
 
+    win.on('focus', () => {
+      if (!options.quitting()) {
+        options.onWorkbenchFocus?.();
+      }
+    });
     win.on('close', event => {
       if (!options.quitting()) {
         event.preventDefault();
@@ -171,6 +177,11 @@ export function createDesktopWindows(options: {
     });
     attachNavigationGuards(win.webContents, localHtmlPath);
 
+    win.on('focus', () => {
+      if (!options.quitting()) {
+        options.onWorkbenchFocus?.();
+      }
+    });
     win.on('close', event => {
       if (!options.quitting()) {
         event.preventDefault();

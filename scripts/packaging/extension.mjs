@@ -13,7 +13,9 @@ const { description, ...settings } = manifest;
 assert(description?.trim());
 assert.deepEqual(settings, {
   manifest_version: 3, name: product, version: numeric, version_name: version,
-  permissions: ['storage', 'nativeMessaging'], incognito: 'not_allowed',
+  permissions: ['storage', 'nativeMessaging', 'alarms'],
+  optional_permissions: ['notifications'],
+  incognito: 'not_allowed',
   background: { service_worker: 'background.js' },
   action: { default_title: product, default_popup: 'popup.html' },
   content_scripts: [{

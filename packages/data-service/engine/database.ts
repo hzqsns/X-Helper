@@ -1,4 +1,4 @@
-import { transfer } from './repositories/transfer';
+import { transfer, type ReverseSnapshot } from './repositories/transfer';
 // Dedicated single-writer SQLite worker (`worker_threads` + built-in `node:sqlite` DatabaseSync).
 // Runs identically inside Electron 45.7.0 Main's embedded Node 24.23.0 (SQLite 3.54.1, zero RunAsNode dependency)
 // and CLI Node 22.22+ for Vitest integration tests.
@@ -17,6 +17,8 @@ import {
   listPairings,
   pairProfile,
   revokePairing,
+  grantRecallManagement,
+  revokeRecallManagement,
   verifyAuth,
   checkWritableShared,
 } from './repositories/authority';
@@ -25,6 +27,7 @@ import {
   writeBookmarkRow,
   getBookmark,
   getAppliedMutation,
+  reconcileBookmarkMutation,
   bookmarkUpsert,
   bookmarkUpdateState,
   bookmarkDelete,
@@ -34,6 +37,14 @@ import {
 import { mediaBatch } from './media/transfer';
 import { recoverMedia, storeMediaAsset } from './media/assets';
 import { footprintRecord, footprintControl, timelineImportBatch } from './repositories/activity';
+import {
+  getAppliedRecallMutation,
+  getRecallHost,
+  inspectPartitionRecallPreflight,
+  listRecallPartitions,
+  recall,
+} from './repositories/recall';
+import { queryBookmarkLiveInsights } from './queries/insights';
 import { searchPartition } from './queries/search';
 import {
   stageForwardMigration,
@@ -48,6 +59,7 @@ export class SqliteCoreEngine {
   readonly db: DatabaseSync;
   readonly mediaDir: string;
   readonly sqliteVersion: string;
+  readonly reverseSnapshots = new Map<string, ReverseSnapshot>();
 
   constructor(config: WorkerInitConfig) {
     mkdirSync(dirname(config.dbPath), { recursive: true, mode: 0o700 });
@@ -123,6 +135,28 @@ export class SqliteCoreEngine {
     }
   }
 
+  inReadSnapshot<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn();
+    }
+    this.db.exec('BEGIN;');
+    this.txDepth = 1;
+    try {
+      const out = fn();
+      this.db.exec('COMMIT;');
+      return out;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        /* ignore rollback error */
+      }
+      throw err;
+    } finally {
+      this.txDepth = 0;
+    }
+  }
+
   getRuntimeInfo() {
     return {
       nodeVersion: process.versions.node,
@@ -147,12 +181,15 @@ export class SqliteCoreEngine {
   readonly listPairings = listPairings;
   readonly pairProfile = pairProfile;
   readonly revokePairing = revokePairing;
+  readonly grantRecallManagement = grantRecallManagement;
+  readonly revokeRecallManagement = revokeRecallManagement;
   readonly verifyAuth = verifyAuth;
   readonly checkWritableShared = checkWritableShared;
   readonly rowToBookmark = rowToBookmark;
   readonly writeBookmarkRow = writeBookmarkRow;
   readonly getBookmark = getBookmark;
   readonly getAppliedMutation = getAppliedMutation;
+  readonly reconcileBookmarkMutation = reconcileBookmarkMutation;
   readonly bookmarkUpsert = bookmarkUpsert;
   readonly bookmarkUpdateState = bookmarkUpdateState;
   readonly bookmarkDelete = bookmarkDelete;
@@ -162,6 +199,12 @@ export class SqliteCoreEngine {
   readonly footprintRecord = footprintRecord;
   readonly footprintControl = footprintControl;
   readonly timelineImportBatch = timelineImportBatch;
+  readonly recall = recall;
+  readonly getRecallHost = getRecallHost;
+  readonly inspectPartitionRecallPreflight = inspectPartitionRecallPreflight;
+  readonly listRecallPartitions = listRecallPartitions;
+  readonly getAppliedRecallMutation = getAppliedRecallMutation;
+  readonly queryBookmarkLiveInsights = queryBookmarkLiveInsights;
   readonly searchPartition = searchPartition;
   claimMigration(partitionId: string, migrationId: string, pairingId: string, direction: string, create: boolean) {
     if (!this.db.prepare('SELECT 1 FROM pairings WHERE pairing_id=? AND partition_id=? AND revoked_at_ms IS NULL')
@@ -187,6 +230,7 @@ export class SqliteCoreEngine {
       const session = this.db.prepare('SELECT direction FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL')
         .get(partitionId, migrationId);
       if (!session) return false;
+      if (this.reverseSnapshots.get(partitionId)?.migrationId === migrationId) this.reverseSnapshots.delete(partitionId);
       this.db.prepare('DELETE FROM transfer_parts WHERE partition_id=? AND migration_id=?').run(partitionId, migrationId);
       this.db.prepare('DELETE FROM migration_staging WHERE partition_id=? AND migration_id=?').run(partitionId, migrationId);
       this.db.prepare(`UPDATE authority_ledger SET active_migration_id=NULL,migration_phase='IDLE'

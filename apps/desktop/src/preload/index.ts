@@ -1,10 +1,22 @@
 import { isAllowed } from '../ipc/roles';
 import { contextBridge, ipcRenderer } from 'electron';
-import type { SearchResultRow } from '@xh/contracts';
-import type { DesktopBootstrapState, XHelperDesktopBridge } from '../ipc/registry';
+import type { RecallRequest, SearchResultRow } from '@xh/contracts';
+import type {
+  DesktopBootstrapState,
+  DesktopWorkbenchSection,
+  XHelperDesktopBridge,
+} from '../ipc/registry';
 
 const bridge: XHelperDesktopBridge = {
   searchPartition: input => ipcRenderer.invoke('xh:searchPartition', input),
+  getBookmarkLiveInsights: input => ipcRenderer.invoke('xh:getBookmarkLiveInsights', input),
+  listRecallPartitions: () => ipcRenderer.invoke('xh:listRecallPartitions'),
+  runRecall: (request: RecallRequest) => ipcRenderer.invoke('xh:runRecall', request),
+  grantRecallManagement: (partitionId: string) =>
+    ipcRenderer.invoke('xh:grantRecallManagement', partitionId),
+  requestRecallNotificationPermission: () =>
+    ipcRenderer.invoke('xh:requestRecallNotificationPermission'),
+  clearRecallNotice: () => ipcRenderer.invoke('xh:clearRecallNotice'),
   getBootstrapState: () => ipcRenderer.invoke('xh:getBootstrapState'),
   selectPartition: (partitionId: string | null) =>
     ipcRenderer.invoke('xh:selectPartition', partitionId),
@@ -20,8 +32,9 @@ const bridge: XHelperDesktopBridge = {
   pinReferenceCard: (row: SearchResultRow) => ipcRenderer.invoke('xh:pinReferenceCard', row),
   saveReferenceCard: input => ipcRenderer.invoke('xh:saveReferenceCard', input),
   closeReferenceCard: (cardId: string) => ipcRenderer.invoke('xh:closeReferenceCard', cardId),
+  deleteBookmark: params => ipcRenderer.invoke('xh:deleteBookmark', params),
   updateBookmarkStatus: params => ipcRenderer.invoke('xh:updateBookmarkStatus', params),
-  openWorkbenchSection: (section: 'library' | 'settings') =>
+  openWorkbenchSection: (section: DesktopWorkbenchSection) =>
     ipcRenderer.invoke('xh:openWorkbenchSection', section),
   reportPaletteInputFocused: payload =>
     ipcRenderer.invoke('xh:reportPaletteInputFocused', payload),

@@ -4,6 +4,7 @@ const projects = [
   "packages/contracts/tsconfig.json",
   "packages/domain/tsconfig.json",
   "packages/data-service/tsconfig.json",
+  "packages/ui/tsconfig.json",
   "apps/desktop/tsconfig.main.json",
   "apps/desktop/tsconfig.preload.json",
   "apps/desktop/tsconfig.host.json",

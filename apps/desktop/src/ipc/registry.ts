@@ -1,11 +1,51 @@
 import type {
   PartitionSearchOutput,
+  SourceEpochSnapshot,
   PartitionSummary,
+  RecallPartition,
+  RecallReply,
+  RecallRequest,
   SearchBookmarkFilter,
   SearchResultRow,
   SearchScope,
   SyntheticKnowledgeRecord,
 } from '@xh/contracts';
+import type { InsightsFixed30DayBookmarkSummary } from '@xh/domain';
+
+export type DesktopWorkbenchSection = 'library' | 'settings' | 'recall';
+
+export interface DesktopInsightsQueryInput {
+  readonly partitionId: string;
+  readonly querySeq: number;
+}
+
+export type DesktopBookmarkLiveInsightsErrorCode =
+  | 'PARTITION_REQUIRED'
+  | 'INVALID_PARTITION'
+  | 'STALE_CONTEXT'
+  | 'UNMIGRATED_PARTITION'
+  | 'MIGRATION_FROZEN'
+  | 'EPOCH_MISMATCH'
+  | 'CORE_UNAVAILABLE'
+  | 'INVALID_TIME_ZONE'
+  | 'INSIGHTS_ERROR';
+
+export type DesktopBookmarkLiveInsightsOutput =
+  | {
+      readonly ok: true;
+      readonly partitionId: string;
+      readonly querySeq: number;
+      readonly authorityEpoch: number;
+      readonly partitionRevision: number;
+      readonly summary: InsightsFixed30DayBookmarkSummary;
+    }
+  | {
+      readonly ok: false;
+      readonly partitionId: string;
+      readonly querySeq: number;
+      readonly code: DesktopBookmarkLiveInsightsErrorCode;
+      readonly error: string;
+    };
 
 export type WakeupTriggerSource =
   | 'global_shortcut'
@@ -90,7 +130,10 @@ export interface DesktopBootstrapState {
   /** Strictly populated ONLY for PaletteWindow itself. */
   paletteSession: PaletteWindowSessionState | null;
   navigationSeq: number;
-  activeWorkbenchSection: 'library' | 'settings';
+  activeWorkbenchSection: DesktopWorkbenchSection;
+  recallInvalidationSeq?: number;
+  /** Strictly populated ONLY for WorkbenchWindow itself; ALWAYS null for Palette/Reference windows. */
+  recallNotice?: string | null;
   wakeupNonce: number;
   clockNowMs?: number;
   metrics: DesktopRuntimeMetrics;
@@ -109,6 +152,20 @@ export interface PaletteFocusReceiptResult {
   reason?: string;
 }
 
+export type DesktopSearchOutput = PartitionSearchOutput & { sourceEpochSnapshot?: SourceEpochSnapshot };
+
+export interface DesktopBookmarkTarget {
+  partitionId: string;
+  postId: string;
+  saveId: string;
+  authorityEpoch: number;
+  expectedStatus: 'unread' | 'read' | 'archived';
+}
+
+export interface DesktopBookmarkChange extends DesktopBookmarkTarget {
+  status: DesktopBookmarkTarget['expectedStatus'];
+}
+
 export interface XHelperDesktopBridge {
   searchPartition: (input: {
     partitionId: string;
@@ -116,7 +173,15 @@ export interface XHelperDesktopBridge {
     querySeq: number;
     scope?: SearchScope;
     bookmarkFilter?: SearchBookmarkFilter;
-  }) => Promise<PartitionSearchOutput>;
+  }) => Promise<DesktopSearchOutput>;
+  getBookmarkLiveInsights: (
+    input: DesktopInsightsQueryInput,
+  ) => Promise<DesktopBookmarkLiveInsightsOutput>;
+  listRecallPartitions: () => Promise<RecallPartition[]>;
+  runRecall: (request: RecallRequest) => Promise<RecallReply>;
+  grantRecallManagement: (partitionId: string) => Promise<boolean>;
+  requestRecallNotificationPermission: () => Promise<boolean>;
+  clearRecallNotice: () => Promise<DesktopBootstrapState>;
   getBootstrapState: () => Promise<DesktopBootstrapState>;
   selectPartition: (partitionId: string | null) => Promise<DesktopBootstrapState>;
   setTheme: (theme: 'light' | 'dark') => Promise<DesktopBootstrapState>;
@@ -130,21 +195,19 @@ export interface XHelperDesktopBridge {
   saveReferenceCard: (input: {
     cardId: string;
     confirmCrossPartition?: boolean;
+    restoreToken?: string;
   }) => Promise<{
     ok: boolean;
     requiresConfirm?: boolean;
+    restoreToken?: string;
     savedHandle?: string;
     error?: string;
     state: DesktopBootstrapState;
   }>;
   closeReferenceCard: (cardId: string) => Promise<DesktopBootstrapState>;
-  updateBookmarkStatus: (params: {
-    partitionId: string;
-    postId: string;
-    saveId?: string;
-    status: 'unread' | 'read' | 'archived';
-  }) => Promise<{ ok: boolean; error?: string; state: DesktopBootstrapState }>;
-  openWorkbenchSection: (section: 'library' | 'settings') => Promise<void>;
+  deleteBookmark: (params: DesktopBookmarkTarget) => Promise<{ ok: boolean; error?: string }>;
+  updateBookmarkStatus: (params: DesktopBookmarkChange) => Promise<{ ok: boolean; error?: string; state: DesktopBootstrapState }>;
+  openWorkbenchSection: (section: DesktopWorkbenchSection) => Promise<void>;
   reportPaletteInputFocused: (payload: {
     wakeupNonce: number;
     paletteInstanceId: number;
@@ -159,6 +222,7 @@ export interface ReferenceCardData {
   cardId: string;
   sourcePartitionId: string;
   sourceDisplayHandle: string;
+  originPairingId?: string;
   row: SearchResultRow;
 }
 

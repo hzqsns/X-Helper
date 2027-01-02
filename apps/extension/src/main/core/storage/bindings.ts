@@ -6,6 +6,15 @@ export interface Binding {
   token: AuthRequestToken;
   migration?: { id: string; reverse: boolean };
   pendingMutation?: string;
+  // Committed before dispatch. Never persist an archive batch or post text here.
+  pendingRecall?: {
+    pairingId: string;
+    authorityEpoch: number;
+    mutationId: string;
+    op: 'update' | 'import';
+    requiresImport: boolean;
+    requestDigest: string;
+  };
   media?: {
     id: string; reverse: boolean; total: number; index: number; parts?: number;
     queue: Job[];

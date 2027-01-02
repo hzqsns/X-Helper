@@ -1,5 +1,6 @@
 import { bridge } from '../runtime/bridge';
-import { useEffect, useRef, useState } from 'react';
+import { createDesktopRecallPort } from '../runtime/recall-port';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import '../shared/ui02.css';
 import { QuickPaletteView } from '../pages/palette/PalettePage';
 import { ReferenceCardView } from '../pages/reference-card/ReferenceCardView';
@@ -28,6 +29,13 @@ export function DesktopRoot() {
   const stateRef = useRef<DesktopBootstrapState | null>(null);
   const reportedKeysRef = useRef<Set<string>>(new Set());
   const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const recallPort = useMemo(
+    () =>
+      windowRole === 'workbench' && typeof bridge?.listRecallPartitions === 'function'
+        ? createDesktopRecallPort(bridge)
+        : undefined,
+    [],
+  );
 
   stateRef.current = state;
 
@@ -108,18 +116,11 @@ export function DesktopRoot() {
           pinToReferenceWindow: async row => {
             await bridge.pinReferenceCard(row);
           },
-          updateBookmarkStatus: async (row, status) => {
-            const res = await bridge.updateBookmarkStatus({
-              partitionId: row.partitionId,
-              postId: row.postId,
-              saveId: row.saveId,
-              status,
-            });
-            setState(res.state);
-            if (!res.ok) throw new Error(res.error);
-          },
+          updateBookmarkStatus: bridge.updateBookmarkStatus,
           openWorkbenchSection: async sec => {
-            await bridge.openWorkbenchSection(sec === 'settings' ? 'settings' : 'library');
+            await bridge.openWorkbenchSection(
+              sec === 'settings' ? 'settings' : sec === 'recall' ? 'recall' : 'library',
+            );
           },
           dismissAndRestoreFocus: reason => bridge.dismissPalette(reason),
         }}
@@ -133,10 +134,11 @@ export function DesktopRoot() {
         key={state.activeReferenceCard?.cardId ?? 'empty'}
         theme={state.prefs.theme}
         card={state.activeReferenceCard}
+        revision={state.revision}
         currentDesktopPartitionId={state.selectedPartitionId}
         onCopyText={text => bridge.copyText(text)}
-        onSaveCard={async (cardId, confirmCrossPartition) => {
-          const res = await bridge.saveReferenceCard({ cardId, confirmCrossPartition });
+        onSaveCard={async (cardId, confirmCrossPartition, restoreToken) => {
+          const res = await bridge.saveReferenceCard({ cardId, confirmCrossPartition, restoreToken });
           setState(prev => (prev?.activeReferenceCard?.cardId === cardId ? res.state : prev));
           return res;
         }}
@@ -156,6 +158,16 @@ export function DesktopRoot() {
       records={state.records}
       revision={state.revision}
       search={state.storageStatus === 'ready' ? bridge.searchPartition : undefined}
+      queryInsights={state.storageStatus === 'ready' ? bridge.getBookmarkLiveInsights : undefined}
+      recallPort={recallPort}
+      recallInvalidationSeq={state.recallInvalidationSeq}
+      recallNotice={state.recallNotice}
+      onDismissRecallNotice={async () => {
+        if (typeof bridge.clearRecallNotice === 'function') {
+          const next = await bridge.clearRecallNotice();
+          setState(next);
+        }
+      }}
       selectedPartitionId={state.selectedPartitionId}
       storageStatus={state.storageStatus}
       nowMs={state.clockNowMs}
@@ -189,16 +201,8 @@ export function DesktopRoot() {
       }}
       onCopyText={text => bridge.copyText(text)}
       onOpenExternal={url => bridge.openExternalHttps(url)}
-      onUpdateBookmarkStatus={async (row, status) => {
-        const res = await bridge.updateBookmarkStatus({
-          partitionId: row.partitionId,
-          postId: row.postId,
-          saveId: row.saveId,
-          status,
-        });
-        setState(res.state);
-        if (!res.ok) throw new Error(res.error);
-      }}
+      onUpdateBookmarkStatus={bridge.updateBookmarkStatus}
+      onDeleteBookmark={bridge.deleteBookmark}
     />
   );
 }

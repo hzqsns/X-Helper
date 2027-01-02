@@ -1,3 +1,4 @@
+import { isValidRecallAccountId } from '@xh/contracts';
 import type { BookmarkUpsertInput } from '@xh/contracts';
 
 async function verifyViewerOnTab(tabId: number, viewer: string): Promise<boolean> {
@@ -47,4 +48,21 @@ export async function activePost(viewer: string, sourceTabId?: number, expectedP
   if (initial.postId !== current?.postId || initial.authorHandle !== current.authorHandle) throw Error('STALE_CONTEXT');
   if (expectedPostId !== undefined && current.postId !== expectedPostId) throw Error('STALE_CONTEXT');
   return current;
+}
+
+// Never cache the
+// answer across saves, workbench commands or service worker lifetimes.
+export async function verifiedInsightsAccountId(viewer: string, tabId: number): Promise<string | null> {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    // Chrome may withhold tab.url without the tabs permission. In that case
+    // the top-frame content script verifies its own origin before responding.
+    if ((tab.url && new URL(tab.url).origin !== 'https://x.com') || tab.pendingUrl) return null;
+    const accountId: unknown = await chrome.tabs.sendMessage(
+      tabId, { type: 'insights.verifyOwner', viewer }, { frameId: 0 },
+    );
+    return typeof accountId === 'string' && isValidRecallAccountId(accountId) ? accountId : null;
+  } catch {
+    return null;
+  }
 }

@@ -10,7 +10,7 @@ const nodeEnv = isDevBuild ? 'development' : 'production';
 const testing = process.argv.includes('--test');
 const dist = resolve(testing ? 'test-results/desktop' : 'apps/desktop/dist');
 const productionGuards = Object.fromEntries([
-  'TEST_MODE', 'TEST_APPROVE_PAIRING', 'TEST_NOW_MS', 'DEMO', 'USER_DATA_DIR',
+  'TEST_MODE', 'TEST_APPROVE_PAIRING', 'TEST_NOW_MS', 'TEST_TZ', 'DEMO', 'USER_DATA_DIR',
   'DISABLE_LOCAL_CORE', 'SIMULATE_OCCUPIED_SHORTCUT', 'DISABLE_BLUR_DISMISS', 'PALETTE_IDLE_DESTROY_MS',
 ].map(key => ['process.env.XHELPER_' + key, 'undefined']));
 await mkdir(dist, { recursive: true });
