@@ -254,6 +254,37 @@ describe('T-B2-01a/b/c: Local Core, Thin Native Host, 60s Idle Port & Symmetric 
     rpc.disconnectNow();
   });
 
+  test('requires both read and migration grants before claiming a reverse session and stops on revocation', async () => {
+    const partitionId = 'part_reverse_access';
+    const { rpc, router, svc } = await connected(partitionId);
+    try {
+      expect(await router.migratePartitionToSharedCore({ partitionId, migrationId: 'access_forward' }))
+        .toMatchObject({ ok: true });
+      const session = { partitionId, migrationId: 'access_reverse' };
+      const pair = async (capabilities: ('read_search' | 'import_delete')[]) => {
+        const result = await router.pairWithSharedCore({ requestedPartitionId: partitionId, incomingHandle: 'mori',
+          profileLabel: 'Transfer test', capabilities });
+        if (!result.ok) throw Error(result.error);
+        return result.token;
+      };
+      for (const single of [await pair(['import_delete']), await pair(['read_search'])]) {
+        expect(await rpc.invokeRaw('core.reverseMigrateFreezeAndExport', session, single))
+          .toMatchObject({ ok: false, code: 'FORBIDDEN' });
+        expect(await svc.migrationStatus(single, session.migrationId)).toBeNull();
+        expect(await svc.getAuthorityState(partitionId)).toMatchObject({ migrationPhase: 'IDLE' });
+      }
+      const owner = await pair(['read_search', 'import_delete']);
+      expect(await rpc.invokeRaw('core.reverseMigrateFreezeAndExport', session, owner)).toMatchObject({ ok: true });
+      const read = () => rpc.invokeRaw('core.reverseMigrateBatch', { ...session, index: 0 }, owner);
+      expect(await read()).toMatchObject({ ok: true });
+      expect(await svc.revokePairing(owner.pairingId)).toMatchObject({ ok: true });
+      expect(await read()).toMatchObject({ ok: false, code: 'UNPAIRED' });
+      expect(await svc.getAuthorityState(partitionId)).toMatchObject({ migrationPhase: 'IDLE', mode: 'SHARED_SQLITE' });
+    } finally {
+      rpc.disconnectNow();
+    }
+  });
+
   test('requires import_delete to delete a shared bookmark even for an authorized writer', async () => {
     const partitionId = 'part_delete_permission';
     const { rpc, router, token, svc } = await connected(partitionId);

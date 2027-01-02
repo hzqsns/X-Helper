@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type Batch, type RecallContext } from '@xh/contracts';
 import { SqliteCoreEngine } from '../../../engine/database';
 
@@ -69,6 +69,61 @@ describe('SQLite transfer repository per-chunk recall sub-scope and session owne
       }
       rmSync(item.dir, { recursive: true, force: true });
     }
+  });
+
+  it('rechecks live read and migration capabilities even on legacy reverse sessions and committed media', () => {
+    const ctx = makeEngine();
+    active.push(ctx);
+    const { engine } = ctx;
+    const partitionId = 'part_media_export';
+    const session = { partitionId, migrationId: 'rev_media' };
+    const pair = engine.pairProfile({
+      requestedPartitionId: partitionId, incomingHandle: '@mori', profileLabel: 'Mori',
+      capabilities: ['import_delete'],
+    });
+    if (!pair.ok) throw Error(pair.error);
+    const { pairingId } = pair.grant;
+    const grant = (...caps: string[]) => engine.db.prepare(
+      'UPDATE pairings SET capabilities_json=? WHERE pairing_id=?',
+    ).run(JSON.stringify(caps), pairingId);
+    engine.db.prepare("UPDATE authority_ledger SET mode='SHARED_SQLITE', authority_epoch=2 WHERE partition_id=?")
+      .run(partitionId);
+    seedLargeBookmarkSet(engine, partitionId, 2, Date.now(), 1);
+    const postId = '700000';
+    const saveId = engine.getBookmark(partitionId, postId)!.saveId;
+    const data = Buffer.from('synthetic image').toString('base64');
+    const asset = engine.storeMediaAsset({
+      partitionId, authorityEpoch: 2, postId, saveId, bytesBase64: data, ext: 'png', tier: 'full',
+    });
+    if (!asset.ok) throw Error(asset.error);
+    expect(engine.claimMigration(partitionId, session.migrationId, pairingId, 'reverse', true)).toBe(true);
+    const request = { ...session, pairingId, index: 0, data, digest: asset.sha256, sha256: asset.sha256, total: 1 };
+    // An import-only legacy client can still finish its forward upload.
+    expect(engine.claimMigration(partitionId, 'forward_media', pairingId, 'forward', true)).toBe(true);
+    engine.db.prepare('UPDATE migration_sessions SET epoch=2 WHERE partition_id=? AND migration_id=?')
+      .run(partitionId, 'forward_media');
+    expect(engine.mediaBatch(pairingId, { ...request, migrationId: 'forward_media', postId, saveId, ext: 'png' }))
+      .toMatchObject({ ok: true, ready: true });
+    const denied = { ok: false, code: 'FORBIDDEN' };
+    expect(engine.transfer('core.reverseMigrateFreezeAndExport', request)).toMatchObject(denied);
+    grant('read_search', 'import_delete');
+    expect(engine.transfer('core.reverseMigrateFreezeAndExport', request)).toMatchObject({ ok: true });
+    for (const single of ['import_delete', 'read_search']) {
+      grant(single);
+      expect(engine.transfer('core.reverseMigrateBatch', request)).toMatchObject(denied);
+    }
+    grant('read_search', 'import_delete');
+    expect(engine.transfer('core.reverseMigrateBatch', request)).toMatchObject({ ok: true });
+    expect(engine.commitReverseMigration(partitionId, session.migrationId)).toMatchObject({ ok: true });
+    const media = () => engine.mediaBatch(pairingId, { ...request, postId, saveId, ext: 'png' });
+    for (const single of ['import_delete', 'read_search']) {
+      grant(single);
+      expect(media()).toMatchObject(denied);
+    }
+    grant('read_search', 'import_delete');
+    expect(media()).toMatchObject({ ok: true, data });
+    engine.revokePairing(pairingId);
+    expect(media()).toMatchObject(denied);
   });
 
   it('rejects continuing reverseMigrateBatch after recall sub-scope revocation or foreign pairing hijack, while never falsely rejecting ordinary non-recall migrations', () => {
@@ -187,6 +242,18 @@ describe('SQLite transfer repository per-chunk recall sub-scope and session owne
       pairingId: ownerPair.grant.pairingId,
     } as unknown as Batch & { pairingId: string });
     expect(chunk1AfterRevoke).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+    // A changed live ledger must never lower the frozen export's scope, including after restart.
+    const replay = (reader: SqliteCoreEngine) => {
+      const request = {
+        partitionId: 'part_01mori', migrationId: 'rev_recall_multi', pairingId: ownerPair.grant.pairingId,
+        index: 1, total: 1, data: '', digest: '', sha256: '',
+      };
+      for (const op of ['core.reverseMigrateFreezeAndExport', 'core.reverseMigrateBatch']) {
+        expect(reader.transfer(op, request)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+      }
+    };
+    engine.db.prepare('UPDATE authority_ledger SET recall_json=NULL WHERE partition_id=?').run('part_01mori');
+    replay(engine);
 
     // --- 2. Ordinary non-recall partition (`hasRecallState === false`, multi-chunk > 256 KiB) ---
     const legacyPlainPair = engine.pairProfile({
@@ -235,20 +302,39 @@ describe('SQLite transfer repository per-chunk recall sub-scope and session owne
     const plainTotal = Number(plainFreeze.total);
     expect(plainTotal).toBeGreaterThanOrEqual(2);
 
-    for (let index = 0; index < plainTotal; index += 1) {
-      const partRes = engine.transfer('core.reverseMigrateBatch', {
-        partitionId: 'part_02alice',
-        migrationId: 'rev_plain_multi',
-        index,
-        pairingId: legacyPlainPair.grant.pairingId,
-        canManageRecall: false,
-        callerStableAccountId: 'acct_alice_202',
-      } as unknown as Batch & {
-        pairingId: string;
-        canManageRecall: boolean;
-        callerStableAccountId: string;
-      });
-      expect(partRes.ok).toBe(true);
-    }
+    const readAll = (reader: SqliteCoreEngine) => {
+      const parse = vi.spyOn(JSON, 'parse');
+      try {
+        for (let index = 0; index < plainTotal; index += 1) {
+          const partRes = reader.transfer('core.reverseMigrateBatch', {
+            partitionId: 'part_02alice', migrationId: 'rev_plain_multi', index,
+            pairingId: legacyPlainPair.grant.pairingId, canManageRecall: false,
+            callerStableAccountId: 'acct_alice_202', total: plainTotal, data: '', digest: '', sha256: '',
+          });
+          expect(partRes.ok).toBe(true);
+        }
+        return parse.mock.calls.filter(([text]) => text.includes('"migrationId":"rev_plain_multi"')).length;
+      } finally {
+        parse.mockRestore();
+      }
+    };
+    expect(readAll(engine)).toBe(0);
+    engine.close();
+    ctx.engine = new SqliteCoreEngine({ dbPath: join(ctx.dir, 'core.sqlite'), mediaDir: join(ctx.dir, 'media') });
+    expect(readAll(ctx.engine)).toBe(1);
+    expect(readAll(ctx.engine)).toBe(0);
+    replay(ctx.engine);
+
+    // Never return bytes for a damaged part, either cached or recovered from disk.
+    const corrupt = (reader: SqliteCoreEngine) => reader.transfer('core.reverseMigrateBatch', {
+      partitionId: 'part_02alice', migrationId: 'rev_plain_multi', pairingId: legacyPlainPair.grant.pairingId,
+      index: 0, total: plainTotal, data: '', digest: '', sha256: '',
+    });
+    ctx.engine.db.prepare('UPDATE transfer_parts SET content=? WHERE partition_id=? AND part=0')
+      .run(Buffer.from('corrupted'), 'part_02alice');
+    expect(corrupt(ctx.engine)).toMatchObject({ ok: false, code: 'INVALID_INPUT' });
+    ctx.engine.close();
+    ctx.engine = new SqliteCoreEngine({ dbPath: join(ctx.dir, 'core.sqlite'), mediaDir: join(ctx.dir, 'media') });
+    expect(corrupt(ctx.engine)).toMatchObject({ ok: false, code: 'INVALID_INPUT' });
   });
 });

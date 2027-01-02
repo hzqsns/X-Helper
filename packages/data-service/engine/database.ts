@@ -1,4 +1,4 @@
-import { transfer } from './repositories/transfer';
+import { transfer, type ReverseSnapshot } from './repositories/transfer';
 // Dedicated single-writer SQLite worker (`worker_threads` + built-in `node:sqlite` DatabaseSync).
 // Runs identically inside Electron 45.7.0 Main's embedded Node 24.23.0 (SQLite 3.54.1, zero RunAsNode dependency)
 // and CLI Node 22.22+ for Vitest integration tests.
@@ -59,6 +59,7 @@ export class SqliteCoreEngine {
   readonly db: DatabaseSync;
   readonly mediaDir: string;
   readonly sqliteVersion: string;
+  readonly reverseSnapshots = new Map<string, ReverseSnapshot>();
 
   constructor(config: WorkerInitConfig) {
     mkdirSync(dirname(config.dbPath), { recursive: true, mode: 0o700 });
@@ -229,6 +230,7 @@ export class SqliteCoreEngine {
       const session = this.db.prepare('SELECT direction FROM migration_sessions WHERE partition_id=? AND migration_id=? AND epoch IS NULL')
         .get(partitionId, migrationId);
       if (!session) return false;
+      if (this.reverseSnapshots.get(partitionId)?.migrationId === migrationId) this.reverseSnapshots.delete(partitionId);
       this.db.prepare('DELETE FROM transfer_parts WHERE partition_id=? AND migration_id=?').run(partitionId, migrationId);
       this.db.prepare('DELETE FROM migration_staging WHERE partition_id=? AND migration_id=?').run(partitionId, migrationId);
       this.db.prepare(`UPDATE authority_ledger SET active_migration_id=NULL,migration_phase='IDLE'

@@ -366,6 +366,10 @@ export async function dispatchSocketRpc(
         }
         const callerStableAccountId = authCheck.grant.stableAccountId;
         const reverse = req.op.startsWith('core.reverse');
+        // A legacy session must still be abortable after losing read access.
+        if (reverse && req.op !== 'core.reverseMigrateAbort' && !authCheck.grant.capabilities.includes('read_search')) {
+          return { reqId, ok: false, code: 'FORBIDDEN', error: '回迁导出需要读取和迁移权限' };
+        }
         const isCreateSessionOp =
           req.op === 'core.migrateBatch' || req.op === 'core.reverseMigrateFreezeAndExport';
         if (

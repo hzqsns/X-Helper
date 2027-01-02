@@ -668,6 +668,7 @@ export function freezeAndExportForReverseMigration(this: SqliteCoreEngine, input
 export function abortReverseMigration(this: SqliteCoreEngine, partitionId: string, migrationId: string, nowMs = Date.now()) {
   return this.inTransaction(() => {
     this.db.prepare('DELETE FROM transfer_parts WHERE partition_id=? AND migration_id=?').run(partitionId, migrationId);
+    if (this.reverseSnapshots.get(partitionId)?.migrationId === migrationId) this.reverseSnapshots.delete(partitionId);
     const ledger = this.getAuthorityState(partitionId);
     if (!ledger) {
       return { ok: false as const, code: 'INVALID_PARTITION' as const, error: '分区不存在' };
@@ -745,6 +746,7 @@ export function commitReverseMigration(
     this.db.prepare('UPDATE migration_sessions SET epoch=? WHERE partition_id=? AND migration_id=?')
       .run(nextEpoch, partitionId, migrationId);
     this.db.prepare('DELETE FROM transfer_parts WHERE partition_id=? AND migration_id=?').run(partitionId, migrationId);
+    if (this.reverseSnapshots.get(partitionId)?.migrationId === migrationId) this.reverseSnapshots.delete(partitionId);
     return { ok: true as const, ledger: this.getAuthorityState(partitionId)! };
   });
 }
