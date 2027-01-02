@@ -228,6 +228,33 @@ describe('F05 Recall domain command service (summary/list/hidden/detail/month/up
     expect(mergeRecallRecord(verifiedShortPassive, poisonedLegacy).text).toBe('真实网页本人短节选');
   });
 
+  it('acknowledges unchanged eligible posts once per fresh batch without persisting acceptance counts', () => {
+    const existing = makeStoredPost({ postId: '901', publishedDate: '2025-12-31', source: 'web_passive' });
+    const next = { ...existing, postId: '902' };
+    const rejected = { ...existing, postId: '903', isRepost: true };
+    const context = makeContext();
+    const request: RecallRequest = {
+      partitionId: PART_A, authorityEpoch: 2, querySeq: 1, op: 'import',
+      mutationId: 'mut_passive_seed', posts: [existing],
+    };
+    const first = runRecallCommand({ request, ledger: makeLedger(), posts: [], context });
+    expect(first.reply).toMatchObject({ ok: true, imported: 1, accepted: 1 });
+    expect(first.state?.receipts[0]).not.toHaveProperty('accepted');
+
+    // A worker restart or a lost response can send the same record alongside new posts.
+    const second = runRecallCommand({
+      request: { ...request, mutationId: 'mut_passive_retry', posts: [existing, existing, next, rejected] },
+      ledger: makeLedger({ recall: first.state }), posts: first.upserts ?? [], context,
+    });
+    expect(second.reply).toMatchObject({ ok: true, imported: 1, accepted: 2 });
+    expect(second.upserts?.map(post => post.postId)).toEqual(['902']);
+    const replay = runRecallCommand({
+      request, ledger: makeLedger({ recall: first.state }), posts: first.upserts ?? [], context,
+    });
+    expect(replay.reply).toMatchObject({ ok: true, imported: 1 });
+    expect(replay.reply).not.toHaveProperty('accepted');
+  });
+
   it('imports official X archive batches directly into runRecallCommand, preserves web_passive increments, prevents excerpt downgrade, resolves cross-batch threads, and honors passiveEnabled switch (AC-F05-01, 06, 07, 09)', () => {
     const existingPassiveNew = makeStoredPost({
       postId: '9001',
@@ -346,7 +373,7 @@ describe('F05 Recall domain command service (summary/list/hidden/detail/month/up
       posts: [...storeMap.values()],
       context: makeContext(),
     });
-    expect(expectOk(passiveShortAttempt.reply).imported).toBe(0);
+    expect(passiveShortAttempt.reply).toMatchObject({ ok: true, imported: 0, accepted: 1 });
     expect(storeMap.get('101')?.text).toContain('档案完整长文 101');
     expect(storeMap.get('101')?.isExcerpt).toBe(false);
     expect(storeMap.get('101')?.source).toBe('official_archive');

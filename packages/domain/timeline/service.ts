@@ -210,6 +210,11 @@ function parseReceiptTarget(
   return { isHashed: false, raw: rawTarget };
 }
 
+// Match retries without retaining the command body in an extension checkpoint.
+export function recallMutationDigest(request: RecallCommandInput['request']): string {
+  return request.op === 'import' ? computeImportRequestDigest(request) : computeUpdateRequestDigest(request);
+}
+
 function computeUpdateRequestDigest(request: RecallCommandInput['request']): string {
   return recallSha256Hex(
     JSON.stringify({
@@ -2538,9 +2543,13 @@ function runRecallImport(
   });
 
   const upserts: StoredTimelineRecord[] = [];
+  let accepted = 0;
   for (const [postId] of normalizedIncomingById) {
     const kind = confirmedKinds.get(postId);
     if (!kind) continue;
+    // The authority can acknowledge a previously delivered post without changing
+    // its saved content, revision or the number of actual writes.
+    accepted++;
     const mergedRec = combinedMergedRecords.get(postId)!;
     const candidateFinal: StoredTimelineRecord = {
       ...mergedRec,
@@ -2593,6 +2602,7 @@ function runRecallImport(
     reply: {
       ...reply,
       imported: upserts.length,
+      ...(hasPassivePosts ? { accepted } : {}),
     },
     ...(hasDataChange || hasNewReceipt ? { state: nextState } : {}),
     ...(upserts.length > 0 ? { upserts } : {}),

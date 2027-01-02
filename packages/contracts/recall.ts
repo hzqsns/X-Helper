@@ -144,7 +144,10 @@ export interface RecallReplySuccess {
   nextCursor?: string | null;
   hiddenDates?: RecallHiddenDateEntry[];
   emptyReason?: string;
+  /** Distinct posts inserted or changed, retained on the mutation receipt. */
   imported?: number;
+  /** Eligible distinct posts, including unchanged ones. Fresh passive imports only, never persisted. */
+  accepted?: number;
   superseded?: boolean;
   plan?: RecallPlan;
   notifyToken?: string;

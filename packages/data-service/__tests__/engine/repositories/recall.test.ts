@@ -232,7 +232,7 @@ describe('SQLite recall repository: multi-account isolation, anti-spoofing, inde
       },
       makeContext(),
     );
-    expect(passiveRes.ok).toBe(true);
+    expect(passiveRes).toMatchObject({ ok: true, imported: 0, accepted: 1 });
 
     // Partition B imports same post ID `p23` under Alice's account
     const importB = engine.recall(
