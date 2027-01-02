@@ -851,7 +851,15 @@ describe('startDesktop production composition entry (F05 recall wiring)', () => 
 
     try {
       const { startDesktop } = await import('../../composition/container');
-      startDesktop();
+      // The container captures isMac synchronously, independently of the mocked adapter.
+      // Exercise the macOS ready event on Linux CI without changing the rest of the test process.
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, 'platform', { value: 'darwin' });
+      try {
+        startDesktop();
+      } finally {
+        Object.defineProperty(process, 'platform', { value: originalPlatform });
+      }
       // Cold-launch notification token that has no active mapping expires fail-closed on startup
       appEvents.emit('ready', {}, {
         identifier: 'stale_cold_launch_token_1',
