@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { closeSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
-import { CHUNK_BYTES, validBatch, type Batch } from '@xh/contracts';
+import { CHUNK_BYTES, hasRecallState, validBatch, type Batch } from '@xh/contracts';
+import { hasRecallManagementGrant } from '@xh/domain/migration';
 import type { SqliteCoreEngine } from '../database';
 import { validExt } from './assets';
 
@@ -13,7 +14,14 @@ export function mediaBatch(this: SqliteCoreEngine, pairingId: string,
   const { partitionId: id, migrationId: mid, postId, saveId, sha256, index } = p;
   const session = this.migrationStatus(id, mid, pairingId);
   const ledger = this.getAuthorityState(id);
-  if (!session?.epoch || ledger?.authorityEpoch !== session.epoch || ledger.migrationPhase !== 'IDLE' ||
+  // Direction comes from the committed session, never the caller's payload.
+  const grant = this.listPairings().find(g => g.pairingId === pairingId && g.partitionId === id);
+  if (!session || !grant || grant.revokedAtMs !== null || !grant.capabilities.includes('import_delete') ||
+      (session.direction === 'reverse' && (!grant.capabilities.includes('read_search') ||
+        (hasRecallState(ledger?.recall) && !hasRecallManagementGrant(grant))))) {
+    return { ok: false as const, code: 'FORBIDDEN' as const, error: '迁移会话归属不匹配或媒体访问权限不足' };
+  }
+  if (!session.epoch || ledger?.authorityEpoch !== session.epoch || ledger.migrationPhase !== 'IDLE' ||
       !/^[a-f0-9]{64}$/.test(sha256) || !Number.isSafeInteger(index) || index < 0) return invalid;
   const bm = this.getBookmark(id, postId);
   if (!bm || bm.saveId !== saveId || !bm.mediaSha256s.includes(sha256)) {

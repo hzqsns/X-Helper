@@ -1,0 +1,158 @@
+/* Keep the toolbar panel independent of the full-page workbench. */
+.xh-ext-popup .xh-popup-head {
+  height: 50px;
+}
+
+.xh-ext-popup .xh-popup-brand strong {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+.xh-ext-popup .xh-popup-hero-top {
+  cursor: pointer;
+}
+
+.xh-ext-popup .xh-popup-hero-top:has(:disabled),
+.xh-ext-popup .xh-ext-switch:disabled {
+  cursor: not-allowed;
+}
+
+.xh-ext-popup .xh-popup-hero-title {
+  font-size: 16px;
+}
+
+.xh-ext-popup .xh-popup-hero-sub {
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.xh-ext-popup .xh-popup-context {
+  padding-block: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.xh-ext-popup .xh-popup-context .xh-ext-btn {
+  height: 28px;
+  gap: 5px;
+  flex: none;
+}
+
+.xh-ext-popup .xh-popup-actions {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.xh-ext-popup .xh-popup-post {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.xh-ext-popup .xh-popup-post-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.xh-ext-popup .xh-popup-author {
+  color: var(--xh-text-primary);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.xh-ext-popup .xh-popup-restore {
+  margin: 0;
+  line-height: 1.65;
+}
+
+.xh-ext-popup .xh-popup-choices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.xh-ext-popup .xh-popup-nav {
+  padding: 5px 6px;
+  gap: 0;
+}
+
+.xh-ext-popup .xh-popup-row {
+  height: 40px;
+  padding-inline: 8px;
+  font-size: 14px;
+}
+
+.xh-ext-popup .xh-popup-row-left {
+  gap: 10px;
+}
+
+.xh-ext-popup .xh-popup-row-right {
+  gap: 9px;
+}
+
+.xh-ext-popup .xh-popup-row:focus-visible {
+  background: var(--xh-hover);
+  outline-offset: -2px;
+}
+
+.xh-ext-popup .xh-popup-row:is(:focus-visible, :enabled:hover) svg,
+.xh-ext-popup .xh-popup-saved,
+.xh-ext-popup .xh-popup-foot[data-tone="success"] .xh-popup-status {
+  color: var(--xh-accent);
+}
+
+.xh-ext-popup .xh-popup-saved {
+  border-color: var(--xh-accent-surface);
+  background: var(--xh-accent-surface);
+}
+
+.xh-ext-popup .xh-popup-status {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+.xh-ext-popup .xh-popup-status svg,
+.xh-ext-popup .xh-popup-foot .xh-ext-link-btn {
+  flex: none;
+}
+
+.xh-ext-popup .xh-popup-foot .xh-ext-link-btn {
+  margin-inline-end: -5px;
+}
+
+.xh-ext-popup .xh-popup-foot[data-tone="warning"] .xh-popup-status {
+  color: var(--xh-warn-text);
+}
+
+.xh-ext-popup .xh-popup-foot[data-tone="error"] .xh-popup-status {
+  color: var(--xh-danger-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xh-ext-popup :is(button, input),
+  .xh-ext-popup .xh-ext-switch::after {
+    transition: none;
+  }
+
+  .xh-ext-popup .xh-ext-btn:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .xh-ext-popup .xh-ext-switch {
+    appearance: auto;
+  }
+
+  .xh-ext-popup .xh-ext-switch::after {
+    content: none;
+  }
+}

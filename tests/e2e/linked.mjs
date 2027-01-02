@@ -1,10 +1,35 @@
 import { testMain } from '../fixtures/desktop-build.mjs';
 import { chromium, _electron as electron } from 'playwright-core';
-import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import assert from 'node:assert/strict';
 import { registerHost } from '../../scripts/native-host.mjs';
+
+const dt01UnsavedCanary = `dt01_unsaved_canary_${randomUUID()}`;
+const dt01HiddenCanary = `dt01_hidden_canary_${randomUUID()}`;
+const dt01CssNoneCanary = `dt01_css_none_${randomUUID()}`;
+const dt01CssVisCanary = `dt01_css_vis_${randomUUID()}`;
+const dt01CssOpCanary = `dt01_css_op_${randomUUID()}`;
+const dt01CssCvCanary = `dt01_css_cv_${randomUUID()}`;
+const dt01NestedArticleCanary = `dt01_nested_article_${randomUUID()}`;
+const dt01QuoteCanary = `dt01_quote_canary_${randomUUID()}`;
+
+async function collectFilesStrict(dir) {
+  const out = [];
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...(await collectFilesStrict(full)));
+    } else if (entry.isFile()) {
+      const bytes = await readFile(full);
+      out.push({ path: full, bytes });
+    }
+  }
+  return out;
+}
 
 const root = await mkdtemp(join(tmpdir(), 'xh-linked-'));
 const userData = join(root, 'desktop');
@@ -35,12 +60,63 @@ async function openChrome(withHost = true) {
     if (withHost) await registerHost(join(chromeDir, 'NativeMessagingHosts'), userData, id);
     if (withHost) await registerHost(join(home, '.config/google-chrome/NativeMessagingHosts'), userData, id);
     const page = context.pages()[0];
-    await page.route('**/*', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
-      <a data-testid="AppTabBar_Profile_Link" href="/alice">Alice</a>
-      <main data-testid="primaryColumn"><article data-testid="tweet">
-        <div data-testid="User-Name"><a href="/mori/status/1234"><time datetime="2026-12-26">1h</time></a></div>
-        <div data-testid="tweetText">Local bridge example repository</div>
-      </article></main>` }));
+    await page.route('**/*', route => {
+      if (route.request().url() === 'https://x.com/home') {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
+          <style>
+            .cls-none { display: none; }
+            .cls-vis { visibility: hidden; }
+            .cls-op { opacity: 0; }
+            .cls-cv { content-visibility: hidden; }
+          </style>
+          <a data-testid="AppTabBar_Profile_Link" href="/alice" data-user-id="10001">Alice</a>
+          <main data-testid="primaryColumn">
+            <nav role="tablist">
+              <button role="tab" aria-selected="true">为你推荐</button>
+              <button role="tab" aria-selected="false">正在关注</button>
+            </nav>
+            <div data-testid="cellInnerDiv">
+              <article data-testid="tweet" id="dt01-canary">
+                <div data-testid="User-Name"><span>林默</span><a href="/linmo_dev/status/77001">@linmo_dev <time datetime="2026-12-26T09:00:00Z">2h</time></a></div>
+                <div data-testid="tweetText">未保存即关即焚金丝雀 ${dt01UnsavedCanary}<span hidden> ${dt01HiddenCanary}</span><span class="cls-none"> ${dt01CssNoneCanary} <a href="https://example.com/cls-none">cls-none-link</a></span><span class="cls-vis"> ${dt01CssVisCanary} <a href="https://example.com/cls-vis">cls-vis-link</a></span><span class="cls-op"> ${dt01CssOpCanary} <a href="https://example.com/cls-op">cls-op-link</a></span><span class="cls-cv"> ${dt01CssCvCanary} <a href="https://example.com/cls-cv">cls-cv-link</a></span> <a href="https://github.com/electron/fuses">github.com/electron/fuses</a></div>
+                <button data-testid="tweet-text-show-more-link" type="button">显示更多</button>
+                <article>
+                  <div data-testid="User-Name"><a href="/nested_acc/status/88">@nested_acc <time>4h</time></a></div>
+                  <div data-testid="tweetText">${dt01NestedArticleCanary} <a href="https://example.com/nested-art">nested-art-link</a></div>
+                </article>
+                <div data-testid="quoteTweet">
+                  <div data-testid="User-Name"><a href="/quoted_acc/status/99">@quoted_acc <time>5h</time></a></div>
+                  <div data-testid="tweetText">${dt01QuoteCanary}</div>
+                </div>
+              </article>
+            </div>
+            <div data-testid="cellInnerDiv">
+              <article data-testid="tweet" id="dt01-save">
+                <div data-testid="User-Name"><span>林默</span><a href="/linmo_dev/status/77002">@linmo_dev <time datetime="2026-12-26T10:00:00Z">1h</time></a></div>
+                <div data-testid="tweetText">网页盾牌直发桌面并主动保存收藏闭环 77002 <a href="https://github.com/oven-sh/bun">github.com/oven-sh/bun</a></div>
+              </article>
+            </div>
+            <div data-testid="cellInnerDiv">
+              <article data-testid="tweet" id="dt01-short">
+                <div data-testid="User-Name"><span>林默</span><a href="/linmo_dev/status/77003">@linmo_dev <time datetime="2026-12-26T11:00:00Z">30m</time></a></div>
+                <div data-testid="card.wrapper"><a href="https://t.co/xh_dt01_short">t.co/xh_dt01_short</a></div>
+              </article>
+            </div>
+          </main>` });
+      }
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
+      <a data-testid="AppTabBar_Profile_Link" href="/alice" data-user-id="10001">Alice</a>
+      <main data-testid="primaryColumn">
+        <article data-testid="tweet" id="focal-1234">
+          <div data-testid="User-Name"><a href="/mori/status/1234"><time datetime="2026-12-26">1h</time></a></div>
+          <div data-testid="tweetText">Local bridge example repository</div>
+        </article>
+        <article data-testid="tweet" id="reply-9876">
+          <div data-testid="User-Name"><a href="/bob_reply/status/9876">@bob_reply <time datetime="2026-12-26">30m</time></a></div>
+          <div data-testid="tweetText">评论回复不得在详情页作为主帖发送</div>
+        </article>
+      </main>` });
+    });
     await page.goto('https://x.com/mori/status/1234');
     const popup = await context.newPage();
     await page.bringToFront();
@@ -79,10 +155,45 @@ try {
   const firstCreated = await send('create');
   assert.equal(firstCreated.ok, true, firstCreated.message);
   const siblingId = firstCreated.createdPartitionId;
-  const created = await send('create');
+  // Keep an unbound same-handle sibling and exercise verified ownership on the shared partition.
+  const sourceTabId = await chromeSession.popup.evaluate(async () =>
+    (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id);
+  assert.ok(Number.isSafeInteger(sourceTabId));
+  const setupWb = await chromeSession.context.newPage();
+  await setupWb.goto('chrome-extension://' + chromeSession.extId + '/workbench.html');
+  const created = await setupWb.evaluate(sourceTabId => chrome.runtime.sendMessage({
+    type: 'library', action: 'createVerified', sourceTabId, viewer: 'alice',
+  }), sourceTabId);
   assert.equal(created.ok, true, created.message);
   const id = created.createdPartitionId;
   assert.notEqual(id, siblingId);
+  const initialLedger = (await snapshot(chromeSession.popup, id)).ledger;
+  assert.equal(initialLedger.stableAccountId, '10001');
+  const readHistory = async (wb, authorityEpoch) => {
+    const result = await wb.evaluate(message => chrome.runtime.sendMessage(message), {
+      type: 'insights.history', viewer: 'alice', sourceTabId,
+      command: { op: 'read', partitionId: id, authorityEpoch, windowDays: 30, querySeq: 1 },
+    });
+    assert.equal(result.ok, true, result.code);
+    return result.report;
+  };
+  const enableFreshHistory = async (wb, authorityEpoch) => {
+    await wb.getByTestId('xh-wb-nav-insights').click();
+    await wb.getByTestId('xh-insights-partition-select').selectOption(id);
+    await wb.getByTestId('xh-history-paused-banner').waitFor();
+    const paused = await readHistory(wb, authorityEpoch);
+    assert.equal(paused.insightsEnabled, false);
+    assert.equal(paused.metrics.bookmarks_added_count.summary.total, null);
+    await wb.getByTestId('xh-history-manage-btn').click();
+    await wb.getByTestId('xh-history-enabled-switch').click();
+    await wb.getByTestId('xh-history-paused-banner').waitFor({ state: 'hidden' });
+    await wb.getByTestId('xh-history-dashboard').waitFor();
+    const enabled = await readHistory(wb, authorityEpoch);
+    assert.equal(enabled.insightsEnabled, true);
+    assert.equal(enabled.metrics.bookmarks_added_count.summary.total ?? 0, 0);
+  };
+  await enableFreshHistory(setupWb, initialLedger.authorityEpoch);
+  await setupWb.close();
 
   // P1-01: Two same-handle (@alice) partitions -> clicking Popup "保存当前原帖" MUST require explicit choice, never write [0]!
   await chromeSession.page.bringToFront();
@@ -148,6 +259,129 @@ try {
   const pairReply = await send('pair', id);
   assert.equal(pairReply.ok, true, 'pair ' + pairReply.message);
   assert.equal((await snapshot(chromeSession.popup, id)).ledger.mode, 'EXT_IDB');
+
+  // Detail page focal-only guard: unique focal post gets shield, reply below it NEVER gets shield and is rejected by verifyAndReadPost!
+  await chromeSession.page.locator('#focal-1234 x-helper-shield').waitFor();
+  assert.equal(await chromeSession.page.locator('#focal-1234 x-helper-shield').count(), 1);
+  assert.equal(await chromeSession.page.locator('#reply-9876 x-helper-shield').count(), 0);
+  const replyVerifyCheck = await chromeSession.popup.evaluate(async () => {
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    for (const t of tabs) {
+      if (t.id === undefined) continue;
+      const v = await chrome.tabs.sendMessage(t.id, { type: 'filter.viewer' }, { frameId: 0 }).catch(() => null);
+      if (v === 'alice') {
+        return chrome.tabs.sendMessage(
+          t.id,
+          { type: 'ref.verifyAndReadPost', viewer: 'alice', postId: '9876', authorHandle: 'bob_reply', routePathname: '/mori/status/1234' },
+          { frameId: 0 },
+        );
+      }
+    }
+    throw new Error('X tab not found');
+  });
+  assert.deepEqual(replyVerifyCheck, { ok: false, code: 'STALE_CONTEXT' });
+
+  // DT-01 pre-migration verification (AC-DT01-01 & AC-DT01-04):
+  // Real on-post shield UI -> multi-partition choice -> unpaired sibling rejected -> paired EXT_IDB partition delivers
+  // non-focusably with outer-only visible fields & [节选], blocks unmigrated save, and destroys unsaved canary with 0 disk residue!
+  await chromeSession.page.goto('https://x.com/home');
+  await chromeSession.page.locator('#dt01-canary x-helper-shield button').click();
+  await chromeSession.page.locator('x-helper-overlay [data-action="send-ref-card"]').click();
+  await chromeSession.page.locator('x-helper-overlay [aria-label="选择目标资料库"]').waitFor();
+  await chromeSession.page.locator(`x-helper-overlay [data-partition-id="${siblingId}"]`).click();
+  await chromeSession.page.locator('x-helper-overlay .toast-msg').filter({ hasText: '尚未完成桌面配对' }).waitFor();
+  assert.equal(app.windows().some(w => w.url().includes('window=reference')), false);
+
+  await chromeSession.page.locator('#dt01-canary x-helper-shield button').click();
+  await chromeSession.page.locator('x-helper-overlay [data-action="send-ref-card"]').click();
+  await chromeSession.page.locator(`x-helper-overlay [data-partition-id="${id}"]`).waitFor();
+  // T-B2-03: Measure send -> uiReady confirmation using the exact same monotonic clock inside the sender tab
+  const dt01SameClockPromise = chromeSession.page.evaluate(targetPartitionId => new Promise((resolve, reject) => {
+    const overlay = document.querySelector('x-helper-overlay');
+    const shadow = overlay?.shadowRoot;
+    const btn = shadow?.querySelector(`[data-partition-id="${targetPartitionId}"]`);
+    if (!shadow || !(btn instanceof HTMLElement)) {
+      reject(new Error('Partition picker button missing'));
+      return;
+    }
+    let t0 = 0;
+    btn.addEventListener('click', () => {
+      t0 = performance.now();
+    }, { capture: true, once: true });
+    const timer = setTimeout(() => {
+      obs.disconnect();
+      reject(new Error('Timed out waiting for DT-01 uiReady toast'));
+    }, 5000);
+    const checkDone = () => {
+      if (t0 <= 0) return;
+      const msg = shadow.querySelector('.toast-msg')?.textContent ?? '';
+      if (msg.includes('已发送到桌面参考窗')) {
+        const elapsed = performance.now() - t0;
+        clearTimeout(timer);
+        obs.disconnect();
+        resolve(elapsed);
+      }
+    };
+    const obs = new MutationObserver(checkDone);
+    obs.observe(shadow, { childList: true, subtree: true, characterData: true });
+  }), id);
+  await chromeSession.page.locator(`x-helper-overlay [data-partition-id="${id}"]`).click();
+  const dt01SameClockMs = await dt01SameClockPromise;
+  console.log('DT-01 sender same-clock send->uiReady (ms)', Math.round(dt01SameClockMs));
+  assert.equal(dt01SameClockMs > 0 && dt01SameClockMs < 1500, true, `Expected DT-01 send->uiReady < 1500ms, got ${dt01SameClockMs}ms`);
+
+  const preMigRefWin = app.windows().find(w => w.url().includes('window=reference')) ?? null;
+  assert.ok(preMigRefWin, 'ReferenceWindow must ALREADY be open & rendered when uiReady receipt arrives');
+  assert.equal(await preMigRefWin.locator('[data-xh-card-id]').count(), 1, 'ReferenceCard DOM must already be rendered on uiReady');
+  await preMigRefWin.getByText(new RegExp(dt01UnsavedCanary)).waitFor({ timeout: 5000 });
+  await preMigRefWin.getByText('来自 @alice').waitFor();
+  await preMigRefWin.getByText('[节选]').waitFor();
+  const refBodyText = await preMigRefWin.locator('body').innerText();
+  for (const forbidden of [
+    dt01HiddenCanary,
+    dt01CssNoneCanary,
+    dt01CssVisCanary,
+    dt01CssOpCanary,
+    dt01CssCvCanary,
+    dt01NestedArticleCanary,
+    dt01QuoteCanary,
+    'cls-none-link',
+    'cls-vis-link',
+    'cls-op-link',
+    'cls-cv-link',
+    'nested-art-link',
+  ]) {
+    assert.equal(refBodyText.includes(forbidden), false, `Forbidden hidden/nested/quote content leaked: ${forbidden}`);
+  }
+  assert.deepEqual(
+    await app.evaluate(({ BrowserWindow }) => {
+      const rw = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('window=reference'));
+      return { focusable: rw?.isFocusable(), focused: rw?.isFocused() };
+    }),
+    { focusable: false, focused: false },
+  );
+  assert.equal((await workbench.evaluate(() => window.xhelperDesktop.getBootstrapState())).activeReferenceCard, null);
+
+  // Unmigrated EXT_IDB card save attempt MUST be rejected honestly (never falling back!)
+  await preMigRefWin.getByRole('button', { name: '保存收藏' }).click();
+  await preMigRefWin.getByText(/尚未启用桌面本地共享存储/).waitFor();
+
+  // Short-link-only card (#dt01-short) must also deliver & render readably with [短链] badge and rotating cardId!
+  const firstCardId = await preMigRefWin.locator('[data-xh-card-id]').getAttribute('data-xh-card-id');
+  await chromeSession.page.locator('#dt01-short x-helper-shield button').click();
+  await chromeSession.page.locator('x-helper-overlay [data-action="send-ref-card"]').click();
+  await chromeSession.page.locator(`x-helper-overlay [data-partition-id="${id}"]`).click();
+  await chromeSession.page.locator('x-helper-overlay .toast-msg').filter({ hasText: '已发送到桌面参考窗' }).waitFor();
+  await preMigRefWin.getByText('[短链]').waitFor();
+  await preMigRefWin.getByText('t.co/xh_dt01_short').waitFor();
+  const secondCardId = await preMigRefWin.locator('[data-xh-card-id]').getAttribute('data-xh-card-id');
+  assert.notEqual(secondCardId, firstCardId, 'Updating ReferenceWindow with different post must rotate cardId');
+
+  await preMigRefWin.getByRole('button', { name: '关闭并销毁参考卡' }).click();
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(app.windows().some(w => w.url().includes('window=reference')), false);
+  await chromeSession.page.goto('https://x.com/mori/status/1234');
+
   const unconfirmedMigrate = await send('migrate', id);
   assert.equal(unconfirmedMigrate.ok, false);
   assert.equal(unconfirmedMigrate.requiresMigrationConfirm, true);
@@ -160,9 +394,32 @@ try {
   const wbPagePromise = chromeSession.context.waitForEvent('page');
   await chromeSession.popup.getByRole('button', { name: /打开工作台/ }).click();
   const extWb = await wbPagePromise;
+  await extWb.getByTestId('xh-wb-nav-insights').click();
+  const extInsSelect = extWb.getByTestId('xh-insights-partition-select');
+  await extWb.getByTestId('xh-insights-select-prompt').waitFor();
+  assert.equal(await extInsSelect.inputValue(), '');
+  assert.equal(await extInsSelect.locator('option').count(), 3);
+  assert.equal(await extWb.getByTestId('xh-insights-card').count(), 0);
+  await extInsSelect.selectOption(siblingId);
+  await extWb.getByTestId('xh-insights-empty-sample').waitFor();
+  assert.equal(await extWb.getByTestId('xh-insights-total-count').locator('.xh-ext-insights-stat-val').innerText(), '0');
+  assert.match(await extWb.getByTestId('xh-insights-reading-rate').innerText(), /暂无样本[\s\S]*0\/0/);
+  await extInsSelect.selectOption(id);
+  await extWb.getByTestId('xh-insights-total-count').locator('.xh-ext-insights-stat-val').filter({ hasText: /^1$/ }).waitFor();
+  assert.equal(await extWb.getByTestId('xh-insights-card').count(), 1);
+  assert.equal(await extWb.getByTestId('xh-insights-unread-count').locator('.xh-ext-insights-stat-val').innerText(), '1');
+  assert.equal(await extWb.getByTestId('xh-insights-read-count').locator('.xh-ext-insights-stat-val').innerText(), '0');
+  const beforeMigration = await readHistory(extWb, initialLedger.authorityEpoch);
+  assert.equal(beforeMigration.insightsEnabled, true);
+  assert.equal(beforeMigration.metrics.bookmarks_added_count.summary.total, 1);
   await extWb.getByRole('button', { name: '设置与存储' }).click();
   const wbSelect = extWb.getByRole('combobox', { name: '资料库选择' });
   await wbSelect.waitFor();
+  await extWb.waitForFunction(() => {
+    const sel = document.querySelector('select[aria-label="资料库选择"]');
+    return Boolean(sel && !sel.disabled && sel.options.length === 3);
+  });
+  assert.equal(await wbSelect.inputValue(), '');
   await wbSelect.selectOption(id);
   await extWb.getByRole('button', { name: '切换到桌面共享' }).click();
   const migRegion = extWb.getByRole('region', { name: '首次切换到桌面共享确认' });
@@ -194,6 +451,11 @@ try {
   assert.equal(oldIdbFootprintsAfterCommit, 0, 'Old IDB footprints must be purged immediately upon forward commit');
   await extWb.getByRole('button', { name: '导回浏览器本地存储' }).click();
   await extWb.getByText(/已回迁至扩展/).waitFor();
+  const localAgain = (await snapshot(chromeSession.popup, id)).ledger;
+  assert.equal(localAgain.mode, 'EXT_IDB');
+  assert.ok(localAgain.authorityEpoch > initialLedger.authorityEpoch);
+  await enableFreshHistory(extWb, localAgain.authorityEpoch);
+  console.log('PASS F08 migration clears local counts, reverse starts paused and allows fresh opt-in');
   await extWb.close();
 
   // Fixture setup in the disposable extension origin: 5,000 bookmarks + 20,000 timelines + 390 KB OPFS image
@@ -274,6 +536,45 @@ try {
   assert.equal(desktopScopedCheck.items.length, 50);
   assert.equal(desktopScopedCheck.items.every(r => r.memoryBadges.bookmarkStatus === 'unread' && (r.postId === '1234' || Number(r.postId) < 54999)), true);
   console.log('PASS Chrome Native Messaging pairing, migration disclosure, reconcile truth, save & Desktop bookmark scoping');
+  await workbench.getByTestId('workbench-nav-insights').click();
+  await workbench.getByTestId('insights-live-bookmark-section').waitFor({ timeout: 5000 });
+  assert.match(await workbench.getByTestId('insights-total-active').innerText(), /^1\s*条$/);
+  assert.equal(await workbench.getByTestId('insights-count-unread').locator('b').innerText(), '1');
+  assert.equal(await workbench.getByTestId('insights-count-read').locator('b').innerText(), '0');
+  assert.equal(await workbench.getByTestId('insights-count-archived').locator('b').innerText(), '0');
+  assert.match(await workbench.getByTestId('insights-reading-completion-rate').innerText(), /0\.0%[\s\S]*0\/1/);
+  const siblingInsights = await workbench.evaluate(sid =>
+    window.xhelperDesktop.getBookmarkLiveInsights({ partitionId: sid, querySeq: 99 }), siblingId);
+  assert.deepEqual({ ok: siblingInsights.ok, code: siblingInsights.code }, { ok: false, code: 'STALE_CONTEXT' });
+  await workbench.getByRole('button', { name: '我的收藏' }).click();
+  await workbench.waitForFunction(() => document.querySelectorAll('[role="option"]').length === 50, null, { timeout: 5000 });
+  await workbench.locator('[role="option"][aria-selected="true"]').filter({ hasText: 'Local bridge example repository' }).waitFor({ timeout: 5000 });
+  await workbench.getByRole('button', { name: '置顶参考窗' }).waitFor({ timeout: 5000 });
+  console.log('PASS F08 live bookmark usage insights across Extension & Desktop');
+  const sharedBookmark = desktopScopedCheck.items.find(row => row.postId === '1234');
+  assert.equal(sharedBookmark.saveId, original.post.saveId);
+  const assertExtensionStatus = async status => {
+    const result = await send('search', id, { query: 'bridge' });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(result.items.find(row => row.postId === '1234')?.bookmarkStatus, status);
+  };
+  const changeDesktopStatus = async (action, badge, status) => {
+    await workbench.getByRole('button', { name: action, exact: true }).click();
+    await workbench.getByTestId('desktop-bookmark-status').filter({ hasText: badge }).waitFor({ timeout: 5000 });
+    await assertExtensionStatus(status);
+  };
+  await changeDesktopStatus('归档', '已归档', 'archived');
+  // An earlier view of the same save and epoch must not overwrite a newer status.
+  const staleWrite = await workbench.evaluate(change => window.xhelperDesktop.updateBookmarkStatus(change), {
+    partitionId: id, postId: sharedBookmark.postId, saveId: sharedBookmark.saveId,
+    authorityEpoch: desktopScopedCheck.sourceEpochSnapshot.authorityEpoch, expectedStatus: 'unread', status: 'read',
+  });
+  assert.equal(staleWrite.ok, false);
+  assert.match(staleWrite.error, /收藏状态已变化/);
+  await assertExtensionStatus('archived');
+  await changeDesktopStatus('标为已读', '已读', 'read');
+  await changeDesktopStatus('恢复未读', '未读', 'unread');
+  console.log('PASS F06 desktop archive, stale update rejection, read and unread via shared Core and Chrome');
   const progress = await send('media', id);
   assert.equal(progress.pendingMedia, 1, progress.message);
   assert.equal(progress.ok, true, progress.message);
@@ -360,6 +661,8 @@ try {
   const restored = await snapshot(chromeSession.popup, id);
   assert.deepEqual(restored.post.verifiedMedia, [hash]);
   assert.equal(restored.ledger.mode, 'EXT_IDB');
+  assert.equal(restored.ledger.stableAccountId, '10001');
+  assert.equal(restored.post.status, 'unread');
   assert.equal(restored.post.saveId, original.post.saveId);
   assert.equal(restored.post.text, 'Local bridge example repository');
   assert.equal(restored.last.text, '离线样本 69999');
@@ -373,10 +676,112 @@ try {
   assert.deepEqual(await isRefVisible(), { visible: true, focused: false });
   await finishMedia();
   console.log('PASS archived media checkpoint after Chrome restart and reverse OPFS verification');
+
+  // DT-01 post-migration closed-loop (AC-DT01-04):
+  // 1) Send #dt01-save (77002) via real shield to Desktop ReferenceWindow
+  // 2) Open Extension Workbench on "我的收藏" FIRST, search '77002' on target partition `id`, and observe empty result ("未找到匹配的收藏")
+  // 3) Click "保存收藏" on Desktop ReferenceWindow WITHOUT re-submitting search in Extension Workbench or Desktop Workbench
+  // 4) Both already-open Extension Workbench and Desktop Workbench automatically display 77002 while sibling partition stays untouched!
+  await chromeSession.page.goto('https://x.com/home');
+  await chromeSession.page.locator('#dt01-save x-helper-shield button').click();
+  await chromeSession.page.locator('x-helper-overlay [data-action="send-ref-card"]').click();
+  await chromeSession.page.locator(`x-helper-overlay [data-partition-id="${id}"]`).click();
+  await chromeSession.page.locator('x-helper-overlay .toast-msg').filter({ hasText: '已发送到桌面参考窗' }).waitFor();
+  const sharedRefWin = await findDesktopWin('reference');
+  await sharedRefWin.getByText('网页盾牌直发桌面并主动保存收藏闭环 77002').waitFor({ timeout: 5000 });
+
+  await chromeSession.page.bringToFront();
+  await chromeSession.popup.reload();
+  await chromeSession.popup.getByText('@alice', { exact: true }).waitFor();
+  const liveExtWbPromise = chromeSession.context.waitForEvent('page');
+  await chromeSession.popup.getByRole('button', { name: '我的收藏' }).click();
+  const liveExtWb = await liveExtWbPromise;
+  await liveExtWb.bringToFront();
+  const liveExtPartSelect = liveExtWb.getByRole('combobox', { name: '资料库选择' });
+  await liveExtPartSelect.waitFor();
+  await liveExtPartSelect.selectOption(id);
+  await liveExtWb.getByRole('textbox', { name: '搜索本地收藏' }).fill('77002');
+  await liveExtWb.getByRole('button', { name: '搜索' }).click();
+  await liveExtWb.getByText('未找到匹配的收藏').waitFor({ timeout: 5000 });
+
+  await sharedRefWin.getByRole('button', { name: '保存收藏' }).click();
+  await sharedRefWin.locator('footer button').nth(1).filter({ hasText: '已保存到 @alice' }).waitFor({ timeout: 5000 });
+
+  // Already-open Extension Workbench AND Desktop Workbench BOTH auto-refresh without manual re-query!
+  await liveExtWb.getByRole('button', { name: /网页盾牌直发桌面并主动保存收藏闭环 77002/ }).waitFor({ timeout: 5000 });
+  assert.equal(await liveExtWb.getByText('未找到匹配的收藏').count(), 0);
+  await liveExtWb.close();
+  await chromeSession.page.bringToFront();
+
+  await workbench.getByRole('option', { name: /网页盾牌直发桌面并主动保存收藏闭环 77002/ }).waitFor({ timeout: 5000 });
+  const desktopSaved77002 = await workbench.evaluate(partitionId =>
+    window.xhelperDesktop.searchPartition({ partitionId, query: '77002', querySeq: 201, scope: 'bookmarks' }), id);
+  assert.equal(desktopSaved77002.items.length, 1);
+  assert.equal(desktopSaved77002.items[0].postId, '77002');
+  assert.equal((await chromeSession.send('search', siblingId, { query: '77002' })).items.length, 0);
+  const extSaved77002 = await chromeSession.send('search', id, { query: '77002' });
+  assert.equal(extSaved77002.ok, true);
+  assert.equal(extSaved77002.items.length, 1);
+  assert.equal(extSaved77002.items[0].postId, '77002');
+
+  const selected77002 = workbench.getByRole('option', { name: /网页盾牌直发桌面并主动保存收藏闭环 77002/ });
+  await selected77002.click();
+  await workbench.getByRole('button', { name: '删除收藏', exact: true }).click();
+  const confirmDelete = workbench.getByRole('group', { name: '确认删除收藏' });
+  await confirmDelete.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal((await chromeSession.send('search', id, { query: '77002' })).items.length, 1);
+  await workbench.getByRole('button', { name: '删除收藏', exact: true }).click();
+  await confirmDelete.getByRole('button', { name: '确认删除', exact: true }).click();
+  await selected77002.waitFor({ state: 'hidden' });
+  assert.equal((await chromeSession.send('search', id, { query: '77002' })).items.length, 0);
+
+  // The reference card is also a recovery path for libraries without an extension owner binding.
+  await sharedRefWin.locator('footer button').nth(1).click();
+  const restoreConfirm = sharedRefWin.getByRole('group', { name: '确认重新收藏' });
+  await restoreConfirm.getByRole('button', { name: '重新保存到本机' }).click();
+  await selected77002.waitFor();
+  const restored77002 = await workbench.evaluate(partitionId =>
+    window.xhelperDesktop.searchPartition({ partitionId, query: '77002', querySeq: 203, scope: 'bookmarks' }), id);
+  assert.equal(restored77002.items[0]?.postId, '77002');
+  assert.notEqual(restored77002.items[0].saveId, desktopSaved77002.items[0].saveId);
+
+  // Exercise shared deletion from the other client and restore only after revisiting the exact post.
+  await chromeSession.page.goto('https://x.com/mori/status/1234');
+  const restoreWb = await chromeSession.context.newPage();
+  await restoreWb.goto('chrome-extension://' + chromeSession.extId + '/workbench.html');
+  const button = name => restoreWb.getByRole('button', { name, exact: true });
+  await button('我的收藏').click();
+  await restoreWb.getByLabel('资料库选择').selectOption(id);
+  await restoreWb.getByLabel('搜索本地收藏').fill('bridge');
+  await button('搜索').click();
+  await button('删除收藏').click();
+  await restoreWb.getByText(/浏览器和桌面端都会移除此收藏/).waitFor();
+  await button('确认删除').click();
+  await restoreWb.getByText('未找到匹配的收藏', { exact: true }).waitFor();
+  const inspectBridge = () => workbench.evaluate(partitionId =>
+    window.xhelperDesktop.searchPartition({ partitionId, query: 'bridge', querySeq: 202, scope: 'bookmarks' }), id);
+  assert.equal((await inspectBridge()).items.length, 0);
+  await button('保存当前原帖').click();
+  await button('重新保存到本机').click();
+  await restoreWb.getByText('已重新保存到本机', { exact: true }).waitFor();
+  const fresh = (await inspectBridge()).items.find(row => row.postId === '1234');
+  assert.ok(fresh?.saveId && fresh.saveId !== sharedBookmark.saveId);
+  assert.equal(fresh.memoryBadges.bookmarkStatus, 'unread');
+  await restoreWb.close();
+  await chromeSession.page.goto('https://x.com/home');
+  console.log('PASS F06 shared desktop and extension delete, cancel and explicit new-generation restoration');
   const sealed = await snapshot(chromeSession.popup, id);
   assert.equal(sealed.ledger.mode, 'SHARED_SQLITE');
   await app.close();
   app = undefined;
+
+  // AC-DT01-02: After Electron completely quits, clicking "发到桌面参考" prompts "桌面参考窗未运行，未发送" with zero queuing!
+  await chromeSession.page.locator('#dt01-canary x-helper-shield button').click();
+  await chromeSession.page.locator('x-helper-overlay [data-action="send-ref-card"]').click();
+  await chromeSession.page.locator(`x-helper-overlay [data-partition-id="${id}"]`).click();
+  await chromeSession.page.locator('x-helper-overlay .toast-msg').filter({ hasText: '桌面参考窗未运行，未发送' }).waitFor();
+  await chromeSession.page.goto('https://x.com/mori/status/1234');
+
   const offline = await chromeSession.send('save', id);
   assert.equal(offline.ok, false);
   assert.deepEqual(await snapshot(chromeSession.popup, id), sealed);
@@ -396,6 +801,27 @@ try {
   }
   assert.deepEqual(await snapshot(chromeSession.popup, id), sealed);
   console.log('PASS absent Native Host, no pending mutation, sealed copy unchanged');
+
+  // Strictly audit all desktop userData files on disk without swallowing any fs errors:
+  // unsaved/hidden/nested/quote DT-01 canaries MUST leave 0-byte residue!
+  const desktopDiskFiles = await collectFilesStrict(userData);
+  assert.equal(desktopDiskFiles.length > 0, true, 'Desktop userData directory audit must read real files');
+  const forbiddenCanaries = [
+    dt01UnsavedCanary,
+    dt01HiddenCanary,
+    dt01CssNoneCanary,
+    dt01CssVisCanary,
+    dt01CssOpCanary,
+    dt01CssCvCanary,
+    dt01NestedArticleCanary,
+    dt01QuoteCanary,
+  ];
+  for (const f of desktopDiskFiles) {
+    for (const canary of forbiddenCanaries) {
+      assert.equal(f.bytes.includes(Buffer.from(canary, 'utf8')), false, `Canary ${canary} leaked to ${f.path}`);
+    }
+  }
+  console.log(`PASS DT-01 web->desktop reference card closed-loop & 0-byte unsaved residue (${desktopDiskFiles.length} desktop files audited)`);
 } finally {
   await chromeSession?.context.close();
   await app?.close();

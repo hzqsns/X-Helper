@@ -12,12 +12,16 @@ it('keeps engine internals and prototype methods out of the Worker dispatch tabl
   });
   try {
     expect((await once(worker, 'message'))[0]).toMatchObject({ type: 'ready' });
-    for (const method of ['constructor', 'toString', 'writeBookmarkRow', 'inTransaction']) {
+    for (const method of ['constructor', 'toString', 'writeBookmarkRow', 'writeTimelineRecord', 'inTransaction']) {
       worker.postMessage({ method, id: 1, params: [] });
       expect((await once(worker, 'message'))[0]).toMatchObject({ ok: false, error: 'INVALID_WORKER_METHOD' });
     }
     worker.postMessage({ method: 'listPartitions', id: 2, params: [] });
     expect((await once(worker, 'message'))[0]).toMatchObject({ ok: true, result: [] });
+    worker.postMessage({ method: 'listRecallPartitions', id: 3, params: [] });
+    expect((await once(worker, 'message'))[0]).toMatchObject({ ok: true, result: [] });
+    worker.postMessage({ method: 'getRecallHost', id: 4, params: [] });
+    expect((await once(worker, 'message'))[0]).toMatchObject({ ok: true, result: undefined });
   } finally {
     await worker.terminate();
     await rm(mediaDir, { recursive: true, force: true });

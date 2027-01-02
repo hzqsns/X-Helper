@@ -190,13 +190,19 @@ describe('T-B2-01a/b/c: Local Core, Thin Native Host, 60s Idle Port & Symmetric 
     next.rpc.disconnectNow();
   });
 
-  test('offline local cancel unlocks only the matching copy, before committing', async () => {
+  test('offline preflight leaves the source writable and only the matching frozen copy can be cancelled', async () => {
     const partitionId = 'part_offline';
     const { router, rpc, svc, extIdb } = await connected(partitionId);
     await svc.stop();
     const session = { partitionId, migrationId: 'cancel_copy' };
     expect((await router.migratePartitionToSharedCore(session)).ok).toBe(false);
+    expect(await extIdb.getAuthorityState(partitionId)).toMatchObject({
+      mode: 'EXT_IDB', migrationPhase: 'IDLE', activeMigrationId: null,
+    });
+    // Simulate a separate attempt that lost contact after the local freeze.
+    expect((await extIdb.freezeForForwardMigration(session)).ok).toBe(true);
     expect((await extIdb.abortForwardMigration({ partitionId, migrationId: 'other' })).ok).toBe(false);
+    expect(await extIdb.getAuthorityState(partitionId)).toMatchObject({ activeMigrationId: session.migrationId });
     expect((await extIdb.abortForwardMigration(session)).ok).toBe(true);
     expect(await extIdb.getAuthorityState(partitionId)).toMatchObject({ migrationPhase: 'IDLE', mode: 'EXT_IDB' });
     rpc.disconnectNow();
@@ -221,6 +227,109 @@ describe('T-B2-01a/b/c: Local Core, Thin Native Host, 60s Idle Port & Symmetric 
     finish(true);
     expect(await first).toMatchObject({ ok: true, data: { grant: { stableAccountId: 'id_bob' } } });
     other.disconnectNow();
+    rpc.disconnectNow();
+  });
+
+  test('renames only after explicit desktop approval and a stable identity match, preserving the authority', async () => {
+    const approvePairing = vi.fn(async () => true);
+    const { dir, svc } = await bootTempCore({ approvePairing });
+    const partitionId = 'part_renamed';
+    const rpc = createSharedCoreRpcClient({ connectNative: () => createInProcessNativeHostPort({ userDataDir: dir }) });
+    await svc.ensurePartition({ partitionId, displayHandle: 'alice', stableAccountId: '10001',
+      mode: 'SHARED_SQLITE', authorityEpoch: 4 });
+    const request = { requestedPartitionId: partitionId, incomingHandle: 'alice_new',
+      profileLabel: 'Test', confirmVerifiedRename: true };
+    for (const incomingStableAccountId of [null, '20002']) {
+      expect(await rpc.invokeRaw('core.pairProfile', { ...request, incomingStableAccountId }))
+        .toMatchObject({ code: 'FORBIDDEN' });
+    }
+    expect(approvePairing).not.toHaveBeenCalled();
+    const rename = { ...request, incomingStableAccountId: '10001' };
+    approvePairing.mockResolvedValueOnce(false);
+    expect(await rpc.invokeRaw('core.pairProfile', rename)).toMatchObject({ code: 'FORBIDDEN' });
+    expect((await svc.getAuthorityState(partitionId))?.displayHandle).toBe('alice');
+    expect(await rpc.invokeRaw('core.pairProfile', rename)).toMatchObject({ ok: true });
+    expect(await svc.getAuthorityState(partitionId)).toMatchObject({ partitionId, authorityEpoch: 4,
+      displayHandle: 'alice_new', stableAccountId: '10001', mode: 'SHARED_SQLITE' });
+    rpc.disconnectNow();
+  });
+
+  test('requires both read and migration grants before claiming a reverse session and stops on revocation', async () => {
+    const partitionId = 'part_reverse_access';
+    const { rpc, router, svc } = await connected(partitionId);
+    try {
+      expect(await router.migratePartitionToSharedCore({ partitionId, migrationId: 'access_forward' }))
+        .toMatchObject({ ok: true });
+      const session = { partitionId, migrationId: 'access_reverse' };
+      const pair = async (capabilities: ('read_search' | 'import_delete')[]) => {
+        const result = await router.pairWithSharedCore({ requestedPartitionId: partitionId, incomingHandle: 'mori',
+          profileLabel: 'Transfer test', capabilities });
+        if (!result.ok) throw Error(result.error);
+        return result.token;
+      };
+      for (const single of [await pair(['import_delete']), await pair(['read_search'])]) {
+        expect(await rpc.invokeRaw('core.reverseMigrateFreezeAndExport', session, single))
+          .toMatchObject({ ok: false, code: 'FORBIDDEN' });
+        expect(await svc.migrationStatus(single, session.migrationId)).toBeNull();
+        expect(await svc.getAuthorityState(partitionId)).toMatchObject({ migrationPhase: 'IDLE' });
+      }
+      const owner = await pair(['read_search', 'import_delete']);
+      expect(await rpc.invokeRaw('core.reverseMigrateFreezeAndExport', session, owner)).toMatchObject({ ok: true });
+      const read = () => rpc.invokeRaw('core.reverseMigrateBatch', { ...session, index: 0 }, owner);
+      expect(await read()).toMatchObject({ ok: true });
+      expect(await svc.revokePairing(owner.pairingId)).toMatchObject({ ok: true });
+      expect(await read()).toMatchObject({ ok: false, code: 'UNPAIRED' });
+      expect(await svc.getAuthorityState(partitionId)).toMatchObject({ migrationPhase: 'IDLE', mode: 'SHARED_SQLITE' });
+    } finally {
+      rpc.disconnectNow();
+    }
+  });
+
+  test('requires import_delete to delete a shared bookmark even for an authorized writer', async () => {
+    const partitionId = 'part_delete_permission';
+    const { rpc, router, token, svc } = await connected(partitionId);
+    expect(await router.migratePartitionToSharedCore({ partitionId, migrationId: 'permission_fwd' }))
+      .toMatchObject({ ok: true });
+    const base = { partitionId, authorityEpoch: 2 };
+    const writer = await router.pairWithSharedCore({ requestedPartitionId: partitionId, incomingHandle: 'mori',
+      profileLabel: 'Status only', capabilities: ['write_bookmarks'] });
+    if (!writer.ok) throw Error(writer.error);
+    const saved = await rpc.bookmarkUpsert(writer.token, { ...base, post, trigger: 'manual',
+      mutationId: 'writer-save', requestCreatedAtMs: Date.now() });
+    if (!saved.ok) throw Error(saved.error);
+    const remove = { ...base, postId: post.postId, saveId: saved.saveId, mutationId: 'permission-delete' };
+    expect(await rpc.bookmarkDelete(writer.token, remove)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+    expect((await svc.getBookmark(partitionId, post.postId))?.saveId).toBe(saved.saveId);
+    expect(await rpc.bookmarkDelete(token, remove)).toMatchObject({ ok: true, deletedSaveId: saved.saveId });
+    rpc.disconnectNow();
+  });
+
+  test('reconciles shared deletion receipts through the Worker before and after explicit restoration', async () => {
+    const partitionId = 'part_receipts';
+    const { rpc, router, token } = await connected(partitionId);
+    await router.migratePartitionToSharedCore({ partitionId, migrationId: 'receipt_fwd' });
+    const base = { partitionId, authorityEpoch: 2 };
+    const initial = { ...base, trigger: 'manual', post, mutationId: 'receipt_save', requestCreatedAtMs: Date.now() } as const;
+    const saved = await rpc.bookmarkUpsert(token, initial);
+    if (!saved.ok) throw Error(saved.error);
+    const target = { ...base, postId: post.postId, saveId: saved.saveId };
+    const del = { ...target, mutationId: 'receipt_delete', expectedStatus: 'unread' } as const;
+    expect(await rpc.invokeRaw('store.bookmarkDelete', { ...del, expectedStatus: 'invalid' }, token))
+      .toMatchObject({ ok: false, code: 'INVALID_INPUT' });
+    const removed = await rpc.bookmarkDelete(token, del);
+    if (!removed.ok) throw Error(removed.error);
+    const receipt = { operation: 'delete', saveId: saved.saveId, postId: post.postId };
+    expect(await rpc.reconcileMutation(token, del.mutationId)).toMatchObject({ ok: true, applied: {
+      ...receipt, superseded: false } });
+    const suppressed = await rpc.bookmarkUpsert(token, { ...initial, mutationId: 'blocked' });
+    expect(suppressed).toMatchObject({ ok: false, code: 'TOMBSTONE_SUPPRESSED', deletedSaveId: saved.saveId });
+    await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(removed.deletedAtMs));
+    const restored = await rpc.bookmarkUpsert(token, { ...initial, mutationId: 'receipt_restore',
+      requestCreatedAtMs: Date.now(), clearTombstone: true, deletedSaveId: saved.saveId });
+    expect(restored.ok).toBe(true);
+    expect(await rpc.reconcileMutation(token, del.mutationId)).toMatchObject({ ok: true, applied: {
+      ...receipt, superseded: true } });
+    expect(await rpc.bookmarkDelete(token, del)).toMatchObject({ ok: true, superseded: true });
     rpc.disconnectNow();
   });
 

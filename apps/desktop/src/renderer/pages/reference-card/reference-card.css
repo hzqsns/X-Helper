@@ -1,0 +1,131 @@
+.xh-refcard .xh-ref-owner,
+.xh-refcard .xh-ref-controls,
+.xh-refcard .xh-ref-byline {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 7px;
+  color: var(--xh-text-muted);
+  font-size: 12px;
+}
+
+.xh-refcard .xh-ref-controls {
+  flex: none;
+  gap: 2px;
+}
+
+.xh-refcard .xh-ref-owner > svg {
+  color: var(--xh-accent);
+  flex: none;
+}
+
+.xh-refcard .xh-ref-owner span,
+.xh-refcard .xh-refcard-foot button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xh-refcard .xh-ref-owner > :last-child {
+  font-size: 11.5px;
+}
+
+.xh-refcard .xh-refcard-body {
+  min-height: 0;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+
+.xh-refcard .xh-ref-byline {
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+}
+
+.xh-refcard .xh-ref-byline b {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--xh-text-primary);
+}
+
+.xh-refcard .xh-ref-byline time {
+  font-variant-numeric: tabular-nums;
+}
+
+.xh-refcard .xh-ref-byline time::before { content: '· '; }
+.xh-refcard .xh-ref-byline .xh-tag { margin-left: auto; }
+
+.xh-refcard .xh-refcard-body p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.62;
+  white-space: pre-wrap;
+}
+
+.xh-refcard .xh-ref-code .xh-btn {
+  margin-top: 6px;
+}
+
+.xh-refcard .xh-wb-link-row {
+  gap: 6px;
+  padding: 6px 8px;
+  color: var(--xh-text-muted);
+}
+
+.xh-refcard .xh-wb-link-row > svg,
+.xh-refcard .xh-refcard-body .xh-btn {
+  flex: none;
+}
+
+.xh-refcard .xh-wb-link-url {
+  flex: 1;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.xh-refcard .xh-refcard-body .xh-btn {
+  font-size: 12px;
+  height: 24px;
+  padding: 0 8px;
+}
+
+.xh-refcard .xh-ref-notice,
+.xh-refcard .xh-ref-confirm {
+  overflow: auto;
+  padding: 7px 14px;
+  font-size: 12px;
+  color: var(--xh-warn-text);
+  background: var(--xh-warn-surface);
+  overflow-wrap: anywhere;
+}
+
+.xh-refcard .xh-ref-confirm > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.xh-refcard .xh-ref-notice[data-tone="copy"] {
+  color: var(--xh-accent);
+  background: var(--xh-accent-surface);
+}
+
+.xh-refcard .xh-ref-notice[data-tone="error"] {
+  color: var(--xh-danger-text);
+  background: var(--xh-danger-surface);
+}
+
+.xh-refcard .xh-refcard-foot button {
+  font-size: 12px;
+  height: 26px;
+  min-width: 0;
+}
+
+.xh-refcard .xh-refcard-foot .xh-btn:disabled {
+  color: var(--xh-text-secondary);
+  opacity: 1;
+  cursor: default;
+}

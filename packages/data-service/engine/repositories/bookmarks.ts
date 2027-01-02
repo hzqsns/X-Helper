@@ -15,6 +15,7 @@ import type {
 } from '@xh/contracts';
 
 import type { SqliteCoreEngine } from '../database';
+import { hasRecallMutationId } from './recall';
 
 export function rowToBookmark(this: SqliteCoreEngine, r: Record<string, unknown>): StoredBookmarkRecord {
   return {
@@ -93,6 +94,25 @@ export function getAppliedMutation(this: SqliteCoreEngine, partitionId: string, 
   };
 }
 
+// Reconciliation also covers deletion receipts. Keep the write-side idempotency
+// lookup above separate so an old deletion is never interpreted as a saved post.
+export function reconcileBookmarkMutation(this: SqliteCoreEngine, partitionId: string, mutationId: string) {
+  const applied = this.getAppliedMutation(partitionId, mutationId);
+  if (applied) {
+    const state = usedBy(this, 'state_mutations', { partitionId, mutationId });
+    return { ...applied, operation: state ? 'state' as const : 'upsert' as const,
+      superseded: applied.superseded || (state && this.getBookmark(partitionId, applied.postId)?.status !== applied.status) };
+  }
+  const deleted = this.db.prepare(
+    'SELECT d.post_id, d.save_id, t.deleted_save_id FROM deleted_mutations d ' +
+    'LEFT JOIN bm_tombstones t ON t.partition_id=d.partition_id AND t.post_id=d.post_id ' +
+    'WHERE d.partition_id=? AND d.mutation_id=?',
+  ).get(partitionId, mutationId);
+  return deleted ? { operation: 'delete' as const, partitionId, mutationId,
+    postId: String(deleted.post_id), saveId: String(deleted.save_id),
+    superseded: deleted.deleted_save_id !== deleted.save_id } : null;
+}
+
 function usedBy(engine: SqliteCoreEngine, table: 'state_mutations' | 'deleted_mutations',
   input: { partitionId: string; mutationId: string }) {
   return !!engine.db.prepare('SELECT 1 FROM ' + table + ' WHERE partition_id=? AND mutation_id=?')
@@ -123,7 +143,8 @@ export function bookmarkUpsert(this: SqliteCoreEngine, input: BookmarkUpsertInpu
     if (!gate.ok) return gate;
 
     const prevMut = this.getAppliedMutation(input.partitionId, input.mutationId);
-    if (usedBy(this, 'deleted_mutations', input) || prevMut &&
+    if (hasRecallMutationId(this, input.partitionId, input.mutationId) ||
+        usedBy(this, 'deleted_mutations', input) || prevMut &&
         (prevMut.postId !== input.post.postId || usedBy(this, 'state_mutations', input))) return mutationConflict;
     if (prevMut) {
       return {
@@ -177,7 +198,8 @@ export function bookmarkUpdateState(this: SqliteCoreEngine, input: BookmarkUpdat
     if (!gate.ok) return gate;
 
     const prior = this.getAppliedMutation(input.partitionId, input.mutationId);
-    if (usedBy(this, 'deleted_mutations', input) || prior && (!usedBy(this, 'state_mutations', input) ||
+    if (hasRecallMutationId(this, input.partitionId, input.mutationId) ||
+        usedBy(this, 'deleted_mutations', input) || prior && (!usedBy(this, 'state_mutations', input) ||
         prior.postId !== input.postId || prior.saveId !== input.saveId)) return mutationConflict;
     if (prior) return { ok: true as const, ...prior, cancelledReminders: 0 };
     const tomb = this.db
@@ -222,7 +244,8 @@ export function bookmarkDelete(this: SqliteCoreEngine, input: BookmarkDeleteInpu
     if (!gate.ok) return gate;
     const prior = this.db.prepare('SELECT * FROM deleted_mutations WHERE partition_id=? AND mutation_id=?')
       .get(input.partitionId, input.mutationId);
-    if (this.getAppliedMutation(input.partitionId, input.mutationId) ||
+    if (hasRecallMutationId(this, input.partitionId, input.mutationId) ||
+        this.getAppliedMutation(input.partitionId, input.mutationId) ||
         prior && (prior.post_id !== input.postId || prior.save_id !== input.saveId)) return mutationConflict;
     if (prior) return { ok: true as const, postId: String(prior.post_id), deletedSaveId: String(prior.save_id),
       deletedAtMs: Number(prior.deleted_at_ms), superseded:

@@ -1,4 +1,5 @@
 import { percentile } from '../diagnostics/percentile';
+import type { SearchResultRow } from '@xh/contracts';
 import type { ReferenceCardData } from '../../../ipc/registry';
 import type {
   DesktopRuntimeMetrics,
@@ -25,6 +26,215 @@ export interface WindowPort {
 export interface PaletteWindowHandle {
   win: WindowPort;
   instanceId: number;
+}
+
+export interface ReferenceRenderWebContentsPort {
+  isLoadingMainFrame(): boolean;
+  getURL(): string;
+  once(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener(event: string, listener: (...args: unknown[]) => void): unknown;
+  executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
+}
+
+export interface ReferenceRenderWindowPort {
+  isDestroyed(): boolean;
+  webContents: ReferenceRenderWebContentsPort;
+  once(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+export const DEFAULT_REFERENCE_READY_TIMEOUT_MS = 1500;
+
+export function buildReferenceCardRenderCheckScript(
+  expectedCardId: string,
+  timeoutMs: number,
+): string {
+  const m = /^ref_(\d+)$/.exec(expectedCardId);
+  const expectedSeq = m ? Number(m[1]) : 0;
+  const boundedTimeoutMs = Math.max(10, Math.floor(timeoutMs));
+  return `new Promise(resolve => {
+    const expected = ${JSON.stringify(expectedCardId)};
+    const expectedSeq = ${expectedSeq};
+    let settled = false;
+    let obs = null;
+    let timer = null;
+    const finish = status => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (obs !== null) {
+        obs.disconnect();
+        obs = null;
+      }
+      resolve(status);
+    };
+    const inspectDom = () => {
+      const id = document.querySelector('.xh-refcard')?.getAttribute('data-xh-card-id') || '';
+      if (!id) return false;
+      if (id === expected) {
+        finish('matched');
+        return true;
+      }
+      const seqMatch = /^ref_(\\d+)$/.exec(id);
+      if (expectedSeq > 0 && seqMatch && Number(seqMatch[1]) > expectedSeq) {
+        finish('superseded');
+        return true;
+      }
+      return false;
+    };
+    if (inspectDom()) return;
+    obs = new MutationObserver(() => {
+      inspectDom();
+    });
+    timer = setTimeout(() => {
+      finish('timeout');
+    }, ${boundedTimeoutMs});
+    const root = document.documentElement || document;
+    obs.observe(root, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['data-xh-card-id'],
+    });
+    inspectDom();
+  })`;
+}
+
+export async function waitUntilReferenceWindowLoaded(params: {
+  expectedCardId: string;
+  getReferenceWindow: () => ReferenceRenderWindowPort | null;
+  getActiveCard: () => ReferenceCardData | null;
+  isQuitting: () => boolean;
+  pushBootstrapState: (refWin: ReferenceRenderWindowPort) => void;
+  timeoutMs?: number;
+  nowMs?: () => number;
+}): Promise<void> {
+  const { expectedCardId } = params;
+  const getNowMs = params.nowMs ?? (() => Date.now());
+  const totalTimeoutMs = Math.max(20, params.timeoutMs ?? DEFAULT_REFERENCE_READY_TIMEOUT_MS);
+  const refWin = params.getReferenceWindow();
+  if (!refWin || refWin.isDestroyed() || params.isQuitting()) {
+    throw new Error('REFERENCE_WINDOW_UNAVAILABLE');
+  }
+  const activeAtStart = params.getActiveCard();
+  if (!activeAtStart) {
+    throw new Error('REFERENCE_WINDOW_CLOSED_BEFORE_RENDER');
+  }
+  if (activeAtStart.cardId !== expectedCardId) {
+    throw new Error('REFERENCE_CARD_SUPERSEDED');
+  }
+
+  const deadlineMs = getNowMs() + totalTimeoutMs;
+
+  if (
+    refWin.webContents.isLoadingMainFrame() ||
+    !refWin.webContents.getURL().includes('window=reference')
+  ) {
+    const remainingLoadMs = Math.max(10, deadlineMs - getNowMs());
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (!refWin.isDestroyed()) {
+          refWin.webContents.removeListener('did-finish-load', onLoaded);
+          refWin.webContents.removeListener('did-fail-load', onFailed);
+          refWin.webContents.removeListener('render-process-gone', onFailed);
+        }
+        refWin.removeListener('closed', onFailed);
+      };
+      const onLoaded = () => {
+        cleanup();
+        resolve();
+      };
+      const onFailed = () => {
+        cleanup();
+        reject(new Error('REFERENCE_WINDOW_LOAD_FAILED'));
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error('REFERENCE_WINDOW_LOAD_TIMEOUT'));
+      }, remainingLoadMs);
+      refWin.webContents.once('did-finish-load', onLoaded);
+      refWin.webContents.once('did-fail-load', onFailed);
+      refWin.webContents.once('render-process-gone', onFailed);
+      refWin.once('closed', onFailed);
+    });
+  }
+
+  if (refWin.isDestroyed() || params.isQuitting()) {
+    throw new Error('REFERENCE_WINDOW_CLOSED_BEFORE_RENDER');
+  }
+  const activeAfterLoad = params.getActiveCard();
+  if (!activeAfterLoad) {
+    throw new Error('REFERENCE_WINDOW_CLOSED_BEFORE_RENDER');
+  }
+  if (activeAfterLoad.cardId !== expectedCardId) {
+    throw new Error('REFERENCE_CARD_SUPERSEDED');
+  }
+
+  params.pushBootstrapState(refWin);
+
+  const remainingRenderMs = Math.max(10, deadlineMs - getNowMs());
+  const checkScript = buildReferenceCardRenderCheckScript(expectedCardId, remainingRenderMs);
+
+  const renderStatus = await new Promise<string>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(fallbackTimer);
+      if (!refWin.isDestroyed()) {
+        refWin.webContents.removeListener('did-fail-load', onFailed);
+        refWin.webContents.removeListener('render-process-gone', onFailed);
+      }
+      refWin.removeListener('closed', onFailed);
+    };
+    const onFailed = () => {
+      cleanup();
+      reject(new Error('REFERENCE_WINDOW_RENDER_ABORTED'));
+    };
+    // Safety fallback if the renderer process freezes completely; under normal timeout,
+    // checkScript's internal timer fires first at remainingRenderMs and disconnects its MutationObserver.
+    const fallbackTimer = setTimeout(() => {
+      cleanup();
+      reject(new Error('REFERENCE_WINDOW_RENDER_TIMEOUT'));
+    }, remainingRenderMs + 250);
+
+    refWin.webContents.once('did-fail-load', onFailed);
+    refWin.webContents.once('render-process-gone', onFailed);
+    refWin.once('closed', onFailed);
+
+    refWin.webContents
+      .executeJavaScript(checkScript, true)
+      .then(val => {
+        cleanup();
+        resolve(typeof val === 'string' ? val : 'failed');
+      })
+      .catch(() => {
+        cleanup();
+        reject(new Error('REFERENCE_WINDOW_EXEC_FAILED'));
+      });
+  });
+
+  if (renderStatus === 'superseded') {
+    throw new Error('REFERENCE_CARD_SUPERSEDED');
+  }
+  if (renderStatus !== 'matched') {
+    const activeOnTimeout = params.getActiveCard();
+    if (activeOnTimeout && activeOnTimeout.cardId !== expectedCardId) {
+      throw new Error('REFERENCE_CARD_SUPERSEDED');
+    }
+    throw new Error('REFERENCE_WINDOW_RENDER_TIMEOUT');
+  }
+  if (refWin.isDestroyed() || params.isQuitting()) {
+    throw new Error('REFERENCE_WINDOW_NOT_RENDERED');
+  }
+  const finalActive = params.getActiveCard();
+  if (!finalActive) {
+    throw new Error('REFERENCE_WINDOW_NOT_RENDERED');
+  }
+  if (finalActive.cardId !== expectedCardId) {
+    throw new Error('REFERENCE_CARD_SUPERSEDED');
+  }
 }
 
 export interface CoordinatorHostAdapter {
@@ -107,6 +317,45 @@ function snapshotSourceBucket(b: MutableSourceBucket): WakeupSourceSummary {
     p50Ms: percentile(b.samplesMs, 50),
     p95Ms: percentile(b.samplesMs, 95),
   };
+}
+
+function sameReferenceRowSnapshot(a: SearchResultRow, b: SearchResultRow): boolean {
+  if (
+    a.partitionId !== b.partitionId ||
+    a.postId !== b.postId ||
+    a.postUrl !== b.postUrl ||
+    a.authorHandle !== b.authorHandle ||
+    a.authorName !== b.authorName ||
+    a.publishedDate !== b.publishedDate ||
+    a.text !== b.text ||
+    a.isExcerpt !== b.isExcerpt ||
+    (a.codeSnippet ?? undefined) !== (b.codeSnippet ?? undefined) ||
+    a.isSyntheticSample !== b.isSyntheticSample ||
+    a.externalLinks.length !== b.externalLinks.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.externalLinks.length; i += 1) {
+    const la = a.externalLinks[i]!;
+    const lb = b.externalLinks[i]!;
+    if (la.url !== lb.url || la.label !== lb.label || Boolean(la.isShortLink) !== Boolean(lb.isShortLink)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function canReuseActiveCardIdentity(
+  active: ReferenceCardData | null,
+  incoming: Omit<ReferenceCardData, 'cardId'> & { cardId?: string },
+): active is ReferenceCardData {
+  if (!active || incoming.cardId) return false;
+  return (
+    active.sourcePartitionId === incoming.sourcePartitionId &&
+    active.sourceDisplayHandle === incoming.sourceDisplayHandle &&
+    (active.originPairingId ?? undefined) === (incoming.originPairingId ?? undefined) &&
+    sameReferenceRowSnapshot(active.row, incoming.row)
+  );
 }
 
 interface PendingWakeup {
@@ -480,9 +729,15 @@ export function createWindowCoordinator(host: CoordinatorHostAdapter) {
     },
 
     pinReferenceCard(card: Omit<ReferenceCardData, 'cardId'> & { cardId?: string }): ReferenceCardData {
-      referenceCardSeq += 1;
-      const uniqueCardId =
-        card.cardId ?? `ref_${referenceCardSeq}_${card.sourcePartitionId}_${card.row.postId}`;
+      let uniqueCardId: string;
+      if (card.cardId) {
+        uniqueCardId = card.cardId;
+      } else if (canReuseActiveCardIdentity(activeReferenceCard, card)) {
+        uniqueCardId = activeReferenceCard.cardId;
+      } else {
+        referenceCardSeq += 1;
+        uniqueCardId = `ref_${referenceCardSeq}`;
+      }
       activeReferenceCard = {
         ...card,
         cardId: uniqueCardId,

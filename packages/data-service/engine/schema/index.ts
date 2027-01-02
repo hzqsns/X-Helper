@@ -1,8 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { parseGregorianDate } from '@xh/domain/timeline';
 
 export function initSchema(db: DatabaseSync) {
   const version = db.prepare('PRAGMA user_version').get()?.user_version;
-  if (Number(version) > 2) throw new Error('UNSUPPORTED_SCHEMA');
+  if (Number(version) > 3) throw new Error('UNSUPPORTED_SCHEMA');
   db.exec('BEGIN IMMEDIATE');
   try {
     db.exec(`
@@ -208,9 +209,52 @@ export function initSchema(db: DatabaseSync) {
       UPDATE reminders SET state='cancelled', save_id='gone_' || lower(hex(randomblob(16))) WHERE save_id IS NULL;
       DELETE FROM bm_media_links WHERE save_id IS NULL;
     `);
+    if (Number(version) < 3) {
+      db.exec(`
+        ALTER TABLE authority_ledger ADD COLUMN recall_json TEXT;
+        ALTER TABLE pairings ADD COLUMN recall_management_granted INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tm_posts ADD COLUMN published_at_ms INTEGER;
+        ALTER TABLE tm_posts ADD COLUMN author_account_id TEXT;
+        ALTER TABLE tm_posts ADD COLUMN month_day TEXT;
+        ALTER TABLE tm_posts ADD COLUMN published_year INTEGER;
+        ALTER TABLE tm_posts ADD COLUMN meta_json TEXT;
+      `);
+      const existingTimelineRows = db
+        .prepare('SELECT partition_id, post_id, published_date FROM tm_posts')
+        .all() as Array<{ partition_id: string; post_id: string; published_date: string }>;
+      if (existingTimelineRows.length > 0) {
+        const backfill = db.prepare(
+          'UPDATE tm_posts SET month_day = ?, published_year = ? WHERE partition_id = ? AND post_id = ?',
+        );
+        for (const row of existingTimelineRows) {
+          const parsed = parseGregorianDate(String(row.published_date ?? ''));
+          if (parsed) {
+            backfill.run(parsed.monthDay, parsed.year, row.partition_id, row.post_id);
+          }
+        }
+      }
+      db.exec('PRAGMA user_version = 3');
+    }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS recall_host_state (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        host_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS recall_mutations (
+        partition_id TEXT NOT NULL,
+        mutation_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        recall_rev INTEGER NOT NULL,
+        applied_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (partition_id, mutation_id)
+      ) STRICT;
+    `);
     db.exec(`
       CREATE INDEX IF NOT EXISTS tm_recent ON tm_posts(partition_id, updated_at_ms DESC, post_id DESC);
       CREATE INDEX IF NOT EXISTS tm_month ON tm_posts(partition_id, published_month);
+      CREATE INDEX IF NOT EXISTS tm_recall_md ON tm_posts(partition_id, month_day, published_year DESC, published_at_ms ASC, post_id ASC);
       CREATE INDEX IF NOT EXISTS fh_recent ON fh_entries(partition_id, clear_epoch, seen_at_ms DESC, post_id DESC);
       CREATE INDEX IF NOT EXISTS bm_recent ON bm_items(partition_id, saved_at_ms DESC, post_id DESC);
       CREATE INDEX IF NOT EXISTS bm_unread ON bm_items(partition_id, saved_at_ms DESC, post_id DESC) WHERE status='unread';

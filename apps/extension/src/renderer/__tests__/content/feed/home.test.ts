@@ -31,7 +31,13 @@ beforeEach(() => {
   document.body.append(column);
   column.innerHTML = card('demo', '1');
 });
-afterEach(() => { stop?.(); stop = undefined; document.body.replaceChildren(); });
+afterEach(() => {
+  stop?.();
+  stop = undefined;
+  column.removeAttribute('data-testid');
+  history.replaceState({}, '', '/home');
+  document.body.replaceChildren();
+});
 
 it('requires one unambiguous logged-in profile link', () => {
   expect(currentViewer()).toBeNull();
@@ -322,4 +328,465 @@ it('rechecks overwritten styles and preserves host positioning and display on re
   await vi.waitFor(() => expect(cell().style.display).toBe('grid'));
   expect(cell().style.getPropertyPriority('display')).toBe('important');
   expect(cell().style.transform).toBe('translateY(200px)');
+});
+
+const missing = (id: string) => card('demo', id).replace(/<button .*?<\/button>/, '');
+const explicitSettings = { enabled: true, blocked: [], allowed: [], forYouMuted: ['demo'] };
+function mountExplicit() {
+  const feed = bindFeed(column, createFilter('reader', explicitSettings), {
+    shield: { getViewer: () => 'reader', getSettings: () => explicitSettings },
+  });
+  stop = feed.stop;
+  return feed;
+}
+
+it('prioritizes same-batch and late positive evidence across all cards even after recycling', async () => {
+  column.innerHTML = tabs + missing('1') + missing('2');
+  const feed = mountExplicit();
+  expect(feed.control('status')?.count).toBe(2);
+  const followed = card('demo', '3').replace('123-follow', '123-unfollow').replace('Follow @', 'Unfollow @');
+  column.insertAdjacentHTML('beforeend', followed);
+  await vi.waitFor(() => expect(feed.control('status')?.count).toBe(0));
+  expect(feed.verifyPost('1', 'demo', true)?.relation).toBe('following');
+  column.querySelectorAll('article')[2]!.remove();
+  column.insertAdjacentHTML('beforeend', missing('4'));
+  await vi.waitFor(() => expect(feed.verifyPost('4', 'demo', true)?.relation).toBe('following'));
+  expect(cover()).toBeNull();
+  feed.stop();
+  column.innerHTML = tabs + missing('1') + followed;
+  expect(mountExplicit().control('status')?.count).toBe(0);
+});
+
+it('excludes ambiguous controls, duplicate post contexts and late repost markers', async () => {
+  column.innerHTML = tabs + card('demo', '2').replace('Follow @demo', 'Follow @other') + missing('3') + missing('3');
+  const feed = mountExplicit();
+  expect(readPost(article())?.relationConflict).toBe(true);
+  expect(feed.verifyPost('3', 'demo', true)).toBeNull();
+  expect(feed.control('status')?.count).toBe(2);
+  column.querySelectorAll('article')[1]!.insertAdjacentHTML('beforeend', '<div data-testid="socialContext">Repost</div>');
+  await vi.waitFor(() => expect(feed.control('status')?.count).toBe(1));
+});
+
+it('does not act on leftover Following rows when the tab switches before its list', async () => {
+  column.innerHTML = tabs.replace('为你推荐', '正在关注') + missing('1');
+  const feed = mountExplicit();
+  expect(cover()).toBeNull();
+  column.querySelector('[role="tab"]')!.textContent = '为你推荐';
+  await vi.waitFor(() => expect(feed.control('status')?.count).toBe(0));
+  expect(feed.verifyPost('1', 'demo', true)).toBeNull();
+  article().querySelector('a')!.setAttribute('href', '/demo/status/2');
+  await expectCover(true);
+  expect(feed.verifyPost('2', 'demo', true)?.relation).toBe('unknown');
+});
+
+it('isolates the focusable embedded author without an explicit quote marker on the live layout', () => {
+  const quoted = '<div role="link" tabindex="0"><div data-testid="User-Name">@demo<time>1h</time></div></div>';
+  column.innerHTML = tabs + missing('4') + card('other', '5');
+  for (const el of column.querySelectorAll('article')) el.insertAdjacentHTML('beforeend', quoted);
+  const feed = mountExplicit();
+  expect(feed.control('status')?.count).toBe(1);
+  expect(article().querySelector('x-helper-cover')).toBeTruthy();
+  expect(column.querySelector('article:last-child x-helper-cover')).toBeNull();
+  expect(column.querySelectorAll('x-helper-shield').length).toBe(2);
+  expect(column.querySelector('[role=link] x-helper-shield')).toBeNull();
+  article().querySelector('[data-testid="User-Name"]')!.insertAdjacentHTML('afterbegin', '<a href="/other">other</a>');
+  expect(readPost(article())).toBeNull();
+});
+
+function menuFixture(acceptClick = true) {
+  history.replaceState({}, '', '/home');
+  document.body.insertAdjacentHTML('afterbegin',
+    '<a data-testid="AppTabBar_Profile_Link" href="/reader"></a><div id="layers"></div>');
+  column.innerHTML = tabs + missing('1') + missing('2');
+  article().insertAdjacentHTML('beforeend', '<button data-testid="caret" aria-expanded="false">更多</button>');
+  const caret = article().querySelector('button')!;
+  const portal = document.getElementById('layers')!;
+  const feed = bindFeed(column, createFilter('reader', explicitSettings), {
+    shield: { getViewer: () => 'reader', getSettings: () => explicitSettings, isUserAction: () => acceptClick },
+  });
+  stop = feed.stop;
+  feed.control('show');
+  caret.click();
+  caret.setAttribute('aria-expanded', 'true');
+  return { feed, caret, portal };
+}
+
+it.each(['取消关注 @Demo', 'Unfollow @demo'])('protects the exact author after an opened X menu reports %s', async text => {
+  const { feed, caret, portal } = menuFixture();
+  portal.innerHTML = '<div role="menu"><div role="menuitem"></div></div>';
+  await new Promise(resolve => setTimeout(resolve, 0));
+  portal.querySelector('[role="menuitem"]')!.textContent = text;
+  await vi.waitFor(() => expect(feed.verifyPost('2', 'demo', true)?.relation).toBe('following'));
+  caret.setAttribute('aria-expanded', 'false');
+  portal.replaceChildren();
+  expect(feed.control('hide')?.count).toBe(0);
+  column.insertAdjacentHTML('beforeend', missing('3'));
+  await vi.waitFor(() => expect(feed.verifyPost('3', 'demo', true)?.relation).toBe('following'));
+  expect(feed.control('status')?.count).toBe(0);
+});
+
+it.each(['untrusted', 'other', 'follow', 'switched', 'recycled', 'closed', 'duplicate', 'quote'])(
+  'ignores stale or ambiguous portal evidence (%s)', async scenario => {
+    const { feed, caret, portal } = menuFixture(scenario !== 'untrusted');
+    if (scenario === 'switched') document.querySelector('[data-testid="AppTabBar_Profile_Link"]')!.setAttribute('href', '/alice');
+    if (scenario === 'recycled') article().querySelector('a')!.setAttribute('href', '/demo/status/9');
+    if (scenario === 'closed') caret.setAttribute('aria-expanded', 'false');
+    if (scenario === 'quote') {
+      const quoted = document.createElement('div');
+      quoted.setAttribute('data-testid', 'quoteTweet');
+      article().append(quoted);
+      quoted.append(caret);
+    }
+    const text = scenario === 'other' ? '取消关注 @other' : scenario === 'follow' ? '关注 @demo' : '取消关注 @demo';
+    portal.innerHTML = ('<div role="menu"><div role="menuitem">' + text + '</div></div>').repeat(scenario === 'duplicate' ? 2 : 1);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(feed.verifyPost('2', 'demo', true)?.relation).toBe('unknown');
+    expect(feed.control('hide')?.count).toBe(2);
+  },
+);
+
+it('mounts shield only on unique focal status post off /home with zero covers and verifies ref.verifyAndReadPost context', async () => {
+  let registeredOnMessage:
+    | ((msg: unknown, sender: chrome.runtime.MessageSender, reply: (v: unknown) => void) => void)
+    | undefined;
+  vi.stubGlobal('chrome', {
+    runtime: {
+      id: 'ext-test',
+      getURL: (p: string) => 'chrome-extension://ext-test/' + p,
+      onMessage: {
+        addListener: (fn: typeof registeredOnMessage) => {
+          registeredOnMessage = fn;
+        },
+        removeListener: vi.fn(),
+      },
+      sendMessage: vi.fn(),
+    },
+    storage: {
+      local: {
+        get: async () => ({ [filterKey('alice')]: { enabled: true, blocked: ['demo', 'replyer'], allowed: [] } }),
+      },
+      onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+    },
+  });
+
+  history.replaceState({}, '', '/demo/status/7001');
+  column.setAttribute('data-testid', 'primaryColumn');
+  const nav = document.createElement('header');
+  nav.innerHTML = '<a data-testid="AppTabBar_Profile_Link" href="/alice"></a>';
+  document.body.prepend(nav);
+
+  column.innerHTML = `
+    <article data-testid="tweet" id="focal-7001">
+      <div data-testid="User-Name"><span>Demo</span><a href="/demo/status/7001">@demo <time datetime="2026-12-28">1h</time></a></div>
+      <div data-testid="tweetText">主帖详情可见正文</div>
+      <button data-testid="1-follow" aria-label="Follow @demo"></button>
+    </article>
+    <article data-testid="tweet" id="reply-7002">
+      <div data-testid="User-Name"><a href="/replyer/status/7002">@replyer <time>30m</time></a></div>
+      <div data-testid="tweetText">评论区回复不挂载盾牌或过滤遮罩</div>
+      <button data-testid="2-follow" aria-label="Follow @replyer"></button>
+    </article>`;
+
+  stop = startHome();
+  await vi.waitFor(() => expect(column.querySelectorAll('x-helper-shield')).toHaveLength(1));
+  expect(column.querySelector('#focal-7001 x-helper-shield')).not.toBeNull();
+  expect(column.querySelector('#reply-7002 x-helper-shield')).toBeNull();
+  // Zero covers and zero [inert] outside /home even though @demo and @replyer are in blocked list!
+  expect(column.querySelectorAll('x-helper-cover')).toHaveLength(0);
+  expect(column.querySelector('[inert]')).toBeNull();
+
+  // Verify `ref.verifyAndReadPost` accepts exact context and rejects wrong viewer or route
+  const callVerify = (payload: Record<string, unknown>) =>
+    new Promise<unknown>(resolve => {
+      registeredOnMessage?.(
+        { type: 'ref.verifyAndReadPost', ...payload },
+        { id: 'ext-test', url: 'chrome-extension://ext-test/background.js' } as chrome.runtime.MessageSender,
+        resolve,
+      );
+    });
+
+  expect(
+    await callVerify({
+      viewer: 'alice',
+      postId: '7001',
+      authorHandle: 'demo',
+      routePathname: '/demo/status/7001',
+    }),
+  ).toEqual({
+    ok: true,
+    livePost: {
+      postId: '7001',
+      authorHandle: 'demo',
+      authorName: 'Demo',
+      publishedDate: '2026-12-28',
+      text: '主帖详情可见正文',
+      isExcerpt: false,
+      externalLinks: [],
+    },
+  });
+
+  expect(
+    await callVerify({
+      viewer: 'bob',
+      postId: '7001',
+      authorHandle: 'demo',
+      routePathname: '/demo/status/7001',
+    }),
+  ).toEqual({ ok: false, code: 'STALE_CONTEXT' });
+
+  const snapshot = (viewer: string) => callVerify({ type: 'library.snapshot', viewer });
+  const focal = column.querySelector('#focal-7001')!;
+  focal.insertAdjacentHTML('beforeend', `
+    <div data-testid="quoteTweet"><button data-testid="tweet-text-show-more-link">显示更多</button></div>
+  `);
+  expect(await snapshot('bob')).toBeNull();
+  expect(await snapshot('alice')).toMatchObject({ authorName: 'Demo', isExcerpt: false });
+  const body = focal.querySelector('[data-testid="tweetText"]')!;
+  body.insertAdjacentHTML('beforeend', `
+    <span hidden>隐藏内容</span><button data-testid="tweet-text-show-more-link">显示更多</button>
+  `);
+  expect(await snapshot('alice')).toMatchObject({
+    postId: '7001', text: '主帖详情可见正文', isExcerpt: true,
+  });
+  body.textContent = '长'.repeat(16_001);
+  expect(await snapshot('alice')).toMatchObject({ text: body.textContent, isExcerpt: false });
+  body.textContent = '长'.repeat(64_001);
+  expect(await snapshot('alice')).toBeNull();
+
+  // Attempting to verify a reply post (`7002`) on focal detail route `/demo/status/7001` MUST be rejected!
+  expect(
+    await callVerify({
+      viewer: 'alice',
+      postId: '7002',
+      authorHandle: 'replyer',
+      routePathname: '/demo/status/7001',
+    }),
+  ).toEqual({ ok: false, code: 'STALE_CONTEXT' });
+
+  // Navigating to /explore unmounts all shields cleanly
+  history.replaceState({}, '', '/explore');
+  window.dispatchEvent(new PopStateEvent('popstate'));
+  await vi.waitFor(() => expect(column.querySelectorAll('x-helper-shield')).toHaveLength(0));
+
+  stop?.();
+  stop = undefined;
+  vi.unstubAllGlobals();
+});
+
+it('coexists across /home For-You, focal status detail route, and account switches without cross-post text bleed or stale mute leakage', async () => {
+  let registeredOnMessage:
+    | ((msg: unknown, sender: chrome.runtime.MessageSender, reply: (v: unknown) => void) => void)
+    | undefined;
+  const alicePartitionId = 'part_11111111-2222-4333-8444-555555555555';
+  const store: Record<string, unknown> = {
+    [filterKey('alice')]: {
+      enabled: true,
+      blocked: ['blocked_only'],
+      allowed: [],
+      mutePartitionId: alicePartitionId,
+      revision: 'rev_alice_1',
+    },
+    [filterKey('bob')]: {
+      enabled: false,
+      blocked: [],
+      allowed: [],
+      revision: 'rev_bob_1',
+    },
+  };
+
+  vi.stubGlobal('chrome', {
+    runtime: {
+      id: 'ext-test',
+      getURL: (p: string) => 'chrome-extension://ext-test/' + p,
+      onMessage: {
+        addListener: (fn: typeof registeredOnMessage) => {
+          registeredOnMessage = fn;
+        },
+        removeListener: vi.fn(),
+      },
+      sendMessage: vi.fn(async (msg: { type?: string; viewer?: string }) => {
+        if (msg.type === 'filter.read' && msg.viewer === 'alice') {
+          return {
+            enabled: true,
+            blocked: ['blocked_only'],
+            allowed: [],
+            mutePartitionId: alicePartitionId,
+            forYouMuted: ['muted_author'],
+            revision: 'rev_alice_1',
+          };
+        }
+        return store[filterKey(msg.viewer ?? '')];
+      }),
+    },
+    storage: {
+      local: {
+        get: async (k: string) => ({ [k]: store[k] }),
+      },
+      onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+    },
+  });
+
+  const callContent = (payload: Record<string, unknown>) =>
+    new Promise<unknown>(resolve => {
+      registeredOnMessage?.(
+        payload,
+        { id: 'ext-test', url: 'chrome-extension://ext-test/background.js' } as chrome.runtime.MessageSender,
+        resolve,
+      );
+    });
+
+  try {
+    history.replaceState({}, '', '/home');
+    column.setAttribute('data-testid', 'primaryColumn');
+    const nav = document.createElement('header');
+    nav.innerHTML = '<a data-testid="AppTabBar_Profile_Link" href="/alice"></a>';
+    document.body.prepend(nav);
+
+    column.innerHTML =
+      tabs +
+      `
+      <div data-testid="cellInnerDiv" id="cell-muted" style="display:flex">
+        <article data-testid="tweet" id="home-muted-901">
+          <div data-testid="User-Name"><span>Muted</span><a href="/muted_author/status/901">@muted_author <time datetime="2026-12-30">2h</time></a></div>
+          <div data-testid="tweetText">首页被自动收起的原帖正文 901</div>
+        </article>
+      </div>
+      <div data-testid="cellInnerDiv" id="cell-visible" style="display:flex">
+        <article data-testid="tweet" id="home-visible-902">
+          <div data-testid="User-Name"><span>BlockedUnknown</span><a href="/blocked_only/status/902">@blocked_only <time datetime="2026-12-30">1h</time></a></div>
+          <div data-testid="tweetText">首页因关系未知保留的普通名单正文 902 <span hidden>隐藏片段</span></div>
+        </article>
+      </div>`;
+
+    stop = startHome();
+    await vi.waitFor(() => expect(column.querySelector<HTMLElement>('#cell-muted')!.style.display).toBe('none'));
+    expect(column.querySelector<HTMLElement>('#cell-visible')!.style.display).toBe('flex');
+
+    // Collapsed muted post 901 CANNOT be extracted as a visible reference card while hidden on /home
+    expect(
+      await callContent({
+        type: 'ref.verifyAndReadPost',
+        viewer: 'alice',
+        postId: '901',
+        authorHandle: 'muted_author',
+        routePathname: '/home',
+      }),
+    ).toEqual({ ok: false, code: 'INVALID_INPUT' });
+
+    // Conservatively kept unknown-relation post 902 CAN be verified for both Timeline and DT-01 on /home
+    expect(
+      await callContent({
+        type: 'filter.verifyPostContext',
+        viewer: 'alice',
+        postId: '902',
+        handle: 'blocked_only',
+        mute: true,
+      }),
+    ).toEqual({ ok: true, protectedReason: 'unknown' });
+    expect(
+      await callContent({
+        type: 'ref.verifyAndReadPost',
+        viewer: 'alice',
+        postId: '902',
+        authorHandle: 'blocked_only',
+        routePathname: '/home',
+      }),
+    ).toEqual({
+      ok: true,
+      livePost: {
+        postId: '902',
+        authorHandle: 'blocked_only',
+        authorName: 'BlockedUnknown',
+        publishedDate: '2026-12-30',
+        text: '首页因关系未知保留的普通名单正文 902',
+        isExcerpt: false,
+        externalLinks: [],
+      },
+    });
+
+    // Navigate SPA-style to focal status detail route of @muted_author/status/901 -> 0 covers, no cross-post bleed from 902!
+    history.replaceState({}, '', '/muted_author/status/901');
+    column.innerHTML = `
+      <article data-testid="tweet" id="detail-901">
+        <div data-testid="User-Name"><span>MutedDetail</span><a href="/muted_author/status/901">@muted_author <time datetime="2026-12-30">2h</time></a></div>
+        <div data-testid="tweetText">详情页展开后的完整主帖正文 901</div>
+      </article>
+      <article data-testid="tweet" id="detail-reply-999">
+        <div data-testid="User-Name"><a href="/blocked_only/status/902">@blocked_only <time>1h</time></a></div>
+        <div data-testid="tweetText">评论区同名回复绝不串回首页 902</div>
+      </article>`;
+    window.dispatchEvent(new PopStateEvent('popstate'));
+
+    await vi.waitFor(() => expect(column.querySelectorAll('x-helper-shield')).toHaveLength(1));
+    expect(column.querySelector('#detail-901 x-helper-shield')).not.toBeNull();
+    expect(column.querySelector('#detail-reply-999 x-helper-shield')).toBeNull();
+    expect(column.querySelectorAll('x-helper-cover')).toHaveLength(0);
+
+    // Detail page allows DT-01 & non-mute personal list check on focal post 901, while rejecting mute and rejecting reply 902
+    expect(
+      await callContent({
+        type: 'ref.verifyAndReadPost',
+        viewer: 'alice',
+        postId: '901',
+        authorHandle: 'muted_author',
+        routePathname: '/muted_author/status/901',
+      }),
+    ).toEqual({
+      ok: true,
+      livePost: {
+        postId: '901',
+        authorHandle: 'muted_author',
+        authorName: 'MutedDetail',
+        publishedDate: '2026-12-30',
+        text: '详情页展开后的完整主帖正文 901',
+        isExcerpt: false,
+        externalLinks: [],
+      },
+    });
+    expect(
+      await callContent({
+        type: 'ref.verifyAndReadPost',
+        viewer: 'alice',
+        postId: '902',
+        authorHandle: 'blocked_only',
+        routePathname: '/muted_author/status/901',
+      }),
+    ).toEqual({ ok: false, code: 'STALE_CONTEXT' });
+    expect(
+      await callContent({
+        type: 'filter.verifyPostContext',
+        viewer: 'alice',
+        postId: '901',
+        handle: 'muted_author',
+        mute: false,
+      }),
+    ).toEqual({ ok: true, protectedReason: 'not_for_you' });
+    expect(
+      await callContent({
+        type: 'filter.verifyPostContext',
+        viewer: 'alice',
+        postId: '901',
+        handle: 'muted_author',
+        mute: true,
+      }),
+    ).toEqual({ ok: false });
+
+    // Switch logged-in account on same page from @alice to @bob -> rejects stale @alice context immediately
+    nav.querySelector('a')!.setAttribute('href', '/bob');
+    await vi.waitFor(() =>
+      expect(
+        callContent({
+          type: 'ref.verifyAndReadPost',
+          viewer: 'alice',
+          postId: '901',
+          authorHandle: 'muted_author',
+          routePathname: '/muted_author/status/901',
+        }),
+      ).resolves.toEqual({ ok: false, code: 'STALE_CONTEXT' }),
+    );
+  } finally {
+    stop?.();
+    stop = undefined;
+    vi.unstubAllGlobals();
+  }
 });

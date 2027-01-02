@@ -17,11 +17,20 @@ import type {
   BookmarkDeleteInput,
   BookmarkUpdateStateInput,
   BookmarkUpsertInput,
+  DisplayedRefCardPost,
   FootprintControlInput,
   FootprintRecordInput,
+  OpenRefCardReceipt,
   PairingCapability,
   PairingGrant,
+  PartitionInvalidationEvent,
   PartitionMigrationBundle,
+  RecallContext,
+  RecallHostState,
+  RecallPartition,
+  RecallReply,
+  RecallRequest,
+  RecallState,
   SearchPartitionInput,
   SearchPartitionResult,
   StorageResult,
@@ -29,20 +38,40 @@ import type {
   StoredReminderRecord,
   TimelineImportBatchInput,
 } from '@xh/contracts';
-import type { MediaStoreInput, WorkerResponseEnvelope } from '../engine/models';
+import type {
+  BookmarkLiveInsightsSnapshotResult,
+  BookmarkLiveInsightsWorkerResult,
+  MediaStoreInput,
+  PartitionRecallPreflightSummary,
+  ReconciledRecallMutation,
+  WorkerResponseEnvelope,
+} from '../engine/models';
 
+import { writeNativeFrame } from '../protocol';
 import { dispatchSocketRpc } from './dispatcher';
 import { handlePeerConnection } from './socket-server';
-import { ALL_PAIRING_CAPABILITIES, isValidPartitionId } from '@xh/contracts';
+import { ALL_PAIRING_CAPABILITIES, isValidPartitionId, isValidRecallState } from '@xh/contracts';
 import { handleOf } from '@xh/domain';
 
 export interface PairingProposal {
+  confirmVerifiedRename?: boolean;
   incomingStableAccountId?: string | null;
   existing?: Pick<AuthorityLedgerRecord, 'displayHandle' | 'mode'>;
   profileLabel: string;
   incomingHandle: string;
   requestedPartitionId: string;
   capabilities: readonly PairingCapability[];
+}
+
+export interface RecallGrantProposal {
+  pairingId: string;
+  profileLabel: string;
+  partitionId: string;
+  displayHandle: string;
+  stableAccountId: string | null;
+  capabilities: readonly PairingCapability[];
+  currentAuthRev: number;
+  isReissue?: boolean;
 }
 
 export interface CoreEndpointManifest {
@@ -66,16 +95,64 @@ export interface SocketRpcResponse {
   data?: unknown;
 }
 
+export interface VerifiedOpenRefCardContext {
+  pairingId: string;
+  partitionId: string;
+  sourceDisplayHandle: string;
+  reqId: string;
+  grantCapabilities: readonly PairingCapability[];
+  displayedPost: DisplayedRefCardPost;
+}
+
+export type OpenRefCardHostResult =
+  | ({ ok: true } & OpenRefCardReceipt)
+  | {
+      ok: false;
+      code: 'DESKTOP_GUI_OFFLINE' | 'SUPERSEDED' | 'INVALID_INPUT' | 'FORBIDDEN';
+      error: string;
+    };
+
 export interface LocalCoreServiceOptions {
   userDataDir: string;
   workerScriptPath: string;
   approvePairing?: (proposal: PairingProposal) => Promise<boolean>;
+  approveRecallGrant?: (proposal: RecallGrantProposal) => Promise<boolean>;
   workerCallTimeoutMs?: number;
   clock?: () => number;
+  timeZone?: () => string;
   onUnavailable?: () => void;
   guiReady?: () => boolean;
+  openRefCard?: (ctx: VerifiedOpenRefCardContext) => Promise<OpenRefCardHostResult> | OpenRefCardHostResult;
   customMediaDir?: string;
   onDataChanged?: () => void;
+}
+
+const REDACTED_CORRUPT_RECALL_SENTINEL: RecallState = Object.freeze({
+  ownerAccountId: null,
+  recallRev: -1,
+  enabled: false,
+  timelineEnabled: false,
+  passiveEnabled: false,
+  hiddenPostIds: [],
+  mutedMonthDays: [],
+  lastSeenDate: null,
+  dismissal: null,
+  occupiedDay: null,
+  receipts: [],
+});
+
+export function redactLedgerRecall(
+  ledger: AuthorityLedgerRecord | null | undefined,
+  options?: { preserveCorruptSentinel?: boolean },
+): AuthorityLedgerRecord | null {
+  if (!ledger) return null;
+  if (ledger.recall === undefined) return ledger;
+  if (options?.preserveCorruptSentinel && !isValidRecallState(ledger.recall)) {
+    return { ...ledger, recall: REDACTED_CORRUPT_RECALL_SENTINEL };
+  }
+  const copy: AuthorityLedgerRecord = { ...ledger };
+  delete copy.recall;
+  return copy;
 }
 
 function resolveSafeSocketPath(userDataDir: string): string {
@@ -135,6 +212,8 @@ export class LocalCoreService {
   private worker: Worker | null = null;
   private server: Server | null = null;
   private readonly peers = new Set<Socket>();
+  private readonly peerWatches = new Map<Socket, Map<string, string>>();
+  private readonly partitionRevisions = new Map<string, number>();
   private reqSeq = 0;
   private readonly pendingWorkerCalls = new Map<
     number,
@@ -316,7 +395,14 @@ export class LocalCoreService {
   private async startUnixSocketServer(): Promise<void> {
     await rm(this.socketPath, { force: true });
     await new Promise<void>((resolve, reject) => {
-      const srv = createServer(socket => handlePeerConnection(socket, this.peers, req => dispatchSocketRpc(this, req)));
+      const srv = createServer(socket =>
+        handlePeerConnection(
+          socket,
+          this.peers,
+          (req, peer) => dispatchSocketRpc(this, req, peer),
+          peer => this.unregisterPeerPartitionWatch(peer),
+        ),
+      );
       srv.once('error', reject);
       srv.listen(this.socketPath, async () => {
         srv.removeListener('error', reject);
@@ -340,15 +426,23 @@ export class LocalCoreService {
   }
 
 
-  getAuthorityState(partitionId: string) {
-    return this.callWorker<AuthorityLedgerRecord | null>('getAuthorityState', [partitionId]);
+  async getAuthorityState(partitionId: string): Promise<AuthorityLedgerRecord | null> {
+    const res = await this.callWorker<AuthorityLedgerRecord | null>('getAuthorityState', [partitionId]);
+    return redactLedgerRecall(res, { preserveCorruptSentinel: true });
   }
 
-  listPartitions() {
-    return this.callWorker<AuthorityLedgerRecord[]>('listPartitions', []);
+  inspectPartitionRecallPreflight(partitionId: string): Promise<PartitionRecallPreflightSummary> {
+    return this.callWorker<PartitionRecallPreflightSummary>('inspectPartitionRecallPreflight', [
+      partitionId,
+    ]);
   }
 
-  ensurePartition(input: {
+  async listPartitions(): Promise<AuthorityLedgerRecord[]> {
+    const rows = await this.callWorker<AuthorityLedgerRecord[]>('listPartitions', []);
+    return rows.map(row => redactLedgerRecall(row)!);
+  }
+
+  async ensurePartition(input: {
     partitionId: string;
     displayHandle: string;
     displayName?: string;
@@ -358,11 +452,12 @@ export class LocalCoreService {
     footprintState?: 'off' | 'active' | 'paused';
     dailyDigestEnabled?: boolean;
     nowMs?: number;
-  }) {
-    return this.callWorker<AuthorityLedgerRecord>('ensurePartition', [input]);
+  }): Promise<AuthorityLedgerRecord> {
+    const res = await this.callWorker<AuthorityLedgerRecord>('ensurePartition', [input]);
+    return redactLedgerRecall(res)!;
   }
 
-  pairProfile(input: {
+  async pairProfile(input: {
     pairingId?: string;
     profileLabel: string;
     incomingHandle: string;
@@ -370,17 +465,52 @@ export class LocalCoreService {
     explicitConfirmPartitionId?: string | null;
     requestedPartitionId?: string;
     confirmedMode?: AuthorityLedgerRecord['mode'] | null;
+    confirmedPreviousHandle?: string;
     capabilities?: readonly PairingCapability[];
+    recallManagementGranted?: boolean;
     nowMs?: number;
   }) {
-    return this.callWorker<
+    const res = await this.callWorker<
       | { ok: true; grant: PairingGrant; ledger: AuthorityLedgerRecord }
       | { ok: false; code: 'CONFIRMATION_REQUIRED' | 'INVALID_INPUT'; candidatePartitionId?: string; error: string }
     >('pairProfile', [input]);
+    if (!res.ok) return res;
+    return { ...res, ledger: redactLedgerRecall(res.ledger)! };
   }
 
   listPairings() {
     return this.callWorker<PairingGrant[]>('listPairings', []);
+  }
+
+  async grantRecallManagement(
+    pairingId: string,
+    options?: {
+      expectedPartitionId?: string;
+      expectedSessionEpoch?: number;
+      expectedAuthRev?: number;
+    },
+  ) {
+    const res = await this.callWorker<
+      | { ok: true; grant: PairingGrant; token: AuthRequestToken }
+      | { ok: false; code: 'UNPAIRED' | 'FORBIDDEN'; error: string }
+    >('grantRecallManagement', [pairingId, options]);
+    if (res.ok) {
+      this.clearPairingWatches(pairingId);
+      this.notifyChange();
+    }
+    return res;
+  }
+
+  async revokeRecallManagement(pairingId: string) {
+    const res = await this.callWorker<
+      | { ok: true; grant: PairingGrant }
+      | { ok: false; code: 'UNPAIRED'; error: string }
+    >('revokeRecallManagement', [pairingId]);
+    if (res.ok) {
+      this.clearPairingWatches(pairingId);
+      this.notifyChange();
+    }
+    return res;
   }
 
   async cancelUncommitted(partitionId: string, migrationId: string) {
@@ -391,9 +521,92 @@ export class LocalCoreService {
 
   revokePairing(pairingId: string, nowMs?: number) {
     return this.callWorker<{ ok: boolean }>('revokePairing', [pairingId, nowMs]).then(result => {
-      if (result.ok) this.notifyChange();
+      if (result.ok) {
+        this.clearPairingWatches(pairingId);
+        this.notifyChange();
+      }
       return result;
     });
+  }
+
+  getPartitionRevision(partitionId: string): number {
+    return this.partitionRevisions.get(partitionId) ?? 0;
+  }
+
+  registerPeerPartitionWatch(
+    socket: Socket | undefined,
+    partitionId: string,
+    pairingId: string,
+  ): number {
+    const rev = this.getPartitionRevision(partitionId);
+    if (!socket || socket.destroyed) return rev;
+    let bucket = this.peerWatches.get(socket);
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.peerWatches.set(socket, bucket);
+    }
+    bucket.set(partitionId, pairingId);
+    return rev;
+  }
+
+  unregisterPeerPartitionWatch(socket: Socket | undefined, partitionId?: string): void {
+    if (!socket) return;
+    if (partitionId === undefined) {
+      this.peerWatches.delete(socket);
+      return;
+    }
+    const bucket = this.peerWatches.get(socket);
+    if (!bucket) return;
+    bucket.delete(partitionId);
+    if (bucket.size === 0) {
+      this.peerWatches.delete(socket);
+    }
+  }
+
+  private clearPairingWatches(pairingId: string): void {
+    for (const [sock, bucket] of this.peerWatches) {
+      for (const [partId, watchedPairingId] of bucket) {
+        if (watchedPairingId === pairingId) {
+          bucket.delete(partId);
+        }
+      }
+      if (bucket.size === 0) {
+        this.peerWatches.delete(sock);
+      }
+    }
+  }
+
+  private clearPartitionWatches(partitionId: string): void {
+    for (const [sock, bucket] of this.peerWatches) {
+      bucket.delete(partitionId);
+      if (bucket.size === 0) {
+        this.peerWatches.delete(sock);
+      }
+    }
+  }
+
+  notifyPartitionInvalidated(partitionId: string): number {
+    const nextRev = (this.partitionRevisions.get(partitionId) ?? 0) + 1;
+    this.partitionRevisions.set(partitionId, nextRev);
+    const frame: PartitionInvalidationEvent = {
+      event: true,
+      type: 'core.partitionInvalidated',
+      partitionId,
+      revision: nextRev,
+    };
+    for (const [sock, bucket] of this.peerWatches) {
+      if (sock.destroyed) {
+        this.peerWatches.delete(sock);
+        continue;
+      }
+      if (!bucket.has(partitionId)) continue;
+      try {
+        writeNativeFrame(sock, frame);
+      } catch {
+        /* ignore closing peer socket */
+      }
+    }
+    return nextRev;
   }
 
   verifyAuth(token: AuthRequestToken, capability: PairingCapability) {
@@ -402,24 +615,34 @@ export class LocalCoreService {
     >('verifyAuth', [token, capability]);
   }
 
-  bookmarkUpsert(input: BookmarkUpsertInput) {
-    return this.callWorker<StorageResult<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number }>>(
-      'bookmarkUpsert',
-      [input],
-    );
+  async bookmarkUpsert(input: BookmarkUpsertInput) {
+    const res = await this.callWorker<
+      StorageResult<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number }>
+    >('bookmarkUpsert', [input]);
+    if (res.ok && !res.superseded) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
-  bookmarkUpdateState(input: BookmarkUpdateStateInput) {
-    return this.callWorker<
+  async bookmarkUpdateState(input: BookmarkUpdateStateInput) {
+    const res = await this.callWorker<
       StorageResult<{ saveId: string; superseded?: boolean; postId: string; status: StoredBookmarkRecord['status']; updatedRev: number; cancelledReminders: number }>
     >('bookmarkUpdateState', [input]);
+    if (res.ok && !res.superseded) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
-  bookmarkDelete(input: BookmarkDeleteInput) {
-    return this.callWorker<StorageResult<{ deletedSaveId: string; superseded?: boolean; postId: string; deletedAtMs: number }>>(
-      'bookmarkDelete',
-      [input],
-    );
+  async bookmarkDelete(input: BookmarkDeleteInput) {
+    const res = await this.callWorker<
+      StorageResult<{ deletedSaveId: string; superseded?: boolean; postId: string; deletedAtMs: number }>
+    >('bookmarkDelete', [input]);
+    if (res.ok && !res.superseded) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
   getBookmark(partitionId: string, postId: string) {
@@ -431,9 +654,22 @@ export class LocalCoreService {
       partitionId: string;
       mutationId: string;
       postId: string;
-      status: StoredBookmarkRecord['status'];
-      updatedRev: number;
+      saveId: string;
+      superseded: boolean;
+      operation: 'delete' | 'state' | 'upsert';
+      status?: StoredBookmarkRecord['status'];
+      updatedRev?: number;
     } | null>('getAppliedMutation', [partitionId, mutationId]);
+  }
+
+  getAppliedRecallMutation(input: {
+    partitionId: string;
+    mutationId: string;
+    actorId: string;
+    canManage: boolean;
+    canImport: boolean;
+  }) {
+    return this.callWorker<ReconciledRecallMutation | null>('getAppliedRecallMutation', [input]);
   }
 
   storeMediaAsset(input: MediaStoreInput) {
@@ -442,29 +678,124 @@ export class LocalCoreService {
     >('storeMediaAsset', [input]);
   }
 
-  footprintRecord(input: FootprintRecordInput) {
-    return this.callWorker<StorageResult<{ countAfterWrite: number }>>('footprintRecord', [input]);
+  async footprintRecord(input: FootprintRecordInput) {
+    const res = await this.callWorker<StorageResult<{ countAfterWrite: number }>>('footprintRecord', [input]);
+    if (res.ok) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
-  footprintControl(input: FootprintControlInput) {
-    return this.callWorker<
+  async footprintControl(input: FootprintControlInput) {
+    const res = await this.callWorker<
       StorageResult<{
         footprintState: AuthorityLedgerRecord['footprintState'];
         clearEpoch: number;
         footprintMutationRev: number;
       }>
     >('footprintControl', [input]);
+    if (res.ok) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
   }
 
-  timelineImportBatch(input: TimelineImportBatchInput) {
-    return this.callWorker<StorageResult<{ added: number; updated: number; skipped: number }>>(
+  async timelineImportBatch(input: TimelineImportBatchInput) {
+    const res = await this.callWorker<StorageResult<{ added: number; updated: number; skipped: number }>>(
       'timelineImportBatch',
       [input],
     );
+    if (res.ok && (res.added > 0 || res.updated > 0)) {
+      this.notifyPartitionInvalidated(input.partitionId);
+    }
+    return res;
+  }
+
+  async recall(request: RecallRequest, context: RecallContext): Promise<RecallReply> {
+    if (!this.isReady()) {
+      return {
+        ok: false,
+        error: 'CORE_UNAVAILABLE',
+        code: 'CORE_UNAVAILABLE',
+      };
+    }
+    try {
+      const res = await this.callWorker<RecallReply>('recall', [request, context]);
+      // Notify partition watchers for either writer. Only the socket dispatcher
+      // needs to tell the desktop about external edits. Local edits and reminder
+      // ticks are already handled by the desktop recall controller.
+      if (res.ok && !res.superseded && (request.op === 'update' || request.op === 'import')) {
+        this.notifyPartitionInvalidated(request.partitionId);
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'CORE_UNAVAILABLE' || msg === 'TIMEOUT_UNCONFIRMED') {
+        return { ok: false, error: msg, code: msg };
+      }
+      throw err;
+    }
+  }
+
+  getRecallHost(): Promise<RecallHostState | undefined> {
+    return this.callWorker<RecallHostState | undefined>('getRecallHost', []);
+  }
+
+  listRecallPartitions(): Promise<RecallPartition[]> {
+    return this.callWorker<RecallPartition[]>('listRecallPartitions', []);
   }
 
   searchPartition(input: SearchPartitionInput) {
     return this.callWorker<StorageResult<SearchPartitionResult>>('searchPartition', [input]);
+  }
+
+  async queryBookmarkLiveInsights(input: {
+    partitionId: string;
+    timeZone: string;
+    nowMs?: number;
+    expectedAuthorityEpoch?: number;
+  }): Promise<BookmarkLiveInsightsSnapshotResult> {
+    if (!this.isReady()) {
+      return {
+        ok: false,
+        code: 'CORE_UNAVAILABLE',
+        error: '本地数据服务不可用，暂时无法读取或修改统计',
+      };
+    }
+    const nowMs = input.nowMs ?? this.now();
+    try {
+      const res = await this.callWorker<BookmarkLiveInsightsWorkerResult>(
+        'queryBookmarkLiveInsights',
+        [
+          {
+            partitionId: input.partitionId,
+            nowMs,
+            timeZone: input.timeZone,
+            expectedAuthorityEpoch: input.expectedAuthorityEpoch,
+          },
+        ],
+      );
+      if (!res.ok) {
+        return res;
+      }
+      return {
+        ok: true,
+        partitionId: res.partitionId,
+        authorityEpoch: res.authorityEpoch,
+        partitionRevision: this.getPartitionRevision(res.partitionId),
+        summary: res.summary,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'CORE_UNAVAILABLE' || msg === 'TIMEOUT_UNCONFIRMED') {
+        return {
+          ok: false,
+          code: 'CORE_UNAVAILABLE',
+          error: '本地数据服务不可用，暂时无法读取或修改统计',
+        };
+      }
+      throw err;
+    }
   }
 
   listReminders(partitionId: string) {
@@ -475,28 +806,35 @@ export class LocalCoreService {
     return this.callWorker<StorageResult<{ reminderId: string }>>('addReminder', [record]);
   }
 
-  stageForwardMigration(input: {
+  async stageForwardMigration(input: {
     displayHandle: string;
     stableAccountId?: string | null;
     bundle: PartitionMigrationBundle;
     expectedSha256: string;
+    canManageRecall?: boolean;
     nowMs?: number;
   }) {
-    return this.callWorker<
+    const res = await this.callWorker<
       StorageResult<{ alreadyCommitted: boolean; ledger: AuthorityLedgerRecord }>
     >('stageForwardMigration', [input]);
+    if (!res.ok) return res;
+    return { ...res, ledger: redactLedgerRecall(res.ledger)! };
   }
 
-  abortForwardMigration(partitionId: string, migrationId: string, nowMs?: number) {
-    return this.callWorker<{ ok: true; ledger: AuthorityLedgerRecord | null }>(
+  async abortForwardMigration(partitionId: string, migrationId: string, nowMs?: number) {
+    const res = await this.callWorker<{ ok: true; ledger: AuthorityLedgerRecord | null }>(
       'abortForwardMigration',
       [partitionId, migrationId, nowMs],
     );
+    return { ...res, ledger: redactLedgerRecall(res.ledger) };
   }
 
   async commitForwardMigration(input: {
     partitionId: string;
     migrationId: string;
+    canManageRecall?: boolean;
+    callerStableAccountId?: string | null;
+    timeZone?: string;
     nowMs?: number;
   }) {
     const res = await this.callWorker<
@@ -504,59 +842,211 @@ export class LocalCoreService {
         ledger: AuthorityLedgerRecord;
         mergedStats: { bookmarks: number; validFootprints: number; activeReminders: number };
       }>
-    >('commitForwardMigration', [input]);
-    if (res.ok) {
-      this.onDataChanged?.();
-
-    }
-    return res;
+    >('commitForwardMigration', [
+      {
+        ...input,
+        timeZone: input.timeZone ?? this.timeZone(),
+      },
+    ]);
+    if (!res.ok) return res;
+    this.notifyPartitionInvalidated(input.partitionId);
+    this.onDataChanged?.();
+    return { ...res, ledger: redactLedgerRecall(res.ledger)! };
   }
 
-  freezeAndExportForReverseMigration(input: {
+  async freezeAndExportForReverseMigration(input: {
     partitionId: string;
     migrationId: string;
+    canManageRecall?: boolean;
+    callerStableAccountId?: string | null;
     nowMs?: number;
   }) {
-    return this.callWorker<
+    const res = await this.callWorker<
       StorageResult<{
         ledger: AuthorityLedgerRecord;
         bundle: PartitionMigrationBundle;
         bundleSha256: string;
       }>
     >('freezeAndExportForReverseMigration', [input]);
+    if (!res.ok) return res;
+    this.onDataChanged?.();
+    return { ...res, ledger: redactLedgerRecall(res.ledger)! };
   }
 
-  abortReverseMigration(partitionId: string, migrationId: string, nowMs?: number) {
-    return this.callWorker<StorageResult<{ ledger: AuthorityLedgerRecord }>>(
+  async abortReverseMigration(partitionId: string, migrationId: string, nowMs?: number) {
+    const res = await this.callWorker<StorageResult<{ ledger: AuthorityLedgerRecord }>>(
       'abortReverseMigration',
       [partitionId, migrationId, nowMs],
     );
+    if (!res.ok) return res;
+    this.onDataChanged?.();
+    return { ...res, ledger: redactLedgerRecall(res.ledger)! };
   }
 
-  async commitReverseMigration(partitionId: string, migrationId: string, nowMs?: number) {
+  async commitReverseMigration(
+    partitionId: string,
+    migrationId: string,
+    nowMs?: number,
+    canManageRecall?: boolean,
+    callerStableAccountId?: string | null,
+  ) {
     const res = await this.callWorker<StorageResult<{ ledger: AuthorityLedgerRecord }>>(
       'commitReverseMigration',
-      [partitionId, migrationId, nowMs],
+      [partitionId, migrationId, nowMs, canManageRecall, callerStableAccountId],
     );
-    if (res.ok) {
-      this.onDataChanged?.();
-
-    }
-    return res;
+    if (!res.ok) return res;
+    this.notifyPartitionInvalidated(partitionId);
+    this.clearPartitionWatches(partitionId);
+    this.onDataChanged?.();
+    return { ...res, ledger: redactLedgerRecall(res.ledger)! };
   }
 
   notifyChange() { this.onDataChanged?.(); }
   guiReady() { return this.options.guiReady?.() ?? false; }
 
+  async openRefCard(ctx: VerifiedOpenRefCardContext): Promise<OpenRefCardHostResult> {
+    if (!this.guiReady() || !this.options.openRefCard) {
+      return {
+        ok: false,
+        code: 'DESKTOP_GUI_OFFLINE',
+        error: '桌面参考窗未运行，未发送',
+      };
+    }
+    return await this.options.openRefCard(ctx);
+  }
+
   now() { return this.options.clock?.() ?? Date.now(); }
+  timeZone(): string {
+    const custom = this.options.timeZone?.();
+    if (typeof custom === 'string' && custom.trim().length > 0) {
+      return custom.trim();
+    }
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch {
+      return 'UTC';
+    }
+  }
   private approvalPending = false;
+
+  async requestRecallGrant(
+    reqId: string,
+    topAuth: AuthRequestToken | undefined,
+    rawPayload: unknown,
+  ): Promise<SocketRpcResponse> {
+    const payloadObj =
+      rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+        ? (rawPayload as Record<string, unknown>)
+        : undefined;
+    const payloadAuth =
+      payloadObj?.auth && typeof payloadObj.auth === 'object' && !Array.isArray(payloadObj.auth)
+        ? (payloadObj.auth as AuthRequestToken)
+        : undefined;
+
+    if (
+      topAuth &&
+      payloadAuth &&
+      (topAuth.pairingId !== payloadAuth.pairingId ||
+        topAuth.partitionId !== payloadAuth.partitionId ||
+        topAuth.sessionEpoch !== payloadAuth.sessionEpoch ||
+        topAuth.authRev !== payloadAuth.authRev)
+    ) {
+      return { reqId, ok: false, code: 'FORBIDDEN', error: '认证凭据不一致' };
+    }
+    const auth = topAuth ?? payloadAuth;
+    if (!auth) {
+      return { reqId, ok: false, code: 'UNPAIRED', error: '未提供配对凭据' };
+    }
+    if (
+      typeof auth.pairingId !== 'string' ||
+      auth.pairingId.length === 0 ||
+      !isValidPartitionId(auth.partitionId) ||
+      typeof auth.sessionEpoch !== 'number' ||
+      !Number.isSafeInteger(auth.sessionEpoch) ||
+      typeof auth.authRev !== 'number' ||
+      !Number.isSafeInteger(auth.authRev) ||
+      auth.authRev < 1
+    ) {
+      return { reqId, ok: false, code: 'INVALID_INPUT', error: '配对凭据格式无效' };
+    }
+    if (
+      payloadObj?.partitionId !== undefined &&
+      payloadObj.partitionId !== auth.partitionId
+    ) {
+      return { reqId, ok: false, code: 'FORBIDDEN', error: '目标分区与配对凭据不匹配' };
+    }
+
+    const pairings = await this.listPairings();
+    const grant = pairings.find(g => g.pairingId === auth.pairingId);
+    if (!grant || grant.revokedAtMs !== null) {
+      return { reqId, ok: false, code: 'UNPAIRED', error: '该浏览器配置尚未配对或已被撤销授权' };
+    }
+    if (grant.partitionId !== auth.partitionId || grant.sessionEpoch !== auth.sessionEpoch) {
+      return { reqId, ok: false, code: 'FORBIDDEN', error: '分区或会话纪元不匹配' };
+    }
+    if (
+      !grant.capabilities.includes('read_search') ||
+      !grant.capabilities.includes('manage_settings')
+    ) {
+      return {
+        reqId,
+        ok: false,
+        code: 'FORBIDDEN',
+        error: '缺少 read_search 或 manage_settings 基础权限，请在桌面配对管理中检查权限',
+      };
+    }
+
+    // Standard request matches current `grant.authRev`.
+    // Lost-receipt recovery (`auth.authRev < grant.authRev` while `recallManagementGranted === true`)
+    // NEVER silently hands out new credentials: it MUST still pass a fresh Desktop confirmation (`isReissue = true`).
+    let isReissue: boolean;
+    if (auth.authRev === grant.authRev) {
+      isReissue = grant.recallManagementGranted === true;
+    } else if (auth.authRev < grant.authRev && grant.recallManagementGranted === true) {
+      isReissue = true;
+    } else {
+      return { reqId, ok: false, code: 'FORBIDDEN', error: '授权版本已失效，请重新握手对账' };
+    }
+
+    if (this.approvalPending) {
+      return { reqId, ok: false, code: 'BUSY', error: '已有待确认的桌面授权请求' };
+    }
+    this.approvalPending = true;
+    try {
+      const expectedAuthRev = grant.authRev;
+      const proposal: RecallGrantProposal = {
+        pairingId: grant.pairingId,
+        profileLabel: grant.profileLabel,
+        partitionId: grant.partitionId,
+        displayHandle: grant.displayHandle,
+        stableAccountId: grant.stableAccountId,
+        capabilities: grant.capabilities,
+        currentAuthRev: expectedAuthRev,
+        ...(isReissue ? { isReissue: true } : {}),
+      };
+      if (!(await this.options.approveRecallGrant?.(proposal))) {
+        return { reqId, ok: false, code: 'FORBIDDEN', error: '桌面端拒绝授予那年今日管理权限' };
+      }
+      const out = await this.grantRecallManagement(grant.pairingId, {
+        expectedPartitionId: grant.partitionId,
+        expectedSessionEpoch: grant.sessionEpoch,
+        expectedAuthRev,
+      });
+      if (!out.ok) {
+        return { reqId, ok: false, code: out.code, error: out.error };
+      }
+      return { reqId, ok: true, data: out };
+    } finally {
+      this.approvalPending = false;
+    }
+  }
 
   async requestPairing(reqId: string, value: unknown): Promise<SocketRpcResponse> {
     const p = value as Partial<PairingProposal>;
     const handle = typeof p?.incomingHandle === 'string' && handleOf(p.incomingHandle);
     if (!handle || typeof p.profileLabel !== 'string' || !/^[^\p{C}]{1,64}$/u.test(p.profileLabel)
       || !isValidPartitionId(p.requestedPartitionId)) return { reqId, ok: false, code: 'INVALID_INPUT' };
-    const capabilities = p.capabilities ?? ['read_search', 'write_bookmarks', 'import_delete'];
+    const capabilities = p.capabilities ?? ['send_ref_card', 'read_search', 'write_bookmarks', 'import_delete'];
     if (!Array.isArray(capabilities) || !capabilities.length || !capabilities.every(c => ALL_PAIRING_CAPABILITIES.includes(c))) {
       return { reqId, ok: false, code: 'INVALID_INPUT' };
     }
@@ -568,20 +1058,62 @@ export class LocalCoreService {
     this.approvalPending = true;
     try {
       const partitions = await this.listPartitions();
+      const preflights = await Promise.all(
+        partitions.map(item => this.inspectPartitionRecallPreflight(item.partitionId)),
+      );
       const target = partitions.find(item => item.partitionId === p.requestedPartitionId);
-      if (target && handleOf(target.displayHandle) !== handle ||
-          account && target?.stableAccountId && account !== target.stableAccountId ||
-          account && partitions.some(item => item.stableAccountId === account && item.partitionId !== p.requestedPartitionId)) {
+      const targetPreflight = preflights.find(
+        item => item.ledger?.partitionId === p.requestedPartitionId,
+      );
+      if (targetPreflight?.recallCorrupted || targetPreflight?.identityConflict) {
+        return { reqId, ok: false, code: 'INVALID_INPUT' };
+      }
+      const targetOwnerId =
+        targetPreflight?.effectiveStableAccountId ?? target?.stableAccountId ?? null;
+      const renaming = target && handleOf(target.displayHandle) !== handle;
+      if (
+        (renaming && (p.confirmVerifiedRename !== true || !account || account !== targetOwnerId ||
+          target.migrationPhase !== 'IDLE')) ||
+        (account && targetOwnerId && account !== targetOwnerId) ||
+        (account &&
+          preflights.some(
+            item =>
+              item.ledger?.partitionId !== p.requestedPartitionId &&
+              item.effectiveStableAccountId === account,
+          ))
+      ) {
         return { reqId, ok: false, code: 'FORBIDDEN' };
       }
-      const proposal: PairingProposal = { profileLabel: p.profileLabel, incomingHandle: handle,
-        requestedPartitionId: p.requestedPartitionId, capabilities, incomingStableAccountId: account,
-        existing: target && { displayHandle: target.displayHandle, mode: target.mode } };
-      if (!await this.options.approvePairing?.(proposal)) return { reqId, ok: false, code: 'FORBIDDEN' };
-      const out = await this.pairProfile({ ...proposal, explicitConfirmPartitionId: proposal.requestedPartitionId,
-        confirmedMode: target?.mode ?? null, nowMs: this.now() });
+      const proposal: PairingProposal = {
+        profileLabel: p.profileLabel,
+        incomingHandle: handle,
+        requestedPartitionId: p.requestedPartitionId,
+        capabilities: [...capabilities],
+        incomingStableAccountId: account,
+        existing: target && { displayHandle: target.displayHandle, mode: target.mode },
+      };
+      if (!(await this.options.approvePairing?.(proposal))) return { reqId, ok: false, code: 'FORBIDDEN' };
+      const out = await this.pairProfile({
+        profileLabel: proposal.profileLabel,
+        incomingHandle: proposal.incomingHandle,
+        incomingStableAccountId: proposal.incomingStableAccountId,
+        requestedPartitionId: proposal.requestedPartitionId,
+        capabilities: proposal.capabilities,
+        recallManagementGranted: false,
+        explicitConfirmPartitionId: proposal.requestedPartitionId,
+        confirmedMode: target?.mode ?? null,
+        ...(renaming ? { confirmedPreviousHandle: target.displayHandle } : {}),
+        nowMs: this.now(),
+      });
       if (!out.ok) return { reqId, ok: false, code: out.code, error: out.error };
-      return { reqId, ok: true, data: out };
+      return {
+        reqId,
+        ok: true,
+        data: {
+          ...out,
+          ledger: redactLedgerRecall(out.ledger)!,
+        },
+      };
     } finally {
       this.approvalPending = false;
     }
@@ -591,8 +1123,18 @@ export class LocalCoreService {
     return this.callWorker<StorageResult<Record<string, unknown>>>('mediaBatch', [pairingId, input]);
   }
 
-  transfer(op: string, input: unknown) {
-    return this.callWorker<StorageResult<Record<string, unknown>>>('transfer', [op, input]);
+  async transfer(op: string, input: unknown) {
+    const res = await this.callWorker<StorageResult<Record<string, unknown>>>('transfer', [op, input]);
+    if (res.ok && op === 'core.reverseMigrateFreezeAndExport') {
+      this.onDataChanged?.();
+    }
+    if (res.ok && 'ledger' in res) {
+      return {
+        ...res,
+        ledger: redactLedgerRecall(res.ledger as AuthorityLedgerRecord | null),
+      };
+    }
+    return res;
   }
 
   claimMigration(token: AuthRequestToken, id: string, direction: string, create: boolean) {
@@ -616,6 +1158,7 @@ export class LocalCoreService {
       sock.destroy();
     }
     this.peers.clear();
+    this.peerWatches.clear();
 
     if (this.server) {
       const srv = this.server;

@@ -1,0 +1,152 @@
+.xh-workbench .xh-sidebar {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.xh-workbench .xh-sidebar > * {
+  flex-shrink: 0;
+}
+
+.xh-sidebar .xh-sidebar-kbd,
+.xh-sidebar-account {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.xh-sidebar .xh-sidebar-kbd {
+  max-width: 78px;
+  line-height: 18px;
+}
+
+.xh-sidebar-account {
+  font: 12.5px var(--xh-font-mono);
+}
+
+.xh-library-guide.xh-connect-guide {
+  max-width: 450px;
+  padding: 24px 0;
+  text-wrap: pretty;
+}
+
+.xh-connect-guide h2,
+.xh-settings-header h2 {
+  margin: 0 0 4px;
+  color: var(--xh-text-primary);
+  font-weight: 600;
+  font-size: 18px;
+}
+
+.xh-connect-guide ol {
+  display: grid;
+  gap: 12px;
+  margin: 22px 0 0;
+  padding: 18px 8px 0 26px;
+  border-top: 1px solid var(--xh-border);
+  color: var(--xh-text-secondary);
+  font-size: 13.5px;
+  text-align: left;
+  line-height: 1.75;
+}
+
+.xh-connect-guide li {
+  padding-left: 5px;
+}
+
+.xh-connect-guide li::marker {
+  color: var(--xh-accent);
+  font-weight: 600;
+}
+
+.xh-settings-inner {
+  overflow-wrap: anywhere;
+}
+
+.xh-settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--xh-border);
+  padding-bottom: 14px;
+}
+
+.xh-settings-inner p {
+  margin: 2px 0 0;
+  color: var(--xh-text-muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+
+.xh-settings-inner p[role="alert"] {
+  color: var(--xh-danger-text);
+}
+
+.xh-settings-inner p[role="status"] {
+  color: var(--xh-accent);
+}
+
+.xh-settings-inner .xh-segmented {
+  flex: none;
+}
+
+.xh-settings-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: end;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.xh-shortcut-presets {
+  max-width: 52%;
+}
+
+.xh-custom-shortcut {
+  width: 248px;
+}
+
+.xh-custom-shortcut input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--xh-border-strong);
+  background: var(--xh-canvas);
+  font-size: 12.5px;
+}
+
+.xh-settings-inner summary:focus-visible {
+  outline: 2px solid var(--xh-focus-ring);
+  outline-offset: 3px;
+}
+
+@media (min-width: 861px) {
+  .xh-sidebar .xh-sidebar-kbd {
+    display: block;
+  }
+}
+
+@media (max-width: 660px) {
+  .xh-settings-inner .xh-settings-row:has(.xh-settings-actions) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .xh-settings-actions {
+    max-width: 100%;
+    justify-content: start;
+  }
+
+  .xh-shortcut-presets button {
+    max-width: 100%;
+    height: auto;
+    min-height: 30px;
+    white-space: normal;
+  }
+}

@@ -3,6 +3,7 @@ import { evaluateUnifiedPartitionSearch, normalizeRepoKey, parseMonthQuery } fro
 import type { SearchPartitionInput, StoredFootprintRecord, StoredTimelineRecord } from '@xh/contracts';
 
 import type { SqliteCoreEngine } from '../database';
+import { rowToTimelineRecord } from '../repositories/recall';
 
 export function searchPartition(this: SqliteCoreEngine, input: SearchPartitionInput) {
   const nowMs = input.nowMs ?? Date.now();
@@ -21,12 +22,13 @@ export function searchPartition(this: SqliteCoreEngine, input: SearchPartitionIn
   if (ledger.mode !== 'SHARED_SQLITE' || ledger.migrationPhase !== 'IDLE') {
     return { ok: false as const, code: 'MIGRATION_FROZEN' as const, error: '共享分区尚未就绪' };
   }
-  const ids = candidates(this, input, nowMs, ledger.footprintState !== 'off', ledger.clearEpoch, ledger.dailyDigestEnabled);
+  const showTimeline = ledger.recall?.timelineEnabled !== false;
+  const ids = candidates(this, input, nowMs, showTimeline, ledger.footprintState !== 'off', ledger.clearEpoch, ledger.dailyDigestEnabled);
   const select = (table: string) => this.db.prepare('SELECT * FROM ' + table +
     ' WHERE partition_id=? AND post_id IN (SELECT value FROM json_each(?))').all(input.partitionId, ids);
   const bmRows = select('bm_items');
   const fpRows = select('fh_entries');
-  const tmRows = select('tm_posts');
+  const tmRows = showTimeline ? select('tm_posts') : [];
   const media = new Map<string, string[]>();
   for (const row of select('bm_media_links')) {
     const key = row.post_id + ':' + String(row.save_id);
@@ -50,20 +52,7 @@ export function searchPartition(this: SqliteCoreEngine, input: SearchPartitionIn
     expiresAtMs: Number(r.expires_at_ms),
     clearEpoch: Number(r.clear_epoch),
   }));
-  const timelines: StoredTimelineRecord[] = tmRows.map(r => ({
-    partitionId: String(r.partition_id),
-    postId: String(r.post_id),
-    authorHandle: String(r.author_handle),
-    authorName: String(r.author_name),
-    publishedDate: String(r.published_date),
-    publishedMonth: String(r.published_month),
-    text: String(r.text),
-    isExcerpt: Number(r.is_excerpt) === 1,
-    codeSnippet: r.code_snippet ? String(r.code_snippet) : undefined,
-    externalLinks: JSON.parse(String(r.external_links_json)) as ExternalLink[],
-    source: r.source as 'official_archive' | 'web_passive',
-    updatedAtMs: Number(r.updated_at_ms),
-  }));
+  const timelines: StoredTimelineRecord[] = tmRows.map(r => rowToTimelineRecord(r));
 
   const out = evaluateUnifiedPartitionSearch({
     ledger,
@@ -84,7 +73,7 @@ export function searchPartition(this: SqliteCoreEngine, input: SearchPartitionIn
 // Preselect IDs only. Hydrate all sources for each ID so a match keeps composite badges and links.
 // An empty page's top 50 by max(source time) must occur in at least one source's top 50.
 function candidates({ db }: SqliteCoreEngine, input: SearchPartitionInput, now: number,
-  showFootprints: boolean, epoch: number, digest: boolean) {
+  showTimeline: boolean, showFootprints: boolean, epoch: number, digest: boolean) {
   const id = input.partitionId!;
   const scope = input.scope ?? 'all';
   const bookmarkFilter = input.bookmarkFilter ?? 'all';
@@ -94,8 +83,8 @@ function candidates({ db }: SqliteCoreEngine, input: SearchPartitionInput, now: 
   }
   const allSources: [string, string, string, number[]][] = [
     ['bm_items', 'saved_at_ms', '', []],
-    ['tm_posts', 'updated_at_ms', '', []],
   ];
+  if (showTimeline) allSources.push(['tm_posts', 'updated_at_ms', '', []]);
   if (showFootprints) {
     allSources.push(['fh_entries', 'seen_at_ms', ' AND clear_epoch=? AND expires_at_ms>?', [epoch, now]]);
   }
@@ -111,7 +100,7 @@ function candidates({ db }: SqliteCoreEngine, input: SearchPartitionInput, now: 
     }
   }
 
-  if (scope === 'footprints' && !showFootprints) {
+  if ((scope === 'footprints' && !showFootprints) || (scope === 'timeline' && !showTimeline)) {
     return JSON.stringify([...ids]);
   }
 
@@ -131,9 +120,11 @@ function candidates({ db }: SqliteCoreEngine, input: SearchPartitionInput, now: 
         include(
           "SELECT post_id FROM bm_items WHERE partition_id=? AND external_links_json != '[]' ORDER BY saved_at_ms DESC, post_id DESC LIMIT 250",
         );
-        include(
-          "SELECT b.post_id AS post_id FROM bm_items b JOIN tm_posts t ON t.partition_id=b.partition_id AND t.post_id=b.post_id WHERE b.partition_id=? AND t.external_links_json != '[]' ORDER BY b.saved_at_ms DESC, b.post_id DESC LIMIT 250",
-        );
+        if (showTimeline) {
+          include(
+            "SELECT b.post_id AS post_id FROM bm_items b JOIN tm_posts t ON t.partition_id=b.partition_id AND t.post_id=b.post_id WHERE b.partition_id=? AND t.external_links_json != '[]' ORDER BY b.saved_at_ms DESC, b.post_id DESC LIMIT 250",
+          );
+        }
         if (showFootprints) {
           include(
             "SELECT b.post_id AS post_id FROM bm_items b JOIN fh_entries f ON f.partition_id=b.partition_id AND f.post_id=b.post_id WHERE b.partition_id=? AND f.clear_epoch=? AND f.expires_at_ms>? AND f.external_links_json != '[]' ORDER BY b.saved_at_ms DESC, b.post_id DESC LIMIT 250",
@@ -190,7 +181,7 @@ function candidates({ db }: SqliteCoreEngine, input: SearchPartitionInput, now: 
     return { clause: '', extraParams: [] };
   }
 
-  if (month) {
+  if (month && showTimeline) {
     const { clause, extraParams } = scopeMembershipClause('tm_posts');
     include('SELECT post_id FROM tm_posts WHERE partition_id=? AND published_month=?' + clause, month, ...extraParams);
   }

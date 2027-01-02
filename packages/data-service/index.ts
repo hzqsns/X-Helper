@@ -1,3 +1,12 @@
 export { LocalCoreService } from './server/service';
-export type { LocalCoreServiceOptions } from './server/service';
-export type { PairingProposal } from './server/service';
+export type {
+  LocalCoreServiceOptions,
+  OpenRefCardHostResult,
+  PairingProposal,
+  RecallGrantProposal,
+  VerifiedOpenRefCardContext,
+} from './server/service';
+export type {
+  BookmarkLiveInsightsSnapshotResult,
+  ReconciledRecallMutation,
+} from './engine/models';

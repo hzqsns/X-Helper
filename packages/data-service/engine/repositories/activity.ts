@@ -1,5 +1,5 @@
 import { checkSampling, planFootprintChange } from '@xh/domain/footprints';
-import { mergeTimelineContent } from '@xh/domain/timeline';
+import { mergeTimelineContent, parseGregorianDate } from '@xh/domain/timeline';
 import { handleOf } from '@xh/domain';
 import type { ExternalLink } from '@xh/contracts';
 import { FOOTPRINT_MAX_ITEMS, FOOTPRINT_TTL_MS, isValidPostId } from '@xh/contracts';
@@ -110,10 +110,18 @@ export function timelineImportBatch(this: SqliteCoreEngine, input: TimelineImpor
         .prepare('SELECT * FROM tm_posts WHERE partition_id = ? AND post_id = ?')
         .get(input.partitionId, p.postId) as Record<string, unknown> | undefined;
 
-      const publishedMonth = p.publishedDate.slice(0, 7);
+      const parsedDate = parseGregorianDate(p.publishedDate);
+      const publishedMonth = parsedDate ? parsedDate.publishedMonth : p.publishedDate.slice(0, 7);
       if (!existing) {
+        // Legacy @handle-only endpoint: NEVER write author_account_id or forge On-This-Day Recall ownership!
         this.db
-          .prepare('INSERT INTO tm_posts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .prepare(
+            `INSERT INTO tm_posts (
+               partition_id, post_id, author_handle, author_name, published_date, published_month,
+               text, is_excerpt, code_snippet, external_links_json, source, updated_at_ms,
+               published_at_ms, author_account_id, month_day, published_year, meta_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL)`,
+          )
           .run(
             input.partitionId,
             p.postId,
@@ -127,9 +135,20 @@ export function timelineImportBatch(this: SqliteCoreEngine, input: TimelineImpor
             JSON.stringify(p.externalLinks),
             p.source,
             nowMs,
+            parsedDate ? parsedDate.monthDay : null,
+            parsedDate ? parsedDate.year : null,
           );
         added += 1;
       } else {
+        // Never allow legacy @handle-only `timelineImportBatch` to mutate or pollute an already verified `authorAccountId` record!
+        if (
+          existing.author_account_id !== null &&
+          existing.author_account_id !== undefined &&
+          String(existing.author_account_id).trim().length > 0
+        ) {
+          skipped += 1;
+          continue;
+        }
         const exIsExcerpt = Number(existing.is_excerpt) === 1;
         const exText = String(existing.text);
         const exLinks = JSON.parse(String(existing.external_links_json)) as ExternalLink[];

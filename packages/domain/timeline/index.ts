@@ -16,3 +16,58 @@ export function mergeTimelineContent(
     externalLinks: [...links.values()],
   };
 }
+
+export {
+  DEFAULT_RECALL_PAGE_LIMIT,
+  MAX_RECALL_PAGE_LIMIT,
+  canAppendRecallPage,
+  classifySelfOriginalPost,
+  compareRecallItems,
+  daysInGregorianMonth,
+  evaluateHiddenRecallView,
+  evaluateOnThisDayRecall,
+  findVisibleRecallPostDetail,
+  formatCivilDateAtUtcOffset,
+  groupRecallItemsByYear,
+  isGregorianLeapYear,
+  isTrustedTimelineSource,
+  isValidGregorianDate,
+  isValidMonthDay,
+  mergeRecallCandidatePost,
+  mergeRecallTimelineBatch,
+  normalizePublishedAtMs,
+  parseGregorianDate,
+  resolvePartitionSelfThreads,
+  type ParsedGregorianDate,
+  type RecallCandidatePost,
+  type RecallEmptyReason,
+  type RecallErrorCode,
+  type RecallEvaluateInput,
+  type RecallEvaluationData,
+  type RecallHiddenDateSummary,
+  type RecallHiddenViewData,
+  type RecallPostItem,
+  type RecallQueryScope,
+  type RecallResult,
+  type RecallSuppressionRules,
+  type RecallYearGroup,
+  type RecallYearSummary,
+  type SelfOriginalPostKind,
+  type SelfPostClassificationContext,
+  type SelfPostClassificationInput,
+  type SelfPostClassificationVerdict,
+  type SelfPostExclusionReason,
+  type TimelinePostSource,
+} from './recall';
+export * from './archive';
+export * from './service';
+export * from './delivery';
+export {
+  hasRecallManagementGrant,
+  mergeMigratedTimelineRecords,
+  migrationRequiresRecallGrant,
+  resolveMigratedRecallState,
+  verifyMigrationRecallIntegrity,
+  type MigrationRecallIntegrityInput,
+  type MigrationRecallIntegrityResult,
+} from '../migration';
