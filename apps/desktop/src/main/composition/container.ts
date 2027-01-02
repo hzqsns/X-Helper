@@ -188,7 +188,13 @@ export function startDesktop() {
         if (!localCore?.isReady() || coreUnavailable) {
           return { ok: false, code: 'CORE_UNAVAILABLE', error: '桌面服务不可用，暂时无法读取回顾' };
         }
-        return await localCore.recall(request, context);
+        const reply = await localCore.recall(request, context);
+        if (reply.ok && !reply.superseded && (request.op === 'update' || request.op === 'import')) {
+          // Refresh the library before the controller broadcasts this edit. A second,
+          // deferred authority change would cancel the next year query.
+          await refreshCoreLibrarySnapshot();
+        }
+        return reply;
       },
       getRecallHost: async () => {
         if (!localCore?.isReady() || coreUnavailable) {

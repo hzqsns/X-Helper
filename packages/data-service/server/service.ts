@@ -721,18 +721,11 @@ export class LocalCoreService {
     }
     try {
       const res = await this.callWorker<RecallReply>('recall', [request, context]);
-      if (res.ok) {
-        if ((request.op === 'update' || request.op === 'import') && !res.superseded) {
-          this.notifyPartitionInvalidated(request.partitionId);
-          this.notifyChange();
-        } else if (
-          request.op === 'schedule' ||
-          request.op === 'tick' ||
-          request.op === 'verify' ||
-          request.op === 'settle'
-        ) {
-          this.notifyChange();
-        }
+      // Notify partition watchers for either writer. Only the socket dispatcher
+      // needs to tell the desktop about external edits. Local edits and reminder
+      // ticks are already handled by the desktop recall controller.
+      if (res.ok && !res.superseded && (request.op === 'update' || request.op === 'import')) {
+        this.notifyPartitionInvalidated(request.partitionId);
       }
       return res;
     } catch (err) {

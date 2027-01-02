@@ -35,7 +35,9 @@ describe('LocalCoreService and Socket RPC F05 recall integration', () => {
     cleanupDirs.push(dir);
     let clockNow = Date.UTC(2026, 11, 31, 8, 0, 0);
 
+    const onDataChanged = vi.fn();
     const svc1 = new LocalCoreService({
+      onDataChanged,
       userDataDir: dir,
       workerScriptPath: WORKER_SCRIPT_PATH,
       clock: () => clockNow,
@@ -101,7 +103,8 @@ describe('LocalCoreService and Socket RPC F05 recall integration', () => {
       ctx,
     );
     expect(plan0.ok).toBe(true);
-    await svc1.recall(
+    onDataChanged.mockClear();
+    const scheduled = await svc1.recall(
       {
         partitionId: 'part_01mori',
         authorityEpoch: 2,
@@ -113,6 +116,14 @@ describe('LocalCoreService and Socket RPC F05 recall integration', () => {
       },
       ctx,
     );
+
+    expect(scheduled.ok).toBe(true);
+    const tick = await svc1.recall({
+      partitionId: 'part_01mori', authorityEpoch: 2, querySeq: 3, op: 'tick', token: 'tick_test_123456',
+    }, ctx);
+    expect(tick.ok).toBe(true);
+    // A scheduler echo would retrigger notifyAuthorityChanged and another tick.
+    expect(onDataChanged).not.toHaveBeenCalled();
 
     await svc1.stop();
     activeServices.pop();
@@ -237,6 +248,7 @@ describe('LocalCoreService and Socket RPC F05 recall integration', () => {
 
     // 1. Profile A CAN import (holds `read_search` + `import_delete`) and read `summary`/`list`,
     //    even without `recallManagementGranted`
+    const remoteRefresh = vi.spyOn(svc, 'notifyChange');
     const impRes = await dispatchSocketRpc(svc, {
       reqId: 'r_imp',
       op: 'store.recall',
@@ -267,6 +279,9 @@ describe('LocalCoreService and Socket RPC F05 recall integration', () => {
       },
     });
     expect(impRes).toMatchObject({ ok: true, data: { ok: true, totalCount: 1 } });
+
+    expect(remoteRefresh).toHaveBeenCalledTimes(1);
+    remoteRefresh.mockClear();
 
     // ReadOnly profile CANNOT import
     expect(
@@ -330,6 +345,7 @@ describe('LocalCoreService and Socket RPC F05 recall integration', () => {
       ).toMatchObject({ ok: false, code: 'FORBIDDEN' });
     }
 
+    expect(remoteRefresh).not.toHaveBeenCalled();
     const bHide = await dispatchSocketRpc(svc, {
       reqId: 'r_b_hide',
       op: 'store.recall',
@@ -345,6 +361,7 @@ describe('LocalCoreService and Socket RPC F05 recall integration', () => {
         mutationId: 'm_b_hide_1',
       },
     });
+    expect(remoteRefresh).toHaveBeenCalledTimes(1);
     expect(bHide).toMatchObject({ ok: true, data: { ok: true, recallRev: 2, totalCount: 0 } });
 
     // `core.getAuthorityState` redacts `ledger.recall` details for Profile A while reporting `hasRecallState: true`

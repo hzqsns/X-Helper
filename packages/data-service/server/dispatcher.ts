@@ -265,6 +265,9 @@ async function handleStoreRecallRpc(
       data: reply,
     };
   }
+  if (!reply.superseded && (candidateRequest.op === 'update' || candidateRequest.op === 'import')) {
+    core.notifyChange();
+  }
   const envelope: SocketRpcResponse = { reqId, ok: true, data: reply };
   if (Buffer.byteLength(JSON.stringify(envelope), 'utf8') > MAX_CORE_FRAME_BYTES) {
     return {
