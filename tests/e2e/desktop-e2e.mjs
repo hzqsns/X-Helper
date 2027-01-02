@@ -280,7 +280,7 @@ try {
     // 5. Summon Quick Palette while Workbench + ReferenceWindow are both visible
     await workbench.evaluate(() => window.xhelperDesktop.summonPalette('ipc_test'));
     await palette.getByTestId('sample-watermark').waitFor();
-    const searchInput = palette.getByRole('textbox', { name: '搜索当前分区资料或输入命令' });
+    const searchInput = palette.getByRole('textbox', { name: '搜索当前账号的资料或输入命令' });
     await searchInput.fill('https://github.com/oven-sh/bun/issues/42');
     await palette.getByText('仓库: oven-sh/bun').waitFor();
     await palette.screenshot({ path: join(outDir, 'desktop-palette-light.png') });
@@ -366,7 +366,7 @@ try {
     await workbench.evaluate(() => window.xhelperDesktop.summonPalette('ipc_test'));
     palette = await findWin('palette');
     await palette.getByTestId('sample-watermark').waitFor();
-    const rebuiltInput = palette.getByRole('textbox', { name: '搜索当前分区资料或输入命令' });
+    const rebuiltInput = palette.getByRole('textbox', { name: '搜索当前账号的资料或输入命令' });
     const rebuiltVal = await rebuiltInput.inputValue();
     assert.equal(
       rebuiltVal,

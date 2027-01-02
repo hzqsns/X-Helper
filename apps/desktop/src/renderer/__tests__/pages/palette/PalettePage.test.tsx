@@ -224,3 +224,137 @@ it('archives from the actions menu and guards a repeated read shortcut using the
   expect(update).toHaveBeenCalledExactlyOnceWith({ ...target, status: 'read' });
   await act(async () => root.unmount());
 });
+
+it('binds early input only once and never searches another account with the previous query', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const calls: [string, string][] = [];
+  const select = vi.fn();
+  const render = (selectedPartitionId: string | null) => act(async () => root.render(
+    <QuickPaletteView theme="dark" partitions={PHASE1_SYNTHETIC_PARTITIONS} records={[]} storageStatus="ready"
+      initialQueryBuffer="my-initial-query" selectedPartitionId={selectedPartitionId} onSelectPartition={select}
+      host={{ copyText: vi.fn(), openExternalHttps: vi.fn(), dismissAndRestoreFocus: vi.fn() }}
+      search={async ({ partitionId, query }) => {
+        calls.push([partitionId, query]);
+        return {
+          status: 'ok', selectedPartition: PHASE1_SYNTHETIC_PARTITIONS.find(p => p.partitionId === partitionId)!,
+          normalizedRepoQuery: null, commands: [], dailyDigest: [], items: [], emptyReason: 'checked_no_match',
+        };
+      }} />,
+  ));
+  await render(null);
+  const input = container.querySelector('input')!;
+  const press = (key: string) => act(async () => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true, bubbles: true }));
+  });
+  await press('1');
+  expect(select).toHaveBeenCalledExactlyOnceWith('part_01mori');
+  expect(calls).toEqual([]);
+  await render('part_01mori');
+  expect(calls).toEqual([['part_01mori', 'my-initial-query']]);
+  expect(container.textContent).not.toContain('时间轴');
+  expect(container.textContent).not.toContain('足迹');
+  await render(null);
+  expect(input.value).toBe('');
+  expect(container.textContent).not.toContain('my-initial-query');
+  await render('part_02work');
+  expect(calls).toEqual([['part_01mori', 'my-initial-query'], ['part_02work', '']]);
+  expect(container.textContent).toContain('浏览足迹已关闭');
+  expect(container.textContent).not.toContain('时间轴');
+  expect(container.textContent).not.toContain('展开操作');
+
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setValue.call(input, 'work-only');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(calls.at(-1)).toEqual(['part_02work', 'work-only']);
+  await render('part_01mori');
+  expect(input.value).toBe('');
+  expect(calls).not.toContainEqual(['part_01mori', 'work-only']);
+  expect(calls.at(-1)).toEqual(['part_01mori', '']);
+  await act(async () => root.unmount());
+});
+
+it('keeps keyboard selection, menu numbers and original-post shortcuts in sync', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const copyText = vi.fn(async () => {});
+  const dismiss = vi.fn(async () => {});
+  const open = vi.fn(async () => ({ ok: false }));
+  await act(async () => root.render(
+    <QuickPaletteView theme="dark" partitions={PHASE1_SYNTHETIC_PARTITIONS} records={PHASE1_SYNTHETIC_RECORDS}
+      nowMs={SYNTHETIC_BASE_NOW_MS} selectedPartitionId="part_01mori" onSelectPartition={vi.fn()}
+      initialQueryBuffer="@perf_weekly"
+      host={{ copyText, dismissAndRestoreFocus: dismiss, openExternalHttps: open }} />,
+  ));
+  const input = container.querySelector('input')!;
+  const press = (key: string, options?: KeyboardEventInit) => act(async () => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true, bubbles: true, ...options }));
+  });
+  expect(container.querySelector('footer')?.textContent).toContain('选择外链 (2)');
+  input.setSelectionRange(0, 0);
+  await press('ArrowRight');
+  expect(container.querySelector('[role="menu"]')).toBeNull();
+  input.setSelectionRange(input.value.length, input.value.length);
+  await press('ArrowRight');
+  expect(container.querySelector('[role="menu"]')).not.toBeNull();
+  await press('Tab');
+  expect(container.querySelector('[role="menu"]')).toBeNull();
+  await press('Enter');
+  expect(container.querySelectorAll('[role="menuitem"]')).toHaveLength(2);
+  expect(copyText).not.toHaveBeenCalled();
+  await press('ArrowDown');
+  const current = document.getElementById(input.getAttribute('aria-activedescendant')!);
+  expect(current?.textContent).toContain('github.com/vitejs/vite');
+  await press('2');
+  expect(copyText).toHaveBeenCalledExactlyOnceWith('https://github.com/vitejs/vite');
+  expect(dismiss).toHaveBeenCalledExactlyOnceWith('copy_complete');
+  await press('Tab');
+  await press('Enter', { ctrlKey: true });
+  expect(copyText).toHaveBeenLastCalledWith('https://x.com/perf_weekly/status/900103');
+  await press('Tab');
+  await press('o', { ctrlKey: true });
+  expect(open).toHaveBeenCalledExactlyOnceWith('https://x.com/perf_weekly/status/900103');
+  expect(container.querySelector('footer')?.textContent).toContain('未能打开原帖');
+  await press('Tab');
+  await press('Escape');
+  expect(input.value).toBe('@perf_weekly');
+  expect(document.activeElement).toBe(input);
+  await press('Escape');
+  expect(input.value).toBe('');
+  await press('Escape');
+  expect(dismiss).toHaveBeenLastCalledWith('escape_cancel');
+  await act(async () => root.unmount());
+});
+
+it('does not copy an unmarked short link or dismiss on clipboard failure', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const copy = vi.fn(async () => { throw Error(); });
+  const dismiss = vi.fn();
+  const record = PHASE1_SYNTHETIC_RECORDS[0]!;
+  await act(async () => root.render(
+    <QuickPaletteView theme="light" partitions={PHASE1_SYNTHETIC_PARTITIONS}
+      records={[{ ...record, footprintSnapshot: undefined, persistentSnapshot: {
+        ...record.persistentSnapshot!, text: '', codeSnippet: undefined, externalLinks: [
+          { url: 'https://t.co/abc', label: 'abc' }, { url: 'https://t.co/abc', label: 'abc' },
+        ],
+      } }]}
+      nowMs={SYNTHETIC_BASE_NOW_MS} selectedPartitionId="part_01mori" onSelectPartition={vi.fn()}
+      host={{ copyText: copy, dismissAndRestoreFocus: dismiss, openExternalHttps: vi.fn() }} />,
+  ));
+  expect(container.querySelector('.xh-palette-row-title')?.textContent).toBe('t.co/abc');
+  await act(async () => container.querySelector<HTMLElement>('[role="option"]')!.click());
+  expect(copy).not.toHaveBeenCalled();
+  expect(container.querySelector('[role="menu"]')?.textContent).not.toContain('复制外链');
+  await act(async () => container.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click());
+  expect(copy).toHaveBeenCalledTimes(1);
+  expect(dismiss).not.toHaveBeenCalled();
+  expect(container.querySelector('footer')?.textContent).not.toContain('已复制');
+  expect(container.querySelector('footer')?.textContent).toContain('失败');
+  await act(async () => root.unmount());
+});

@@ -264,3 +264,101 @@ it('asks separately to restore a deleted save, cancels safely, and clears the of
   expect(button('已保存到 @alice')).toBeDefined();
   await act(async () => root.unmount());
 });
+
+it('deduplicates the author and safe links, and distinguishes a pinned snapshot from a new save', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const card = makeCard('ref_10', '4100');
+  card.row.authorName = '@Mori';
+  card.row.saveId = 'saved_4100';
+  card.row.memoryBadges = { bookmarkStatus: 'archived' };
+  card.row.externalLinks = [
+    { url: 'https://t.co/abc', label: 't.co/abc' },
+    { url: 'https://t.co/abc', label: 'duplicate' },
+    { url: 'https://user@example.org/path', label: 'unsafe' },
+    { url: 'javascript:alert(1)', label: 'unsafe' },
+  ];
+  let writes = 0;
+  const render = (revision: number) => act(async () => root.render(
+    <ReferenceCardView theme="dark" card={card} currentDesktopPartitionId={card.sourcePartitionId}
+      revision={revision} onCloseDestroy={async () => {}} onCopyText={async () => { throw Error(); }}
+      onSaveCard={async () => { writes++; return { ok: false, restoreToken: 'restore_4100' }; }} />,
+  ));
+  await render(2);
+  expect(container.querySelector('.xh-ref-byline')?.textContent).not.toContain('@Mori');
+  expect(container.querySelector('.xh-ref-byline')?.textContent).toContain('@mori');
+  expect(container.querySelectorAll('.xh-wb-link-row')).toHaveLength(1);
+  expect(container.textContent).toContain('[短链]');
+  expect(container.textContent).not.toContain('unsafe');
+  const save = container.querySelector<HTMLButtonElement>('footer button:last-child')!;
+  expect(save.textContent).toContain('置顶时已收藏');
+  expect(save.disabled).toBe(true);
+  await act(async () => container.querySelector<HTMLButtonElement>('.xh-wb-link-row button')!.click());
+  expect(container.textContent).toContain('复制失败');
+  expect(container.querySelector('footer button')?.textContent).toContain('复制原帖');
+  await render(3);
+  expect(save.textContent).toContain('重新保存');
+  expect(writes).toBe(0);
+  await act(async () => save.click());
+  expect(writes).toBe(1);
+  expect(container.textContent).toContain('这条本机收藏已删除');
+  await act(async () => root.unmount());
+});
+
+it('locks in-flight and acknowledged writes through the revision returned by the host', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const card = makeCard('ref_11', '4101');
+  let finish!: () => void;
+  const wait = new Promise<void>(resolve => { finish = resolve; });
+  let writes = 0;
+  const render = (revision: number) => act(async () => root.render(
+    <ReferenceCardView theme="light" card={card} currentDesktopPartitionId={card.sourcePartitionId}
+      revision={revision} onCloseDestroy={async () => {}} onCopyText={async () => {}}
+      onSaveCard={async () => {
+        writes++;
+        await wait;
+        return { ok: true, savedHandle: 'alice', state: { revision: 6 } };
+      }} />,
+  ));
+  await render(5);
+  const save = container.querySelector<HTMLButtonElement>('footer button:last-child')!;
+  await act(async () => { save.click(); save.click(); });
+  expect(writes).toBe(1);
+  expect(save.textContent).toContain('保存中');
+  await act(async () => finish());
+  expect(save.disabled).toBe(true);
+  await render(6);
+  expect(save.disabled).toBe(true);
+  expect(container.textContent?.match(/已保存到 @alice/g)).toHaveLength(1);
+  await render(7);
+  expect(save.disabled).toBe(false);
+  expect(save.textContent).toContain('重新保存');
+  expect(writes).toBe(1);
+  await act(async () => root.unmount());
+});
+
+it('locks uncertain saves without reporting success or replacing the copy button', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  for (const id of ['timeout', 'mismatch']) {
+    await act(async () => root.render(
+      <ReferenceCardView theme="light" card={makeCard(id, '4102')} currentDesktopPartitionId="part_01alice"
+        onCloseDestroy={async () => {}} onCopyText={async () => {}}
+        onSaveCard={async () => {
+          if (id === 'timeout') throw Error('TIMEOUT_UNCONFIRMED');
+          return { ok: true, savedHandle: 'another' };
+        }} />,
+    ));
+    const save = container.querySelector<HTMLButtonElement>('footer button:last-child')!;
+    await act(async () => save.click());
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('保存状态待核对');
+    expect(container.textContent).not.toContain('已保存到');
+    expect(container.querySelector('footer button')?.textContent).toContain('复制原帖');
+    expect(save.disabled).toBe(true);
+  }
+  await act(async () => root.unmount());
+});

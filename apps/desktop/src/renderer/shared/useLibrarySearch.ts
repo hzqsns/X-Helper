@@ -25,6 +25,10 @@ export function useLibrarySearch(
     if (!search || !partitionId) return;
     const querySeq = ++seq.current;
     let active = true;
+    function unavailable() {
+      if (active) setResponse({ fullKey, viewKey, value: { status: 'core_unavailable', items: [], dailyDigest: [],
+        emptyReason: 'core_unavailable', commands: [], normalizedRepoQuery: null, selectedPartition: null } });
+    }
     void search({
       partitionId,
       query,
@@ -32,11 +36,18 @@ export function useLibrarySearch(
       ...(scope ? { scope } : {}),
       ...(bookmarkFilter ? { bookmarkFilter } : {}),
     }).then(value => {
-      if (active && querySeq === seq.current) setResponse({ fullKey, viewKey, value });
+      if (!active || querySeq !== seq.current) return;
+      // Never cache a mixed response under the key of the requested account.
+      if ((value.selectedPartition && value.selectedPartition.partitionId !== partitionId) ||
+          value.items.some(row => row.partitionId !== partitionId) ||
+          value.dailyDigest.some(row => row.partitionId !== partitionId)) {
+        unavailable();
+        return;
+      }
+      setResponse({ fullKey, viewKey, value });
     }, (error: unknown) => {
       if (String(error).includes('STALE_CONTEXT')) return;
-      if (active) setResponse({ fullKey, viewKey, value: { status: 'core_unavailable', items: [], dailyDigest: [],
-        emptyReason: 'core_unavailable', commands: [], normalizedRepoQuery: null, selectedPartition: null } });
+      unavailable();
     });
     return () => { active = false; };
   }, [search, partitionId, query, scope, bookmarkFilter, viewKey, fullKey]);

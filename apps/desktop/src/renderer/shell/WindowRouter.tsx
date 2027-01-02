@@ -134,6 +134,7 @@ export function DesktopRoot() {
         key={state.activeReferenceCard?.cardId ?? 'empty'}
         theme={state.prefs.theme}
         card={state.activeReferenceCard}
+        revision={state.revision}
         currentDesktopPartitionId={state.selectedPartitionId}
         onCopyText={text => bridge.copyText(text)}
         onSaveCard={async (cardId, confirmCrossPartition, restoreToken) => {

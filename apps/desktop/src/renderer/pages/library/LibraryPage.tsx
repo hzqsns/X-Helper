@@ -1,15 +1,26 @@
 import { bookmarkLabels, useBookmarkActions } from '../../shared/useBookmarkActions';
 import { useLibrarySearch } from '../../shared/useLibrarySearch';
-import { useEffect, useMemo, useState } from 'react';
-import { isSafeHttpsUrl, searchSinglePartition } from '@xh/domain';
-import { ArrowLeftIcon, CheckIcon, CopyIcon, ExternalIcon, LinkIcon, PinIcon } from '../../shared/Icons';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { isValidNumericPostId, isValidSafeHttpsUrl, type ExternalLink, type SearchResultRow } from '@xh/contracts';
+import { searchSinglePartition } from '@xh/domain';
+import { ArrowLeftIcon, BookIcon, CheckIcon, CopyIcon, ExternalIcon, LinkIcon, PinIcon } from '../../shared/Icons';
 import type { DesktopWorkbenchViewProps, LibraryCategory } from '../../shared/workbench';
+import './library.css';
 
-function avatarInitials(name: string, handle: string): string {
-  const clean = name.replace(/^@/, '').trim();
-  if (clean && /[\u4e00-\u9fa5]/.test(clean[0]!)) return clean[0]!;
-  const src = clean || handle;
-  return src.slice(0, 2).toUpperCase();
+function author(row: SearchResultRow) {
+  const name = row.authorName.trim();
+  const handle = row.authorHandle.trim().replace(/^@/, '');
+  const distinct = name && name.replace(/^@/, '').toLowerCase() !== handle.toLowerCase();
+  const label = distinct ? name : handle ? `@${handle}` : `帖子 #${row.postId}`;
+  const chars = Array.from(label.replace(/^@/, ''));
+  const initials = /[a-z0-9]/i.test(chars[0] ?? '') ? chars.slice(0, 2).join('').toUpperCase() : chars[0];
+  return { label, initials, secondary: distinct && handle ? `@${handle}` : '' };
+}
+
+function showLink({ url, isShortLink }: ExternalLink) {
+  if (isShortLink || !isValidSafeHttpsUrl(url)) return false;
+  const parsed = new URL(url);
+  return !parsed.username && !parsed.password && !/(^|\.)t\.co\.?$/.test(parsed.hostname);
 }
 
 export function LibraryPage({
@@ -37,7 +48,8 @@ export function LibraryPage({
   const [segment, setSegment] = useState<'all' | 'unread' | 'links'>('all');
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<{ text: string; error?: boolean }>();
+  const actionSeq = useRef(0);
 
   const bookmarkFilter = category === 'bookmarks' ? segment : undefined;
   const localOutput = useMemo(
@@ -74,7 +86,7 @@ export function LibraryPage({
         return row.memoryBadges.bookmarkStatus === 'unread';
       }
       if (segment === 'links') {
-        return row.externalLinks.some(l => !l.isShortLink && isSafeHttpsUrl(l.url));
+        return row.externalLinks.some(showLink);
       }
       return true;
     });
@@ -83,21 +95,37 @@ export function LibraryPage({
   const activeRow = filteredItems.find(r => r.postId === selectedPostId) ?? filteredItems[0] ?? null;
   const title = category === 'footprints' ? '浏览足迹' : category === 'timeline' ? '个人时间轴' : '我的收藏';
 
-  function flashNotice(msg: string) {
-    setNotice(msg);
+  async function runReaderAction(
+    action: () => Promise<void | { ok: boolean }>,
+    success: string,
+    failure: string,
+  ) {
+    const seq = ++actionSeq.current;
+    setNotice(undefined);
+    try {
+      const result = await action();
+      if (seq !== actionSeq.current) return;
+      if (result && !result.ok) setNotice({ text: failure, error: true });
+      else if (success) setNotice({ text: success });
+    } catch {
+      if (seq === actionSeq.current) setNotice({ text: failure, error: true });
+    }
   }
 
   useEffect(() => {
     if (!notice) return;
-    const timer = setTimeout(() => setNotice(''), 2200);
+    const timer = setTimeout(() => setNotice(undefined), 3000);
     return () => clearTimeout(timer);
   }, [notice]);
 
-  useEffect(() => setNotice(''), [selectedPartitionId, activeRow?.postId, activeRow?.saveId]);
+  useEffect(() => {
+    setNotice(undefined);
+    return () => { actionSeq.current += 1; };
+  }, [selectedPartitionId, activeRow?.postId, activeRow?.saveId]);
 
   const bookmark = useBookmarkActions(
     activeRow, searchOut, selectedPartitionId, storageStatus === 'ready' ? onUpdateBookmarkStatus : undefined,
-    status => flashNotice(`收藏已更新为「${bookmarkLabels[status]}」`),
+    status => setNotice({ text: `收藏已更新为「${bookmarkLabels[status]}」` }),
     category === 'bookmarks' ? onDeleteBookmark : undefined,
   );
   const { deletion } = bookmark;
@@ -138,12 +166,16 @@ export function LibraryPage({
     return (
       <main className="xh-wb-full-pane">
         {shortcutAlert}
-        <div className="xh-empty">
-          <b>尚无共享资料</b>
-          <p style={{ fontSize: 12.5, margin: 0 }}>
-            在浏览器扩展的工作台中连接桌面端后，即可在此同步阅读与离线搜索。
-          </p>
-        </div>
+        <section className="xh-empty xh-library-guide xh-connect-guide" aria-labelledby="xh-connect-title">
+          <BookIcon size={28} />
+          <h2 id="xh-connect-title">尚无共享资料</h2>
+          <p>共享后，即使关闭 Chrome，也能在这里阅读和搜索收藏。</p>
+          <ol aria-label="从浏览器扩展连接">
+            <li>在已登录的 X 页面打开 X-Helper 扩展，点击「打开工作台」，进入「设置与存储」。</li>
+            <li>选择或新建资料库，填写浏览器名称，点击「连接桌面」。在桌面弹窗核对账号、资料库尾号和权限，再确认配对。</li>
+            <li>回到扩展，点击「切换到桌面共享」。核对共享范围后再确认切换。</li>
+          </ol>
+        </section>
       </main>
     );
   }
@@ -160,13 +192,19 @@ export function LibraryPage({
     );
   }
 
-  const safeLinks = activeRow?.externalLinks.filter(l => !l.isShortLink && isSafeHttpsUrl(l.url)) ?? [];
+  const safeLinks = [...new Set(activeRow?.externalLinks.filter(showLink).map(link => link.url))];
+  const hasPostUrl = activeRow && isValidNumericPostId(activeRow.postId) &&
+    /^[a-z0-9_]{1,15}$/i.test(activeRow.authorHandle) &&
+    activeRow.postUrl === `https://x.com/${activeRow.authorHandle}/status/${activeRow.postId}`;
+  const byline = activeRow && author(activeRow);
+  const emptyBookmarks = category === 'bookmarks' && segment === 'all' && !searchOut.loading;
+  const showDetail = mobileDetailOpen && !!activeRow;
   const current = activeRow?.memoryBadges.bookmarkStatus;
 
   return (
     <>
       <section
-        className={`xh-wb-list-col ${mobileDetailOpen ? 'is-detail-open' : ''}`}
+        className={`xh-wb-list-col xh-library-list ${showDetail ? 'is-detail-open' : ''}`}
         aria-label={`${title}列表`}
       >
         <div className="xh-wb-list-head">
@@ -184,17 +222,17 @@ export function LibraryPage({
                 </button>
               )}
               <span className="xh-tabular" style={{ fontSize: 12, color: 'var(--xh-text-muted)' }}>
-                {filteredItems.length} 条
+                当前显示 {filteredItems.length} 条
               </span>
             </div>
           </div>
 
           {category === 'bookmarks' && (
-            <div className="xh-segmented" style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)' }}>
+            <div className="xh-segmented" role="group" aria-label="筛选收藏" style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)' }}>
               <button
                 type="button"
                 className="xh-seg-item"
-                aria-selected={segment === 'all'}
+                aria-pressed={segment === 'all'}
                 onClick={() => setSegment('all')}
               >
                 全部
@@ -202,7 +240,7 @@ export function LibraryPage({
               <button
                 type="button"
                 className="xh-seg-item"
-                aria-selected={segment === 'unread'}
+                aria-pressed={segment === 'unread'}
                 onClick={() => setSegment('unread')}
               >
                 未读
@@ -210,7 +248,7 @@ export function LibraryPage({
               <button
                 type="button"
                 className="xh-seg-item"
-                aria-selected={segment === 'links'}
+                aria-pressed={segment === 'links'}
                 onClick={() => setSegment('links')}
               >
                 外链
@@ -222,14 +260,15 @@ export function LibraryPage({
         <div className="xh-wb-list-scroll" role="listbox" aria-label="帖子列表">
           {filteredItems.length === 0 ? (
             <div className="xh-empty">
-              <b>{searchOut.loading ? '正在读取本机资料…' : '暂无记录'}</b>
-              <p style={{ fontSize: 12.5, margin: 0 }}>
-                {searchOut.loading ? '请稍候…' : '当前筛选条件下没有内容。'}
-              </p>
+              <b>{searchOut.loading ? '正在读取本机资料…' : emptyBookmarks ? '还没有收藏' : '暂无记录'}</b>
+              {!searchOut.loading && (
+                <p>{emptyBookmarks ? '在 X 原帖页打开扩展，点击「保存当前原帖」。' : '当前筛选条件下没有内容。'}</p>
+              )}
             </div>
           ) : (
             filteredItems.map(row => {
-              const rowUnread = row.memoryBadges.bookmarkStatus === 'unread';
+              const status = row.memoryBadges.bookmarkStatus;
+              const { label, initials, secondary } = author(row);
               return (
                 <button
                   key={row.postId}
@@ -242,24 +281,17 @@ export function LibraryPage({
                     setMobileDetailOpen(true);
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                      <span className="xh-avatar xh-avatar-sm">
-                        {avatarInitials(row.authorName, row.authorHandle)}
+                  <span className="xh-library-summary-head">
+                    <span className="xh-avatar xh-avatar-sm" aria-hidden="true">{initials}</span>
+                    <strong title={[label, secondary].filter(Boolean).join(' ')}>{label}</strong>
+                    {status && (
+                      <span className={status === 'unread' ? 'xh-dot' : 'xh-library-status'}
+                        title={bookmarkLabels[status]} aria-label={bookmarkLabels[status]}>
+                        {status === 'archived' && bookmarkLabels[status]}
                       </span>
-                      <strong style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {row.authorName}
-                      </strong>
-                      <span style={{ fontSize: 12, color: 'var(--xh-text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        @{row.authorHandle}
-                      </span>
-                    </div>
-                    <div className="xh-tabular" style={{ fontSize: 11.5, color: 'var(--xh-text-muted)', display: 'flex', alignItems: 'center', gap: 5, flex: 'none' }}>
-                      {rowUnread && <span className="xh-dot" title="未读" />}
-                      {row.memoryBadges.bookmarkStatus && <span>{bookmarkLabels[row.memoryBadges.bookmarkStatus]}</span>}
-                      <span>{row.publishedDate}</span>
-                    </div>
-                  </div>
+                    )}
+                    {row.publishedDate && <time className="xh-tabular">{row.publishedDate}</time>}
+                  </span>
                   <p className="xh-wb-item-summary">
                     {row.isExcerpt ? '[节选] ' : ''}
                     {row.text}
@@ -272,17 +304,17 @@ export function LibraryPage({
       </section>
 
       <section
-        className={`xh-wb-detail-col ${!mobileDetailOpen ? 'is-list-open' : ''}`}
+        className={`xh-wb-detail-col xh-library-reader ${!showDetail ? 'is-list-open' : ''}`}
         aria-label="阅读详情"
       >
-        {activeRow ? (
+        {activeRow && byline ? (
           <>
             <header className="xh-wb-toolbar">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                 {mobileDetailOpen && (
                   <button
                     type="button"
-                    className="xh-btn-ghost"
+                    className="xh-btn-ghost xh-library-back"
                     onClick={() => setMobileDetailOpen(false)}
                   >
                     <ArrowLeftIcon size={14} /> 返回
@@ -295,34 +327,34 @@ export function LibraryPage({
                 </span>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4, flex: 'none' }}>
+              <div className="xh-library-actions">
                 <button
                   type="button"
                   className="xh-btn-ghost"
-                  onClick={() => {
-                    void onPinReferenceCard(activeRow);
-                    void flashNotice('已置顶到临时参考卡');
-                  }}
+                  onClick={() => void runReaderAction(
+                    () => onPinReferenceCard(activeRow), '已置顶到临时参考卡', '置顶失败，请重试',
+                  )}
                 >
                   <PinIcon size={14} /> 置顶参考窗
                 </button>
-                {onCopyText && (
+                {onCopyText && hasPostUrl && (
                   <button
                     type="button"
                     className="xh-btn-ghost"
-                    onClick={() => {
-                      void onCopyText(activeRow.postUrl);
-                      void flashNotice('已复制原帖链接');
-                    }}
+                    onClick={() => void runReaderAction(
+                      () => onCopyText(activeRow.postUrl), '已复制原帖链接', '复制失败，请重试',
+                    )}
                   >
                     <CopyIcon size={14} /> 复制链接
                   </button>
                 )}
-                {onOpenExternal && (
+                {onOpenExternal && hasPostUrl && (
                   <button
                     type="button"
                     className="xh-btn-ghost"
-                    onClick={() => void onOpenExternal(activeRow.postUrl)}
+                    onClick={() => void runReaderAction(
+                      () => onOpenExternal(activeRow.postUrl), '', '无法打开原帖，请重试',
+                    )}
                   >
                     <ExternalIcon size={14} /> 打开原帖
                   </button>
@@ -330,62 +362,44 @@ export function LibraryPage({
               </div>
             </header>
 
-            <div className="xh-wb-detail-body">
+            <div className="xh-wb-detail-body" key={`${selectedPartitionId}:${activeRow.postId}`}>
               {shortcutAlert}
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <span className="xh-avatar" style={{ width: 34, height: 34, fontSize: 13 }}>
-                  {avatarInitials(activeRow.authorName, activeRow.authorHandle)}
-                </span>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <strong style={{ fontSize: 14 }}>{activeRow.authorName}</strong>
-                    {activeRow.isExcerpt && <span className="xh-tag xh-tag-warn">[节选]</span>}
-                  </div>
-                  <div className="xh-tabular" style={{ fontSize: 12, color: 'var(--xh-text-muted)' }}>
-                    @{activeRow.authorHandle} · {activeRow.publishedDate}
-                  </div>
-                </div>
-              </div>
-
-              <p className="xh-wb-prose">{activeRow.text}</p>
-
-              {activeRow.codeSnippet && (
-                <div>
-                  <pre className="xh-code" style={{ padding: '11px 14px' }}>
-                    {activeRow.codeSnippet}
-                  </pre>
-                </div>
-              )}
-
-              {safeLinks.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--xh-text-muted)' }}>
-                    相关外链 ({safeLinks.length})
-                  </span>
-                  {safeLinks.map(l => (
-                    <div key={l.url} className="xh-wb-link-row">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                        <LinkIcon size={14} style={{ color: 'var(--xh-text-muted)', flex: 'none' }} />
-                        <span className="xh-wb-link-url">{l.url}</span>
-                      </div>
-                      {onCopyText && (
-                        <button
-                          type="button"
-                          className="xh-btn"
-                          style={{ height: 24, fontSize: 12 }}
-                          onClick={() => {
-                            void onCopyText(l.url);
-                            void flashNotice(`已复制：${l.label}`);
-                          }}
-                        >
-                          复制
-                        </button>
-                      )}
+              <article className="xh-library-article">
+                <header className="xh-library-byline">
+                  <span className="xh-avatar" aria-hidden="true">{byline.initials}</span>
+                  <div>
+                    <strong>{byline.label}</strong>
+                    <div className="xh-tabular">
+                      {[byline.secondary, activeRow.publishedDate,
+                        activeRow.memoryBadges.hasImageSnapshot === true && '含图片快照',
+                      ].filter(Boolean).join(' · ')}
                     </div>
-                  ))}
-                </div>
-              )}
+                  </div>
+                  {activeRow.isExcerpt && <span className="xh-tag xh-tag-warn">[节选]</span>}
+                </header>
+
+                {activeRow.text && <p className="xh-wb-prose">{activeRow.text}</p>}
+                {activeRow.codeSnippet && <pre className="xh-code">{activeRow.codeSnippet}</pre>}
+
+                {safeLinks.length > 0 && (
+                  <section className="xh-library-links" aria-label="相关外链">
+                    <h3><LinkIcon size={14} /> 相关外链 ({safeLinks.length})</h3>
+                    {safeLinks.map(url => (
+                      <div key={url} className="xh-wb-link-row">
+                        <span className="xh-wb-link-url">{url}</span>
+                        {onCopyText && (
+                          <button type="button" className="xh-btn"
+                            onClick={() => void runReaderAction(
+                              () => onCopyText(url), '已复制外链', '复制失败，请重试',
+                            )}>
+                            复制
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </section>
+                )}
+              </article>
             </div>
 
             {deletion?.confirming ? (
@@ -403,12 +417,13 @@ export function LibraryPage({
                 {current && (
                   <span className="xh-tag" data-testid="desktop-bookmark-status">{bookmarkLabels[current]}</span>
                 )}
-                <span role={bookmark.error ? 'alert' : 'status'} title={bookmark.error || undefined}
-                  style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {bookmark.error || notice || (storageStatus === 'unmigrated_sample' ? '演示样本 · 本地预览' : '已保存到本机')}
-                </span>
+                <div>
+                  {bookmark.error && <div role="alert">{bookmark.error}</div>}
+                  {notice ? <div role={notice.error ? 'alert' : 'status'}>{notice.text}</div>
+                    : !bookmark.error && <span>{storageStatus === 'unmigrated_sample' ? '演示样本 · 本地预览' : '已保存到本机'}</span>}
+                </div>
               </div>
-              <div style={{ display: 'flex', gap: 6, flex: 'none' }}>
+              <div className="xh-library-actions">
                 {deletion && (
                   <button type="button" className="xh-btn-ghost" style={{ height: 26 }}
                     disabled={deletion.disabled} onClick={deletion.begin}>删除收藏</button>
@@ -420,7 +435,7 @@ export function LibraryPage({
                     className={action.id === 'read' ? 'xh-btn-primary' : 'xh-btn'}
                     style={{ height: 26 }}
                     disabled={action.disabled}
-                    onClick={() => void action.run()}
+                    onClick={() => { setNotice(undefined); void action.run(); }}
                   >
                     {action.id === 'read' && <CheckIcon size={14} />} {action.label}
                   </button>
@@ -432,8 +447,14 @@ export function LibraryPage({
         ) : (
           <div className="xh-wb-detail-body">
             {shortcutAlert}
-            <div className="xh-empty">
-              <b>选择一条记录查看详情</b>
+            <div className="xh-empty xh-library-guide">
+              {emptyBookmarks ? (
+                <>
+                  <BookIcon size={28} />
+                  <b>把想再读的帖子留在这里</b>
+                  <p>收藏同步到桌面后，关闭浏览器也能在这里阅读。</p>
+                </>
+              ) : <b>{searchOut.loading ? '正在读取…' : '暂无可阅读的记录'}</b>}
             </div>
           </div>
         )}

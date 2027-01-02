@@ -119,6 +119,7 @@ describe('Desktop LibraryPage scoped bookmark vs timeline/footprint views (P2-02
     });
     const options = [...container.querySelectorAll('[role="option"]')];
     expect(options).toHaveLength(1);
+    expect(container.textContent).toContain('当前显示 1 条');
     expect(options[0]?.textContent).toContain('OnlySaved 50000');
     expect(container.textContent).not.toContain('TimelineOnly 50050');
 
@@ -129,6 +130,7 @@ describe('Desktop LibraryPage scoped bookmark vs timeline/footprint views (P2-02
     await act(async () => {
       linksTab.click();
     });
+    expect(linksTab.getAttribute('aria-pressed')).toBe('true');
     await act(async () => {
       await Promise.resolve();
     });
@@ -169,9 +171,10 @@ describe('desktop bookmark controls', () => {
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
+    const pin = vi.fn(async (): Promise<void> => {});
     const update = vi.fn(async (): Promise<{ ok: boolean; error?: string }> => ({ ok: true }));
     const remove = vi.fn(async (): Promise<{ ok: boolean; error?: string }> => ({ ok: true }));
-    async function render(output: ReturnType<typeof result>, demo = false) {
+    async function render(output: PartitionSearchOutput, demo = false) {
       await act(async () => {
         root.render(<LibraryPage
           prefs={{ theme: 'light', shortcut: 'Alt+Space', shortcutRegistered: true,
@@ -181,15 +184,62 @@ describe('desktop bookmark controls', () => {
           search={async () => output} onSelectPartition={() => {}} onChangeTheme={async () => {}}
           onChangeShortcut={async () => ({ ok: true, rolledBack: false })}
           onToggleSimulatedPairing={async () => {}} onSummonPalette={async () => {}}
-          onPinReferenceCard={async () => {}} onUpdateBookmarkStatus={update} onDeleteBookmark={remove}
+          onPinReferenceCard={pin} onUpdateBookmarkStatus={update} onDeleteBookmark={remove}
         />);
       });
     }
     const button = (label: string) => [...container.querySelectorAll<HTMLButtonElement>('button')]
       .find(b => b.textContent?.trim() === label);
     const badge = () => container.querySelector('[data-testid="desktop-bookmark-status"]')?.textContent;
-    return { update, remove, render, button, badge, container, close: () => act(async () => root.unmount()) };
+    return { pin, update, remove, render, button, badge, container, close: () => act(async () => root.unmount()) };
   }
+
+  it('shows one author, plain post text and unambiguous links only', async () => {
+    const page = await mount();
+    const output = result('unread');
+    await page.render({ ...output, items: [{
+      ...output.items[0]!, memoryBadges: { ...output.items[0]!.memoryBadges, hasImageSnapshot: true },
+      authorName: '@Alice', text: '<img src=x>\n第二段', isExcerpt: true,
+      externalLinks: [
+        { url: 'https://example.org/post', label: 'example' },
+        { url: 'https://example.org/post', label: 'duplicate' },
+        { url: 'https://alice@example.org/post', label: 'credentials' },
+        { url: 'https://t.co/post', label: 'short' },
+        { url: 'javascript:alert(1)', label: 'invalid' },
+      ],
+    }] });
+    const detail = page.container.querySelector('article')!;
+    expect(detail.querySelector('header')?.textContent?.match(/@alice/gi)).toHaveLength(1);
+    expect(detail.querySelector('p')?.textContent).toBe('<img src=x>\n第二段');
+    expect(detail.querySelector('img')).toBeNull();
+    expect(detail.textContent).toContain('[节选]');
+    expect(detail.textContent).toContain('含图片快照');
+    expect([...detail.querySelectorAll('.xh-wb-link-url')].map(el => el.textContent)).toEqual(['https://example.org/post']);
+    await page.render(result('unread', 'new_save'));
+    expect(page.container.textContent).not.toContain('含图片快照');
+    await page.render({ ...output, items: [] });
+    expect(page.container.textContent).toContain('保存当前原帖');
+    await page.close();
+  });
+
+  it('waits for pin confirmation, reports failure and drops stale replies after resaving', async () => {
+    const page = await mount();
+    await page.render(result('unread'));
+    let finish!: () => void;
+    page.pin.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const click = () => act(async () => page.button('置顶参考窗')!.click());
+    await click();
+    expect(page.container.textContent).not.toContain('已置顶');
+    await page.render(result('unread', 'new_save'));
+    await act(async () => finish());
+    expect(page.container.textContent).not.toContain('已置顶');
+    page.pin.mockRejectedValueOnce(Error('STALE_CONTEXT'));
+    await click();
+    expect(page.container.querySelector('[role=alert]')?.textContent).toContain('置顶失败');
+    await click();
+    expect(page.container.textContent).toContain('已置顶到临时参考卡');
+    await page.close();
+  });
 
   it('keeps the source status visible until a refreshed search confirms an explicit action', async () => {
     const page = await mount();
@@ -223,6 +273,9 @@ describe('desktop bookmark controls', () => {
     await act(async () => page.button('归档')!.click());
     expect(page.container.querySelector('[role="alert"]')?.textContent).toBe('收藏已变化');
     expect(page.badge()).toBe('未读');
+    await act(async () => page.button('置顶参考窗')!.click());
+    expect(page.container.textContent).toContain('已置顶到临时参考卡');
+    expect(page.container.textContent).toContain('收藏已变化');
     page.update.mockRejectedValueOnce(Error('offline'));
     await act(async () => page.button('标为已读')!.click());
     expect(page.container.querySelector('[role="alert"]')?.textContent).toContain('待核对');
@@ -296,6 +349,8 @@ describe('desktop bookmark controls', () => {
     const other = result('read');
     other.items[0]!.partitionId = 'part_02alice';
     await page.render(other);
+    expect(page.container.textContent).not.toContain('收藏测试');
+    expect(page.button('置顶参考窗')).toBeUndefined();
     expect(page.button('删除收藏')).toBeUndefined();
     expect(page.remove).not.toHaveBeenCalled();
     expect(page.update).not.toHaveBeenCalled();

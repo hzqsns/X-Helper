@@ -22,6 +22,62 @@ const DEFAULT_PREFS = {
 };
 
 describe('DesktopWorkbenchView F04/F05/F08 layout and recall integration', () => {
+  it('guides first connection only for readable empty storage and labels compact sidebar controls', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const onSelectPartition = vi.fn();
+    const props = {
+      prefs: DEFAULT_PREFS,
+      partitions: [],
+      records: [],
+      selectedPartitionId: null,
+      onSelectPartition,
+      onChangeTheme: async () => {},
+      onChangeShortcut: async () => { throw new Error('offline'); },
+      onToggleSimulatedPairing: async () => {},
+      onSummonPalette: async () => {},
+      onPinReferenceCard: async () => {},
+    };
+    await act(async () => root.render(<DesktopWorkbenchView {...props} storageStatus="ready" />));
+    expect(host.querySelector('main h2')?.textContent).toBe('尚无共享资料');
+    const steps = [...host.querySelectorAll('main ol li')].map(step => step.textContent);
+    expect(steps).toHaveLength(3);
+    expect(steps[0]).toContain('设置与存储');
+    expect(steps[1]).toContain('连接桌面');
+    expect(steps[1]).toContain('权限');
+    expect(steps[2]).toContain('切换到桌面共享');
+    expect(onSelectPartition).not.toHaveBeenCalled();
+
+    await act(async () => root.render(<DesktopWorkbenchView {...props} storageStatus="core_unavailable" />));
+    expect(host.querySelector('main [role="alert"]')?.textContent).toContain('暂时不可读');
+    expect(host.textContent).not.toContain('尚无共享资料');
+    await act(async () => host.querySelector<HTMLButtonElement>('aside [aria-label="设置"]')!.click());
+    expect(host.querySelector('header')?.textContent).toContain('暂不可用');
+    expect(host.textContent).not.toContain('尚无共享资料');
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="预设快捷键"] button')!.click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('暂时无法确认快捷键');
+
+    const accounts = PHASE1_SYNTHETIC_PARTITIONS.map(account => ({ ...account, displayHandle: 'alice' }));
+    await act(async () => root.render(
+      <DesktopWorkbenchView {...props} storageStatus="ready" partitions={accounts}
+        selectedPartitionId={accounts[0]!.partitionId} />,
+    ));
+    expect(host.textContent).toContain('管理浏览器授权');
+    for (const control of host.querySelectorAll('aside button')) {
+      expect(control.getAttribute('aria-label')).toBeTruthy();
+      expect(control.getAttribute('title')).toBeTruthy();
+    }
+    const choices = [...host.querySelectorAll('aside [aria-label^="@alice"]')];
+    expect(new Set(choices.map(choice => choice.getAttribute('aria-label'))).size).toBe(accounts.length);
+    const lock = host.querySelector<HTMLButtonElement>('aside [aria-label="锁定账号选择"]')!;
+    expect(lock.classList.contains('xh-nav-label')).toBe(false);
+    expect(lock.querySelector('svg')).toBeTruthy();
+    await act(async () => lock.click());
+    expect(onSelectPartition).toHaveBeenCalledExactlyOnceWith(null);
+    await act(async () => root.unmount());
+  });
+
   it('disables extension filter switch honestly in DesktopWorkbenchView when unpaired/offline', async () => {
     const container = document.createElement('div');
     document.body.append(container);

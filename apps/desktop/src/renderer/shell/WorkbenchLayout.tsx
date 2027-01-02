@@ -1,4 +1,6 @@
+import { shortcutLabel } from '../shared/shortcut';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { formatPartitionShortCode } from '@xh/domain';
 import { RecallWorkbench } from '@xh/ui/recall';
 import {
   BookIcon,
@@ -18,6 +20,7 @@ import { InsightsPage } from '../pages/insights/InsightsPage';
 import { SettingsPage } from '../pages/settings/SettingsPage';
 import { LibraryPage } from '../pages/library/LibraryPage';
 import type { DesktopWorkbenchViewProps, LibraryCategory } from '../shared/workbench';
+import './workbench-settings.css';
 export type { DesktopWorkbenchViewProps, WorkbenchDiagnosticsSnapshot } from '../shared/workbench';
 
 export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
@@ -158,19 +161,26 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
           type="button"
           className="xh-sidebar-search"
           onClick={() => void onSummonPalette()}
-          title={`快捷搜索 (${prefs.shortcut})`}
+          aria-label="快捷搜索"
+          title={prefs.shortcutRegistered ? `快捷搜索 (${shortcutLabel(prefs.shortcut)})` : '快捷搜索（快捷键未启用）'}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
             <SearchIcon size={14} />
             <span className="xh-nav-label">搜索…</span>
           </span>
-          <span className="xh-kbd xh-sidebar-kbd">⌥⇧Space</span>
+          {prefs.shortcutRegistered && (
+            <span className="xh-kbd xh-sidebar-kbd">
+              {shortcutLabel(prefs.shortcut)}
+            </span>
+          )}
         </button>
 
         <div className="xh-sidebar-group">资料库</div>
         <button
           type="button"
           className="xh-nav-btn"
+          aria-label="我的收藏"
+          title="我的收藏"
           aria-pressed={section === 'library' && category === 'bookmarks'}
           onClick={() => {
             setSection('library');
@@ -185,6 +195,8 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
         <button
           type="button"
           className="xh-nav-btn"
+          aria-label="浏览足迹"
+          title="浏览足迹"
           aria-pressed={section === 'library' && category === 'footprints'}
           onClick={() => {
             setSection('library');
@@ -199,7 +211,8 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
         <button
           type="button"
           className="xh-nav-btn"
-          aria-label={hasUnreadRecallDot ? '个人时间轴，今天有回顾' : undefined}
+          title="个人时间轴"
+          aria-label={hasUnreadRecallDot ? '个人时间轴，今天有回顾' : '个人时间轴'}
           aria-pressed={section === 'library' && category === 'timeline'}
           onClick={() => {
             setSection('library');
@@ -222,6 +235,8 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
           type="button"
           className="xh-nav-btn"
           data-testid="recall-open"
+          aria-label="那年今日"
+          title="那年今日"
           aria-pressed={section === 'recall'}
           onClick={() => setSection('recall')}
         >
@@ -249,6 +264,8 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
         <button
           type="button"
           className="xh-nav-btn"
+          aria-label="过滤与同步"
+          title="过滤与同步"
           aria-pressed={section === 'settings'}
           onClick={() => setSection('settings')}
         >
@@ -283,6 +300,8 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
               type="button"
               className="xh-nav-btn"
               style={{ flex: 1 }}
+              aria-label="设置"
+              title="设置"
               aria-pressed={section === 'settings'}
               onClick={() => setSection('settings')}
             >
@@ -304,19 +323,22 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
 
           {partitions.map(p => {
             const active = p.partitionId === selectedPartitionId;
+            const account = partitions.some(other => other !== p && other.displayHandle === p.displayHandle)
+              ? `@${p.displayHandle} · 尾号 ${formatPartitionShortCode(p.partitionId, partitions.map(item => item.partitionId))}`
+              : `@${p.displayHandle}`;
             return (
               <button
                 key={p.partitionId}
                 type="button"
                 className="xh-nav-btn"
+                aria-label={account}
+                title={account}
                 aria-pressed={active}
                 onClick={() => onSelectPartition(p.partitionId)}
               >
                 <span className="xh-nav-left">
                   <span className={`xh-dot ${active ? '' : 'xh-dot-muted'}`} />
-                  <span className="xh-nav-label" style={{ fontFamily: 'var(--xh-font-mono)', fontSize: 12.5 }}>
-                    @{p.displayHandle}
-                  </span>
+                  <span className="xh-nav-label xh-sidebar-account">{account}</span>
                 </span>
               </button>
             );
@@ -325,12 +347,21 @@ export function DesktopWorkbenchView(props: DesktopWorkbenchViewProps) {
           {partitions.length > 1 && (
             <button
               type="button"
-              className="xh-nav-btn xh-nav-label"
+              className="xh-nav-btn"
+              aria-label="锁定账号选择"
+              title="锁定账号选择"
               aria-pressed={selectedPartitionId === null}
               onClick={() => onSelectPartition(null)}
               style={{ fontSize: 12 }}
             >
-              <span>锁定账号选择</span>
+              <span className="xh-nav-left">
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 20 20"
+                  fill="none" stroke="currentColor" strokeWidth="1.5">
+                  <rect x="4" y="8" width="12" height="10" rx="2" />
+                  <path d="M6 8V6a4 4 0 0 1 8 0v2M10 12v2" />
+                </svg>
+                <span className="xh-nav-label">锁定账号选择</span>
+              </span>
             </button>
           )}
         </div>
