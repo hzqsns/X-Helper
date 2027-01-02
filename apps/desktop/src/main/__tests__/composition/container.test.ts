@@ -743,33 +743,6 @@ describe('startDesktop production composition entry (F05 recall wiring)', () => 
     let currentOsPermission: SystemNotificationPermissionStatus = 'unknown';
     const capturedProductionAdapterOptions: CreateElectronRecallNotificationOptions[] = [];
 
-    const actualNotificationsModule = await vi.importActual<
-      typeof import('../../core/notifications/recall')
-    >('../../core/notifications/recall');
-
-    vi.doMock('../../core/notifications/recall', () => ({
-      ...actualNotificationsModule,
-      createElectronRecallNotificationAdapter: (
-        opts: CreateElectronRecallNotificationOptions,
-      ) => {
-        capturedProductionAdapterOptions.push(opts);
-        return actualNotificationsModule.createElectronRecallNotificationAdapter({
-          ...opts,
-          platform: 'darwin',
-          isPackaged: true,
-          isTestMode: false,
-          formalDeliveryEnabled: true,
-          execPath: '/Applications/X-Helper.app/Contents/MacOS/X-Helper',
-          NotificationClass: FakeMacNotificationClass,
-          verifyMacCodeSignature: async () => true,
-          systemPermission: {
-            queryPermission: async () => currentOsPermission,
-            requestPermission: async () => currentOsPermission,
-          },
-        });
-      },
-    }));
-
     const prevEnv = {
       XHELPER_TEST_MODE: process.env.XHELPER_TEST_MODE,
       XHELPER_PREWARM_PALETTE_ON_START: process.env.XHELPER_PREWARM_PALETTE_ON_START,
@@ -843,6 +816,34 @@ describe('startDesktop production composition entry (F05 recall wiring)', () => 
       },
       clipboard: { writeText: () => {} },
       shell: { openExternal: async () => {} },
+    }));
+
+    // Import the real adapter only after its Electron dependency has been mocked.
+    const actualNotificationsModule = await vi.importActual<
+      typeof import('../../core/notifications/recall')
+    >('../../core/notifications/recall');
+
+    vi.doMock('../../core/notifications/recall', () => ({
+      ...actualNotificationsModule,
+      createElectronRecallNotificationAdapter: (
+        opts: CreateElectronRecallNotificationOptions,
+      ) => {
+        capturedProductionAdapterOptions.push(opts);
+        return actualNotificationsModule.createElectronRecallNotificationAdapter({
+          ...opts,
+          platform: 'darwin',
+          isPackaged: true,
+          isTestMode: false,
+          formalDeliveryEnabled: true,
+          execPath: '/Applications/X-Helper.app/Contents/MacOS/X-Helper',
+          NotificationClass: FakeMacNotificationClass,
+          verifyMacCodeSignature: async () => true,
+          systemPermission: {
+            queryPermission: async () => currentOsPermission,
+            requestPermission: async () => currentOsPermission,
+          },
+        });
+      },
     }));
 
     vi.doMock('@xh/data-service', () => ({

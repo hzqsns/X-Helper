@@ -15,6 +15,9 @@ import {
   type DesktopRecallInvalidationReason,
 } from '../../../business/recall';
 
+// Only the in-memory adapter is used. Loading Electron here would install its binary in a test worker.
+vi.mock('electron', () => ({ Notification: undefined }));
+
 function makeLedger(overrides: Partial<AuthorityLedgerRecord> = {}): AuthorityLedgerRecord {
   return {
     partitionId: 'part_01mori',

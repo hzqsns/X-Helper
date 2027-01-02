@@ -1,10 +1,13 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { LocalCoreService } from '@xh/data-service';
 import { createDesktopRecallController } from '../../apps/desktop/src/main/business/recall';
 import { createMockRecallNotificationAdapter } from '../../apps/desktop/src/main/core/notifications/recall';
+
+// Only the in-memory adapter is used. Loading Electron here would install its binary in a test worker.
+vi.mock('electron', () => ({ Notification: undefined }));
 
 it('keeps the next year query after a local hide but drops a read across an authority change', async () => {
   const userDataDir = await mkdtemp(join(tmpdir(), 'xh-year-'));
