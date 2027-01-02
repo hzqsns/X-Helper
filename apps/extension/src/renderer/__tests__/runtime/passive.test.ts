@@ -10,7 +10,9 @@ import {
   createPassiveTimelineSender,
   isValidPassiveTimelineRecord,
   isValidStableNumericAccountId,
+  readPassivePermission,
   sendPassiveTimeline,
+  watchPassivePermission,
   type PassiveTimelineMessage,
   type PassiveTimelineRecord,
 } from '../../runtime/passive';
@@ -115,6 +117,7 @@ describe('renderer/runtime/passive transport, validation, chunking & rate limiti
       // Even if a faulty/mock responder leaked extra fields, runtime must strip them
       return {
         ok: true,
+        accepted: msg.posts.length,
         partitionId: 'part_secret',
         recallRev: 42,
         items: [{ postId: 'secret_recall_item' }],
@@ -156,7 +159,7 @@ describe('renderer/runtime/passive transport, validation, chunking & rate limiti
         maxPostsPerWindow: 3,
         transport: async msg => {
           sentMessages.push(msg);
-          return { ok: true };
+          return { ok: true, accepted: msg.posts.length };
         },
       });
 
@@ -212,7 +215,7 @@ describe('renderer/runtime/passive transport, validation, chunking & rate limiti
       // Remaining budget in this 60s window: 1 message and 1 post (since 2 posts were already sent and maxPostsPerWindow=3)
       sender.enqueue([
         makeRecord({ postId: '503', text: '第 3 条' }),
-        makeRecord({ postId: '504', text: '第 4 条（超窗限流暂留）' }),
+        makeRecord({ postId: '504', text: '第 4 条（超窗限流）' }),
       ]);
       nowMs += 400;
       const secondFlush = await sender.flush();
@@ -226,8 +229,11 @@ describe('renderer/runtime/passive transport, validation, chunking & rate limiti
       expect(throttledFlush).toEqual({ ok: false, sent: 0 });
       expect(sentMessages).toHaveLength(2);
 
-      // Advance past the 60s sliding window -> remaining post 504 can now flush
+      // No delayed delivery of stale text. A fresh encounter can retry after the window.
+      expect(sender.pendingCount()).toBe(0);
       nowMs += 60_001;
+      expect(await sender.flush()).toEqual({ ok: true, sent: 0 });
+      sender.enqueue([makeRecord({ postId: '504', text: '再次遇到' })]);
       const afterWindowFlush = await sender.flush();
       expect(afterWindowFlush).toEqual({ ok: true, sent: 1 });
       expect(sentMessages).toHaveLength(3);
@@ -236,6 +242,91 @@ describe('renderer/runtime/passive transport, validation, chunking & rate limiti
       sender.stop();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('probes with only the viewer and invalidates immediately on a worker restart', async () => {
+    vi.useFakeTimers();
+    let onMessage: (message: unknown) => void = () => {};
+    let onDisconnect: () => void = () => {};
+    const disconnect = vi.fn();
+    const connect = vi.fn(() => ({
+      onMessage: { addListener: (fn: typeof onMessage) => { onMessage = fn; } },
+      onDisconnect: { addListener: (fn: typeof onDisconnect) => { onDisconnect = fn; } },
+      disconnect,
+    }));
+    const sendMessage = vi.fn(async (): Promise<unknown> => ACCT_MORI);
+    vi.stubGlobal('chrome', { runtime: { connect, sendMessage } });
+    const status = vi.fn();
+    const unsubscribe = watchPassivePermission(status);
+    try {
+      expect(connect).toHaveBeenCalledWith({ name: 'xh.passive.watch' });
+      expect(await readPassivePermission('mori')).toBe(ACCT_MORI);
+      expect(sendMessage).toHaveBeenCalledWith({ type: 'xh:passivePermission', viewer: 'mori' });
+      sendMessage.mockResolvedValueOnce({ ownerAccountId: ACCT_MORI });
+      expect(await readPassivePermission('mori')).toBeNull();
+      sendMessage.mockRejectedValueOnce(new Error('no worker'));
+      expect(await readPassivePermission('mori')).toBeNull();
+      onMessage({ type: 'other' });
+      onMessage({ type: 'recall.changed' });
+      onDisconnect();
+      expect(status.mock.calls).toEqual([[true], [true], [false]]);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(connect).toHaveBeenCalledTimes(2);
+      expect(status).toHaveBeenLastCalledWith(true);
+      unsubscribe();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      onDisconnect();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(connect).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports partial counts but only suppresses fully acknowledged chunks', async () => {
+    const onAccepted = vi.fn();
+    const sender = createPassiveTimelineSender({
+      transport: async () => ({ ok: true, accepted: 1 }),
+      maxBatchPosts: 2,
+      onAccepted,
+    });
+    try {
+      sender.enqueue(['201', '202', '203'].map(postId => makeRecord({ postId })));
+      expect(await sender.flush()).toEqual({ ok: false, sent: 2 });
+      expect(onAccepted).toHaveBeenCalledTimes(1);
+      expect(onAccepted).toHaveBeenCalledWith([expect.objectContaining({ postId: '203' })]);
+      expect(sender.pendingCount()).toBe(0);
+    } finally {
+      sender.stop();
+    }
+  });
+
+  it('requires exact acknowledgement counts and fences stale in-flight work on revoke', async () => {
+    for (const raw of [null, undefined, {}, { ok: true }, { ok: true, accepted: 0 }, { ok: true, accepted: 3 }]) {
+      expect(await sendPassiveTimeline([makeRecord(), makeRecord({ postId: '9091' })], async () => raw))
+        .toEqual({ ok: false, sent: 0 });
+    }
+    let ack: () => void = () => {};
+    const onAccepted = vi.fn();
+    const transport = vi.fn(() => new Promise(resolve => {
+      ack = () => resolve({ ok: true, accepted: 1 });
+    }));
+    const sender = createPassiveTimelineSender({ onAccepted, transport, maxBatchPosts: 1 });
+    try {
+      sender.enqueue([makeRecord(), makeRecord({ postId: '9091' })]);
+      const pending = sender.flush();
+      expect(sender.pendingCount()).toBe(2);
+      sender.clearPending();
+      sender.enqueue([makeRecord()]);
+      ack();
+      expect(await pending).toEqual({ ok: false, sent: 0 });
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(sender.pendingCount()).toBe(1);
+      expect(onAccepted).not.toHaveBeenCalled();
+    } finally {
+      sender.stop();
     }
   });
 

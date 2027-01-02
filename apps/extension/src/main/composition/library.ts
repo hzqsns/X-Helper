@@ -166,7 +166,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
   sendRefCard: (tabId: number, input: Omit<SendRefCardRequest, 'type'>) => Promise<SendRefCardResult>;
   attachWatchPort: (port: LibraryWatchPortLike) => void;
   attachInsightsWatchPort: (port: InsightsWatchPortLike) => void;
-  attachRecallWatchPort: (port: RecallWatchPortLike) => void;
+  attachRecallWatchPort: (port: RecallWatchPortLike, wake?: boolean) => void;
 } {
   const backend = deps.backend ?? createIndexedDbExtensionBackend();
   const extIdb = createExtensionIdbProvider(backend);
@@ -253,12 +253,12 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     ...(deps.createRecallToken ? { createToken: deps.createRecallToken } : {}),
     onInvalidate: () => notifyRecallChanged(),
   });
-  function attachRecallWatchPort(port: RecallWatchPortLike): void {
+  function attachRecallWatchPort(port: RecallWatchPortLike, wake = true): void {
     recallWatchPorts.add(port);
     port.onDisconnect.addListener(() => {
       recallWatchPorts.delete(port);
     });
-    void delivery.checkDueAndSync('wakeup');
+    if (wake) void delivery.checkDueAndSync('wakeup');
   }
   const createRouter = (provider = extIdb) => createExtensionStorageRouter({
     extIdb: provider,
@@ -275,7 +275,13 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     beforeMigrationFreeze: partitionId => delivery.pauseForMigration(partitionId),
     afterMigrationSettled: (partitionId, outcome) => delivery.settleMigration(partitionId, outcome),
   });
+  const busy = new Set<string>();
+  const migrating = new Set<string>();
   const recall = createExtensionRecallService({
+    busyPartitions: busy,
+    migrating,
+    bindingStore,
+    verifyOwner,
     listLocalPartitions: () => extIdb.listPartitions(),
     getLocalLedger: partitionId => extIdb.getAuthorityState(partitionId),
     hasLocalPairing: async partitionId => Boolean(await bindingStore(partitionId)),
@@ -301,7 +307,6 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     timeZone,
   });
   const router = createRouter();
-  const busy = new Set<string>();
   const insights: ExtensionInsightsService = {
     ...service,
     async runHistory(input) {
@@ -367,10 +372,15 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       });
       const status = await Promise.all(partitions.map(async ledger => {
         const { partitionId, displayHandle, mode } = ledger;
-        const link = await bindingStore(partitionId);
-        if (link && !busy.has(partitionId)) {
+        let link = await bindingStore(partitionId);
+        if (link?.migration && !busy.has(partitionId)) {
           busy.add(partitionId);
-          try { await finishSwitched(backend, link, ledger, bindingStore); } finally { busy.delete(partitionId); }
+          try {
+            // Never write a pre-lock copy over a newer pending mutation or pairing.
+            link = await bindingStore(partitionId);
+            const current = await extIdb.getAuthorityState(partitionId);
+            if (link && current) await finishSwitched(backend, link, current, bindingStore);
+          } finally { busy.delete(partitionId); }
         }
         return {
           partitionId,
@@ -476,10 +486,16 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       return { ok: true, message };
     }
     if (knownOwner != null && !await matchesOwner()) return stale;
+    // Re-read the binding after reconciliation so later saves cannot restore a stale checkpoint.
+    if (['pair', 'previewMigrate', 'migrate', 'reverse'].includes(action)) {
+      const recallCheck = await recall.reconcilePendingSharedRecall(partitionId);
+      if (!recallCheck.ok) return failure(recallCheck.error);
+    }
     const linked = await bindingStore(partitionId);
     if (linked) {
       router.setPairingAuth(linked.token);
-      if (action !== 'search' || !busy.has(partitionId)) {
+      // Search runs outside the mutation lock and must be strictly read-only.
+      if (action !== 'search') {
         await finishSwitched(backend, linked, ledger, bindingStore);
       }
     }
@@ -525,8 +541,6 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     }
     if (action === 'pair') {
       if (linked?.migration || (linked && linked.token.partitionId !== partitionId)) return failure('请先核对未完成的操作');
-      const recallCheck = await recall.reconcilePendingSharedRecall(partitionId);
-      if (!recallCheck.ok) return failure(recallCheck.error);
       const out = await router.pairWithSharedCore({ profileLabel: input.profileLabel?.trim() ?? '',
         ...(knownOwner ? { incomingStableAccountId: knownOwner, confirmVerifiedRename: true } : {}),
         incomingHandle: viewer, requestedPartitionId: partitionId });
@@ -537,8 +551,6 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     }
     if (action === 'previewMigrate') {
       if (linked?.pendingMutation) return failure('请先核对未完成的保存请求');
-      const recallCheck = await recall.reconcilePendingSharedRecall(partitionId);
-      if (!recallCheck.ok) return failure(recallCheck.error);
       if (!linked || linked.token.partitionId !== partitionId) return failure('请先完成桌面配对');
       if (linked.migration?.reverse) return failure('请先继续上次迁移');
       if (ledger.mode === 'SHARED_SQLITE' && !ledger.migrationPhase.endsWith('COMMITTING')) {
@@ -577,8 +589,6 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     }
     if (action === 'migrate' || action === 'reverse') {
       if (linked?.pendingMutation) return failure('请先核对未完成的保存请求');
-      const recallCheck = await recall.reconcilePendingSharedRecall(partitionId);
-      if (!recallCheck.ok) return failure(recallCheck.error);
       if (!linked || linked.token.partitionId !== partitionId) return failure('请先完成桌面配对');
       const reverse = action === 'reverse';
       if (linked.migration && linked.migration.reverse !== reverse) return failure('请先继续上次迁移');
@@ -825,12 +835,14 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       input.action === 'save' ||
       input.action === 'reconcile';
     if (input.action === 'migrate' || input.action === 'reverse') {
+      migrating.add(key);
       notifyInsightsWatchers();
       notifyRecallChanged();
     }
     try {
       return await runPerformSafely(input);
     } finally {
+      migrating.delete(key);
       busy.delete(key);
       if (shouldBroadcastLocalChange) {
         notifyInsightsWatchers();

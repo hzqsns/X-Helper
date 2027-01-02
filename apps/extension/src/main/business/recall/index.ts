@@ -1,5 +1,6 @@
 import {
   isRecallDeliveryOp,
+  isValidRecallMutationId,
   isRecallRequest,
   isValidPartitionId,
   isValidPostId,
@@ -16,8 +17,9 @@ import {
   type RecallRequest,
   type StoredTimelineRecord,
 } from '@xh/contracts';
+import type { Binding, binding } from '../../core/storage/bindings';
 import { handleOf } from '@xh/domain';
-import { classifySelfOriginalPost } from '@xh/domain/timeline';
+import { classifySelfOriginalPost, recallMutationDigest } from '@xh/domain/timeline';
 
 export interface ExtensionRecallPlanItem extends RecallPlan {
   readonly unconfirmed?: boolean;
@@ -46,6 +48,8 @@ export interface SharedRecallReconcileResult {
     readonly mutationId: string;
     readonly recallRev: number;
     readonly superseded?: boolean;
+    readonly op?: 'update' | 'import';
+    readonly imported?: number;
   } | null;
 }
 
@@ -58,6 +62,9 @@ export interface ExtensionRecallPartitionItem extends RecallPartition {
 }
 
 export interface ExtensionRecallServiceDeps {
+  readonly bindingStore: typeof binding;
+  readonly busyPartitions?: Set<string>;
+  readonly migrating?: ReadonlySet<string>;
   readonly listLocalPartitions: () => Promise<readonly AuthorityLedgerRecord[]>;
   readonly getLocalLedger: (partitionId: string) => Promise<AuthorityLedgerRecord | null>;
   readonly hasLocalPairing?: (partitionId: string) => Promise<boolean>;
@@ -76,6 +83,7 @@ export interface ExtensionRecallServiceDeps {
   readonly getLocalRecallHost?: () => Promise<RecallHostState | undefined>;
   readonly syncBeforePlan?: (partitionId: string) => Promise<void>;
   readonly queryTabViewer: (tabId: number) => Promise<string | null>;
+  readonly verifyOwner: (viewer: string, tabId: number) => Promise<string | null>;
   readonly onLocalReply?: (reply: RecallReply) => Promise<void>;
   readonly onStateMutated?: (partitionId: string) => void;
   readonly now: () => number;
@@ -92,6 +100,7 @@ export interface ExtensionRecallService {
   readonly listPartitions: () => Promise<ExtensionRecallPartitionItem[]>;
   readonly runWorkbenchCommand: (rawRequest: unknown) => Promise<RecallReply>;
   readonly grantRecallManagement: (partitionId: string) => Promise<boolean>;
+  readonly readPassivePermission: (tabId: number, viewer: string) => Promise<string | null>;
   readonly ingestPassiveTimeline: (
     tabId: number,
     rawPosts: readonly StoredTimelineRecord[],
@@ -148,7 +157,7 @@ function isSanitizablePassivePost(post: StoredTimelineRecord): boolean {
 export function createExtensionRecallService(
   deps: ExtensionRecallServiceDeps,
 ): ExtensionRecallService {
-  const pendingSharedMutations = new Map<string, string>();
+  const busy = deps.busyPartitions ?? new Set<string>();
 
   async function resolveTimeZone(): Promise<string | null> {
     try {
@@ -162,19 +171,98 @@ export function createExtensionRecallService(
     }
   }
 
+  const unconfirmed = { ok: false, code: 'TIMEOUT_UNCONFIRMED', error: 'TIMEOUT_UNCONFIRMED' } as const;
+
+  // Called under the same partition lock as pairing, migration and media/binding writes.
+  async function settle(partitionId: string, link: Binding): Promise<SharedRecallReconcileResult> {
+    const pending = link.pendingRecall;
+    if (!pending) return { ok: true };
+    if (link.token.partitionId !== partitionId || pending.pairingId !== link.token.pairingId ||
+        !isValidRecallMutationId(pending.mutationId)) return unconfirmed;
+    const ledger = await deps.getLocalLedger(partitionId);
+    if (ledger?.mode !== 'SHARED_SQLITE' || ledger.migrationPhase !== 'IDLE' ||
+        ledger.authorityEpoch !== pending.authorityEpoch) return unconfirmed;
+    // A null receipt can also mean lost access. Check the current grant and epoch first.
+    const access = await deps.inspectPairingAccess(partitionId);
+    if (!access.paired || !access.reachable || !access.canRead || !access.recallSupported ||
+        access.remoteAuthorityEpoch !== pending.authorityEpoch ||
+        (pending.op === 'update' && !access.recallManagementGranted) ||
+        (pending.requiresImport && !access.canImport)) return unconfirmed;
+    const check = await deps.reconcileSharedRecallMutation(partitionId, pending.mutationId);
+    const receipt = check.recall;
+    if (!check.ok || receipt === undefined || (receipt && (receipt.mutationId !== pending.mutationId ||
+        (receipt.op !== undefined && receipt.op !== pending.op)))) return unconfirmed;
+    if (receipt === null) {
+      // A frozen or damaged remote ledger must not be mistaken for a definitive miss.
+      const current = await deps.runSharedRecall({
+        partitionId, authorityEpoch: pending.authorityEpoch, querySeq: 1, op: 'summary',
+      });
+      if (!current.ok || current.partitionId !== partitionId ||
+          current.authorityEpoch !== pending.authorityEpoch) return unconfirmed;
+    }
+    const settled = { ...link };
+    delete settled.pendingRecall;
+    await deps.bindingStore(partitionId, settled);
+    return check;
+  }
+
   async function reconcilePendingSharedRecall(
     partitionId: string,
   ): Promise<{ ok: true } | { ok: false; error: string }> {
-    const pendingMutId = pendingSharedMutations.get(partitionId);
-    if (!pendingMutId) {
-      return { ok: true };
+    const link = await deps.bindingStore(partitionId);
+    if (!link?.pendingRecall || (await settle(partitionId, link)).ok) return { ok: true };
+    return { ok: false, error: '请先核对未完成的回顾操作（状态待核对）' };
+  }
+
+  async function runSharedCommand(request: RecallRequest): Promise<RecallReply> {
+    const { op, partitionId, authorityEpoch, querySeq } = request;
+    if (op !== 'update' && op !== 'import') return deps.runSharedRecall(request);
+    const mutationId = request.mutationId ?? (op === 'import' ? crypto.randomUUID() : undefined);
+    if (!isValidRecallMutationId(mutationId)) return { ok: false, code: 'INVALID_INPUT', error: 'INVALID_INPUT' };
+    if (busy.has(partitionId)) return { ok: false, code: 'MIGRATION_FROZEN', error: 'MIGRATION_FROZEN' };
+    busy.add(partitionId);
+    try {
+      const ledger = await deps.getLocalLedger(partitionId);
+      if (ledger?.mode !== 'SHARED_SQLITE' || ledger.authorityEpoch !== authorityEpoch ||
+          ledger.migrationPhase !== 'IDLE') return { ok: false, code: 'EPOCH_MISMATCH', error: 'EPOCH_MISMATCH' };
+      const link = await deps.bindingStore(partitionId);
+      if (!link || link.token.partitionId !== partitionId) return { ok: false, code: 'UNPAIRED', error: 'UNPAIRED' };
+      const requestDigest = recallMutationDigest(request);
+      if (link.pendingRecall?.mutationId === mutationId &&
+          (link.pendingRecall.op !== op || link.pendingRecall.requestDigest !== requestDigest)) {
+        return { ok: false, code: 'INVALID_INPUT', error: 'INVALID_INPUT' };
+      }
+      const check = await settle(partitionId, link);
+      if (!check.ok) return unconfirmed;
+      if (check.recall && mutationId === check.recall.mutationId) {
+        const fresh = await deps.runSharedRecall({ partitionId, authorityEpoch, querySeq, op: 'summary' });
+        if (!fresh.ok) return fresh;
+        return {
+          ...fresh,
+          recallRev: Math.max(fresh.recallRev, check.recall.recallRev),
+          ...(check.recall.superseded !== undefined ? { superseded: check.recall.superseded } : {}),
+          ...(op === 'import' ? { imported: check.recall.superseded ? 0 : check.recall.imported ?? 0 } : {}),
+        };
+      }
+      const clean = { ...link };
+      delete clean.pendingRecall;
+      await deps.bindingStore(partitionId, {
+        ...clean, pendingRecall: {
+          pairingId: link.token.pairingId, authorityEpoch, mutationId, op,
+          requiresImport: op === 'import' || request.action === 'clear', requestDigest,
+        },
+      });
+      const reply = await deps.runSharedRecall({ ...request, mutationId });
+      if (reply.ok || (reply.error !== 'TIMEOUT_UNCONFIRMED' && reply.code !== 'TIMEOUT_UNCONFIRMED')) {
+        await deps.bindingStore(partitionId, clean);
+      }
+      return reply;
+    } catch {
+      // Failed checkpoint writes never dispatch. Failed responses/cleanup leave recovery to a read-only check.
+      return unconfirmed;
+    } finally {
+      busy.delete(partitionId);
     }
-    const res = await deps.reconcileSharedRecallMutation(partitionId, pendingMutId);
-    if (!res.ok) {
-      return { ok: false, error: '请先核对未完成的回顾操作（状态待核对）' };
-    }
-    pendingSharedMutations.delete(partitionId);
-    return { ok: true };
   }
 
   async function listPartitions(): Promise<ExtensionRecallPartitionItem[]> {
@@ -404,47 +492,7 @@ export function createExtensionRecallService(
       return { ok: false, error: 'FORBIDDEN', code: 'FORBIDDEN' };
     }
 
-    const pendingMutId = pendingSharedMutations.get(ledger.partitionId);
-    if (pendingMutId) {
-      const check = await deps.reconcileSharedRecallMutation(ledger.partitionId, pendingMutId);
-      if (!check.ok) {
-        if (request.op === 'update') {
-          return { ok: false, error: 'TIMEOUT_UNCONFIRMED', code: 'TIMEOUT_UNCONFIRMED' };
-        }
-      } else {
-        pendingSharedMutations.delete(ledger.partitionId);
-        if (
-          request.op === 'update' &&
-          request.mutationId === pendingMutId &&
-          check.recall
-        ) {
-          const fresh = await deps.runSharedRecall({
-            partitionId: request.partitionId,
-            authorityEpoch: request.authorityEpoch,
-            querySeq: request.querySeq,
-            op: 'summary',
-          });
-          if (fresh.ok) {
-            deps.onStateMutated?.(request.partitionId);
-            return {
-              ...fresh,
-              recallRev: Math.max(fresh.recallRev, check.recall.recallRev),
-              ...(check.recall.superseded !== undefined ? { superseded: check.recall.superseded } : {}),
-            };
-          }
-        }
-      }
-    }
-
-    const reply = await deps.runSharedRecall(request);
-    if (
-      !reply.ok &&
-      (reply.error === 'TIMEOUT_UNCONFIRMED' || reply.code === 'TIMEOUT_UNCONFIRMED') &&
-      request.op === 'update' &&
-      request.mutationId
-    ) {
-      pendingSharedMutations.set(ledger.partitionId, request.mutationId);
-    }
+    const reply = await runSharedCommand(request);
     if (reply.ok && (request.op === 'update' || request.op === 'import')) {
       deps.onStateMutated?.(request.partitionId);
     }
@@ -459,12 +507,79 @@ export function createExtensionRecallService(
     if (!ledger) {
       return false;
     }
-    const out = await deps.requestPairingRecallGrant(partitionId);
-    if (!out.ok) {
-      return false;
+    if (busy.has(partitionId)) return false;
+    busy.add(partitionId);
+    try {
+      if (!(await deps.requestPairingRecallGrant(partitionId)).ok) return false;
+    } finally {
+      busy.delete(partitionId);
     }
     deps.onStateMutated?.(partitionId);
     return true;
+  }
+
+  interface PassiveTarget {
+    readonly partitionId: string;
+    readonly mode: AuthorityLedgerRecord['mode'];
+    readonly authorityEpoch: number;
+    readonly ownerAccountId: string;
+  }
+
+  // Both the pre-scan permission and the eventual write resolve their own live tab
+  // and authority. A content-supplied handle or an old page grant never authorizes a write.
+  async function resolvePassiveTarget(tabId: number, requestedViewer?: string) {
+    const cleanViewer = handleOf(await deps.queryTabViewer(tabId) ?? '');
+    if (!cleanViewer || (requestedViewer !== undefined && requestedViewer !== cleanViewer)) {
+      return { error: 'UNVERIFIED_VIEWER' };
+    }
+    const tz = await resolveTimeZone();
+    if (!tz) return { error: 'INVALID_TIME_ZONE' };
+
+    const eligible: PassiveTarget[] = [];
+    for (const ledger of await deps.listLocalPartitions()) {
+      if (deps.migrating?.has(ledger.partitionId) ||
+          handleOf(ledger.displayHandle) !== cleanViewer || ledger.migrationPhase !== 'IDLE') continue;
+      const epoch = ledger.authorityEpoch;
+      if (ledger.mode === 'SHARED_SQLITE') {
+        const access = await deps.inspectPairingAccess(ledger.partitionId);
+        if (!access.paired || !access.reachable || !access.recallSupported || !access.canRead ||
+            !access.canImport || access.remoteAuthorityEpoch !== epoch) continue;
+      }
+      const request: RecallRequest = {
+        partitionId: ledger.partitionId, authorityEpoch: epoch, querySeq: 1, op: 'summary',
+      };
+      const summary = ledger.mode === 'EXT_IDB'
+        ? await deps.runLocalRecall(request, {
+            nowMs: deps.now(), timeZone: tz, canManage: false, canImport: false, canNotify: false,
+            actorId: 'ext-passive-probe', authRev: epoch,
+          })
+        : await deps.runSharedRecall(request);
+      if (!summary.ok || !summary.timelineEnabled || !summary.passiveEnabled ||
+          summary.partitionId !== ledger.partitionId || summary.authorityEpoch !== epoch) continue;
+      const ownerAccountId = summary.ownerAccountId ?? ledger.stableAccountId;
+      if (!isValidRecallAccountId(ownerAccountId) ||
+          (ledger.stableAccountId && ledger.stableAccountId !== ownerAccountId)) continue;
+      eligible.push({
+        partitionId: ledger.partitionId, mode: ledger.mode,
+        authorityEpoch: summary.authorityEpoch, ownerAccountId,
+      });
+    }
+    // Do not request structured identity evidence from the page while disabled.
+    if (eligible.length === 0) return null;
+    const liveOwner = await deps.verifyOwner(cleanViewer, tabId);
+    if (!isValidRecallAccountId(liveOwner) ||
+        handleOf(await deps.queryTabViewer(tabId) ?? '') !== cleanViewer) {
+      return { error: 'STALE_CONTEXT' };
+    }
+    const matches = eligible.filter(item => item.ownerAccountId === liveOwner);
+    if (matches.length > 1) return { error: 'AMBIGUOUS_PARTITION' };
+    const target = matches[0];
+    return target && !deps.migrating?.has(target.partitionId) ? { target, cleanViewer, tz } : null;
+  }
+
+  async function readPassivePermission(tabId: number, viewer: string): Promise<string | null> {
+    const resolved = await resolvePassiveTarget(tabId, viewer);
+    return resolved?.target?.ownerAccountId ?? null;
   }
 
   async function ingestPassiveTimeline(
@@ -474,129 +589,19 @@ export function createExtensionRecallService(
     if (!Array.isArray(rawPosts) || rawPosts.length === 0 || rawPosts.length > MAX_PASSIVE_BATCH_SIZE) {
       return { ok: false, accepted: 0, error: 'INVALID_INPUT' };
     }
+    const resolved = await resolvePassiveTarget(tabId);
+    if (!resolved) return { ok: true, accepted: 0 };
+    if (!resolved.target) return { ok: false, accepted: 0, error: resolved.error };
+    const { target, cleanViewer, tz } = resolved;
 
-    // 1. Independently resolve live viewer handle on `tabId` (NEVER trust content-claimed account!)
-    const initialViewer = await deps.queryTabViewer(tabId);
-    const cleanViewer = initialViewer ? handleOf(initialViewer) : null;
-    if (!cleanViewer) {
-      return { ok: false, accepted: 0, error: 'UNVERIFIED_VIEWER' };
-    }
-
-    const tz = await resolveTimeZone();
-    if (!tz) {
-      return { ok: false, accepted: 0, error: 'INVALID_TIME_ZONE' };
-    }
-
-    // 2. Discover active non-frozen partitions matching `cleanViewer` where timeline & passive switches are enabled
-    const allLedgers = await deps.listLocalPartitions();
-    const handleMatched = allLedgers.filter(
-      l => handleOf(l.displayHandle) === cleanViewer && l.migrationPhase === 'IDLE',
-    );
-    if (handleMatched.length === 0) {
-      return { ok: true, accepted: 0 };
-    }
-
-    interface EligiblePassiveTarget {
-      readonly partitionId: string;
-      readonly mode: AuthorityLedgerRecord['mode'];
-      readonly authorityEpoch: number;
-      readonly ownerAccountId: string;
-    }
-
-    const eligibleTargets: EligiblePassiveTarget[] = [];
-    for (const ledger of handleMatched) {
-      if (ledger.mode === 'EXT_IDB') {
-        const summary = await deps.runLocalRecall(
-          {
-            partitionId: ledger.partitionId,
-            authorityEpoch: ledger.authorityEpoch,
-            querySeq: 1,
-            op: 'summary',
-          },
-          {
-            nowMs: deps.now(),
-            timeZone: tz,
-            canManage: false,
-            canImport: false,
-            canNotify: false,
-            actorId: 'ext-passive-probe',
-            authRev: ledger.authorityEpoch,
-          },
-        );
-        const ownerId = summary.ok ? (summary.ownerAccountId ?? ledger.stableAccountId) : null;
-        if (
-          summary.ok &&
-          summary.timelineEnabled &&
-          summary.passiveEnabled &&
-          isValidRecallAccountId(ownerId)
-        ) {
-          eligibleTargets.push({
-            partitionId: ledger.partitionId,
-            mode: 'EXT_IDB',
-            authorityEpoch: summary.authorityEpoch,
-            ownerAccountId: ownerId,
-          });
-        }
-      } else {
-        // `SHARED_SQLITE`: never wake Native Host if unpaired or lacking `import_delete`!
-        const access = await deps.inspectPairingAccess(ledger.partitionId);
-        if (!access.paired || !access.reachable || !access.canImport) {
-          continue;
-        }
-        const summary = await deps.runSharedRecall({
-          partitionId: ledger.partitionId,
-          authorityEpoch: access.remoteAuthorityEpoch ?? ledger.authorityEpoch,
-          querySeq: 1,
-          op: 'summary',
-        });
-        const ownerId = summary.ok ? (summary.ownerAccountId ?? ledger.stableAccountId) : null;
-        if (
-          summary.ok &&
-          summary.timelineEnabled &&
-          summary.passiveEnabled &&
-          isValidRecallAccountId(ownerId)
-        ) {
-          eligibleTargets.push({
-            partitionId: ledger.partitionId,
-            mode: 'SHARED_SQLITE',
-            authorityEpoch: summary.authorityEpoch,
-            ownerAccountId: ownerId,
-          });
-        }
-      }
-    }
-
-    if (eligibleTargets.length === 0) {
-      return { ok: true, accepted: 0 };
-    }
-
-    // 3. Re-verify live tab viewer has NOT switched during async partition inspection
-    const finalViewer = await deps.queryTabViewer(tabId);
-    if (!finalViewer || handleOf(finalViewer) !== cleanViewer) {
-      return { ok: false, accepted: 0, error: 'STALE_CONTEXT' };
-    }
-
-    // 4. Filter posts strictly by verified stable `authorAccountId` + self-original classification
-    const matchedByTarget = new Map<string, { target: EligiblePassiveTarget; posts: StoredTimelineRecord[] }>();
-    const targetsByOwner = new Map<string, EligiblePassiveTarget[]>();
-    for (const target of eligibleTargets) {
-      const group = targetsByOwner.get(target.ownerAccountId) ?? [];
-      group.push(target);
-      targetsByOwner.set(target.ownerAccountId, group);
-    }
-
+    const acceptedPosts: StoredTimelineRecord[] = [];
     const confirmedBatchSelfIds = new Set<string>();
     const validPreFiltered: StoredTimelineRecord[] = [];
     for (const post of rawPosts) {
       if (!isSanitizablePassivePost(post)) continue;
       if (handleOf(post.authorHandle) !== cleanViewer) continue;
       if (!isValidRecallAccountId(post.authorAccountId)) continue;
-      const owners = targetsByOwner.get(post.authorAccountId);
-      if (!owners || owners.length === 0) continue;
-      // Reject ambiguous multi-partition same-account setup conservatively
-      if (owners.length > 1) {
-        return { ok: false, accepted: 0, error: 'AMBIGUOUS_PARTITION' };
-      }
+      if (post.authorAccountId !== target.ownerAccountId) continue;
       validPreFiltered.push(post);
     }
 
@@ -633,27 +638,13 @@ export function createExtensionRecallService(
           acceptedPostIds.add(post.postId);
           confirmedBatchSelfIds.add(post.postId);
           progressed = true;
-          const target = targetsByOwner.get(ownerId)![0]!;
-          let bucket = matchedByTarget.get(target.partitionId);
-          if (!bucket) {
-            bucket = { target, posts: [] };
-            matchedByTarget.set(target.partitionId, bucket);
-          }
-          bucket.posts.push(post);
+          acceptedPosts.push(post);
         }
       }
     }
 
-    if (matchedByTarget.size === 0) {
-      return { ok: true, accepted: 0 };
-    }
-    if (matchedByTarget.size > 1) {
-      return { ok: false, accepted: 0, error: 'AMBIGUOUS_PARTITION' };
-    }
+    if (acceptedPosts.length === 0) return { ok: true, accepted: 0 };
 
-    const [{ target, posts: acceptedPosts }] = [...matchedByTarget.values()] as [
-      { target: EligiblePassiveTarget; posts: StoredTimelineRecord[] },
-    ];
     const nowMs = deps.now();
     const rewrittenPosts: StoredTimelineRecord[] = acceptedPosts.map(p => ({
       partitionId: target.partitionId,
@@ -701,7 +692,7 @@ export function createExtensionRecallService(
             actorId: 'ext-passive',
             authRev: target.authorityEpoch,
           })
-        : await deps.runSharedRecall(importRequest);
+        : await runSharedCommand({ ...importRequest, mutationId: crypto.randomUUID() });
 
     if (target.mode === 'EXT_IDB') {
       await deps.onLocalReply?.(reply);
@@ -709,16 +700,26 @@ export function createExtensionRecallService(
     if (!reply.ok) {
       return { ok: false, accepted: 0, error: 'STORAGE_REJECTED' };
     }
-    if ((reply.imported ?? rewrittenPosts.length) > 0) {
+    // Older Core builds and replayed receipts only prove the number changed.
+    const { imported, accepted = imported } = reply;
+    if (reply.superseded || reply.partitionId !== target.partitionId ||
+        reply.authorityEpoch !== target.authorityEpoch || reply.querySeq !== importRequest.querySeq ||
+        imported === undefined || !Number.isSafeInteger(imported) || imported < 0 ||
+        accepted === undefined || !Number.isSafeInteger(accepted) || accepted < imported ||
+        accepted > rewrittenPosts.length) {
+      return { ok: false, accepted: 0 };
+    }
+    if (imported > 0) {
       deps.onStateMutated?.(target.partitionId);
     }
-    return { ok: true, accepted: reply.imported ?? rewrittenPosts.length };
+    return { ok: true, accepted };
   }
 
   return {
     listPartitions,
     runWorkbenchCommand,
     grantRecallManagement,
+    readPassivePermission,
     ingestPassiveTimeline,
     reconcilePendingSharedRecall,
   };

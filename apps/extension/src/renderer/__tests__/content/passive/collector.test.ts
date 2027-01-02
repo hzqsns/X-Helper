@@ -17,6 +17,22 @@ const SNOWFLAKE_MORI = '1874000000000000042';
 const SNOWFLAKE_WORK = '1874000000000000099';
 const SNOWFLAKE_ALICE = '1874000000000000777';
 
+function mountPassiveProfile() {
+  history.replaceState({}, '', '/mori');
+  document.body.innerHTML = `
+    <a data-testid="AppTabBar_Profile_Link" href="/mori" data-account-id="${SNOWFLAKE_MORI}"></a>
+    <main data-testid="primaryColumn">
+      <article data-testid="tweet" data-user-id="${SNOWFLAKE_MORI}">
+        <div data-testid="User-Name"><a href="/mori/status/6012"><time datetime="2025-12-31T09:00:00.000Z">1h</time></a></div>
+        <div data-testid="tweetText">本人原创，关闭时不应读取正文。</div>
+      </article>
+    </main>`;
+  return {
+    viewer: document.querySelector('[data-testid="AppTabBar_Profile_Link"]')!,
+    article: document.querySelector('article')!,
+  };
+}
+
 describe('renderer/content/passive/collector cookie-free three scenarios, short-excerpt safety & home filter isolation', () => {
   afterEach(() => {
     document.cookie = 'twid=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
@@ -53,7 +69,7 @@ describe('renderer/content/passive/collector cookie-free three scenarios, short-
       dateFormatter: { kind: 'utc_offset', utcOffsetMinutes: 0 },
       transport: async msg => {
         sent.push(msg);
-        return { ok: true };
+        return { ok: true, accepted: msg.posts.length };
       },
     });
 
@@ -91,7 +107,7 @@ describe('renderer/content/passive/collector cookie-free three scenarios, short-
       dateFormatter: { kind: 'utc_offset', utcOffsetMinutes: 0 },
       transport: async msg => {
         sent.push(msg);
-        return { ok: true };
+        return { ok: true, accepted: msg.posts.length };
       },
     });
 
@@ -183,7 +199,7 @@ describe('renderer/content/passive/collector cookie-free three scenarios, short-
       dateFormatter: { kind: 'utc_offset', utcOffsetMinutes: 0 },
       transport: async msg => {
         sent.push(msg);
-        return { ok: true };
+        return { ok: true, accepted: msg.posts.length };
       },
     });
 
@@ -302,7 +318,7 @@ describe('renderer/content/passive/collector cookie-free three scenarios, short-
       dateFormatter: { kind: 'utc_offset', utcOffsetMinutes: 0 },
       transport: async msg => {
         sent.push(msg);
-        return { ok: true };
+        return { ok: true, accepted: msg.posts.length };
       },
     });
 
@@ -391,6 +407,205 @@ describe('renderer/content/passive/collector cookie-free three scenarios, short-
     }
   });
 
+  it('defers all article reads until permission and removes observers, pending text and dedup on revocation', async () => {
+    vi.useFakeTimers();
+    const { viewer, article } = mountPassiveProfile();
+    const reads = vi.spyOn(article, 'querySelectorAll');
+    const observe = vi.spyOn(MutationObserver.prototype, 'observe');
+    const disconnect = vi.spyOn(MutationObserver.prototype, 'disconnect');
+    let allowed: string | null = null;
+    let changed: (online: boolean) => void = () => {};
+    const transport = vi.fn(async () => ({ ok: true, accepted: 1 }));
+    const stop = startPassiveTimeline({
+      readPermission: async () => allowed,
+      watchPermission: onChange => { changed = onChange; onChange(true); return () => {}; },
+      transport, flushIntervalMs: 100, scanDebounceMs: 5,
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(reads).not.toHaveBeenCalled();
+      expect(observe).not.toHaveBeenCalled();
+      expect(transport).not.toHaveBeenCalled();
+      allowed = SNOWFLAKE_MORI;
+      changed(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(reads).toHaveBeenCalledWith('[data-testid="tweetText"]');
+      expect(observe).toHaveBeenCalled();
+      allowed = null;
+      changed(true);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(disconnect).toHaveBeenCalled();
+      reads.mockClear();
+      window.dispatchEvent(new Event('scroll'));
+      article.append(document.createElement('span'));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(reads).not.toHaveBeenCalled();
+      expect(transport).not.toHaveBeenCalled();
+
+      // Same-page re-enable must start from scratch even for an already seen post.
+      allowed = SNOWFLAKE_MORI;
+      changed(true);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(transport).toHaveBeenCalledTimes(1);
+      changed(false);
+      changed(true);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(transport).toHaveBeenCalledTimes(2);
+
+      // A different stable ID under the same handle is never covered by the grant.
+      reads.mockClear();
+      viewer.setAttribute('data-account-id', SNOWFLAKE_WORK);
+      article.setAttribute('data-user-id', SNOWFLAKE_WORK);
+      window.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(reads).not.toHaveBeenCalledWith('[data-testid="tweetText"]');
+      expect(transport).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('drops a queued batch when the desktop switch closes without an invalidation', async () => {
+    vi.useFakeTimers();
+    const { article } = mountPassiveProfile();
+    const reads = vi.spyOn(article, 'querySelectorAll');
+    let allowed: string | null = SNOWFLAKE_MORI;
+    const transport = vi.fn(async () => ({ ok: true, accepted: 1 }));
+    const stop = startPassiveTimeline({
+      readPermission: async () => allowed,
+      watchPermission: onChange => { onChange(true); return () => {}; },
+      transport, flushIntervalMs: 400,
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(reads).toHaveBeenCalledWith('[data-testid="tweetText"]');
+      allowed = null;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(transport).not.toHaveBeenCalled();
+    } finally {
+      stop();
+      reads.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks one permission per debounced batch even without desktop invalidations', async () => {
+    vi.useFakeTimers();
+    const { article } = mountPassiveProfile();
+    const reads = vi.spyOn(article, 'querySelectorAll');
+    let denyBatch: () => void = () => {};
+    const blocked = new Promise<null>(resolve => { denyBatch = () => resolve(null); });
+    const permission = vi.fn(async (): Promise<string | null> => null)
+      .mockResolvedValueOnce(SNOWFLAKE_MORI).mockResolvedValueOnce(SNOWFLAKE_MORI).mockReturnValueOnce(blocked);
+    const transport = vi.fn(async () => ({ ok: true, accepted: 1 }));
+    const stop = startPassiveTimeline({
+      readPermission: permission,
+      watchPermission: onChange => { onChange(true); return () => {}; },
+      transport, flushIntervalMs: 10, scanDebounceMs: 20,
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(30);
+      expect(transport).toHaveBeenCalledTimes(1);
+      reads.mockClear();
+      // A desktop shutdown has no local invalidation when only the X tab is open.
+      for (let index = 0; index < 10; index++) {
+        article.append(document.createElement('span'));
+        window.dispatchEvent(new Event('scroll'));
+      }
+      await vi.advanceTimersByTimeAsync(50);
+      window.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(permission).toHaveBeenCalledTimes(3); // initial read, dispatch, one coalesced subsequent scan
+      expect(reads).not.toHaveBeenCalledWith('[data-testid="tweetText"]');
+      denyBatch();
+      await vi.advanceTimersByTimeAsync(50);
+      window.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(reads).not.toHaveBeenCalledWith('[data-testid="tweetText"]');
+    } finally {
+      stop();
+      reads.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds startup rechecks and notices late sidebar identity without a route or profile-link change', async () => {
+    vi.useFakeTimers();
+    const { viewer, article } = mountPassiveProfile();
+    viewer.removeAttribute('data-account-id');
+    article.removeAttribute('data-user-id');
+    const reads = vi.spyOn(article, 'querySelectorAll');
+    const permission = vi.fn(async () => document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]')
+      ? SNOWFLAKE_MORI : null);
+    const transport = vi.fn(async () => ({ ok: true, accepted: 1 }));
+    const stop = startPassiveTimeline({
+      readPermission: permission,
+      watchPermission: onChange => { onChange(true); return () => {}; },
+      transport, flushIntervalMs: 10,
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(permission).toHaveBeenCalledTimes(3);
+      expect(reads).not.toHaveBeenCalled();
+      article.setAttribute('data-user-id', SNOWFLAKE_MORI);
+      viewer.insertAdjacentHTML('afterend',
+        `<button data-testid="SideNav_AccountSwitcher_Button" data-account-id="${SNOWFLAKE_MORI}">@mori</button>`);
+      await vi.advanceTimersByTimeAsync(1_200);
+      expect(transport).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+      reads.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores stale permission replies after disconnection or a newer denial', async () => {
+    const { article } = mountPassiveProfile();
+    const reads = vi.spyOn(article, 'querySelectorAll');
+    let resolveFirst: (owner: string) => void = () => {};
+    const first = new Promise<string>(resolve => { resolveFirst = resolve; });
+    let changed: (online: boolean) => void = () => {};
+    const stop = startPassiveTimeline({
+      readPermission: vi.fn(async () => null as string | null).mockReturnValueOnce(first),
+      watchPermission: onChange => { changed = onChange; onChange(true); return () => {}; },
+    });
+    try {
+      changed(true);
+      await Promise.resolve();
+      resolveFirst(SNOWFLAKE_MORI);
+      await first;
+      await Promise.resolve();
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      stop();
+      reads.mockRestore();
+    }
+  });
+
+  it('retries on the next encounter until a full acknowledgement then suppresses duplicates', async () => {
+    mountPassiveProfile();
+    const transport = vi.fn(async () => ({ ok: true, accepted: 1 }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ok: false, accepted: 0 })
+      .mockResolvedValueOnce({ ok: true, accepted: 0 });
+    const controller = createPassiveTimelineController({ transport });
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        expect(await controller.flush()).toEqual({ ok: false, sent: 0 });
+        expect(controller.scanNow()).toBe(1);
+      }
+      expect(await controller.flush()).toEqual({ ok: true, sent: 1 });
+      expect(controller.scanNow()).toBe(0);
+      expect(await controller.flush()).toEqual({ ok: true, sent: 0 });
+      expect(transport).toHaveBeenCalledTimes(4);
+    } finally {
+      controller.stop();
+    }
+  });
+
   it('wipes pending queue and armed compose immediately on viewer account switch', async () => {
     vi.useFakeTimers();
     try {
@@ -414,7 +629,7 @@ describe('renderer/content/passive/collector cookie-free three scenarios, short-
         dateFormatter: { kind: 'utc_offset', utcOffsetMinutes: 0 },
         transport: async msg => {
           sent.push(msg);
-          return { ok: true };
+          return { ok: true, accepted: msg.posts.length };
         },
       });
 
@@ -495,6 +710,8 @@ describe('renderer/content/passive/collector cookie-free three scenarios, short-
 
     const stopHome = startHome();
     const stopPassive = startPassiveTimeline({
+      readPermission: async () => SNOWFLAKE_MORI,
+      watchPermission: notify => { notify(true); return () => {}; },
       flushIntervalMs: 0,
       scanDebounceMs: 0,
       dateFormatter: { kind: 'utc_offset', utcOffsetMinutes: 0 },

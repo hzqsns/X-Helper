@@ -7,6 +7,8 @@ import {
   type ExternalLink,
   type StoredTimelineRecord,
 } from '@xh/contracts';
+import { mergeTimelineContent } from '@xh/domain/timeline';
+import { PASSIVE_WATCH_PORT_NAME } from '../../messaging/registry';
 
 export const PASSIVE_TIMELINE_MESSAGE_TYPE = 'xh:passiveTimeline' as const;
 export const PASSIVE_PLACEHOLDER_PARTITION_ID = 'part_web_passive_untrusted' as const;
@@ -52,6 +54,8 @@ export type RuntimeMessageTransport = (message: PassiveTimelineMessage) => Promi
 
 export interface PassiveTimelineSenderOptions {
   readonly transport?: RuntimeMessageTransport;
+  readonly canDispatch?: () => boolean | Promise<boolean>;
+  readonly onAccepted?: (posts: readonly PassiveTimelineRecord[]) => void;
   readonly now?: () => number;
   readonly flushIntervalMs?: number;
   readonly maxBatchPosts?: number;
@@ -340,35 +344,66 @@ function defaultRuntimeTransport(message: PassiveTimelineMessage): Promise<unkno
   }
 }
 
-function isTransportAccepted(rawReply: unknown): boolean {
-  if (rawReply && typeof rawReply === 'object' && 'ok' in rawReply) {
-    return (rawReply as { ok?: unknown }).ok !== false;
+export async function readPassivePermission(viewer: string): Promise<string | null> {
+  try {
+    const owner: unknown = await chrome.runtime.sendMessage({ type: 'xh:passivePermission', viewer });
+    return isValidStableNumericAccountId(owner) ? owner : null;
+  } catch {
+    return null;
   }
-  return true;
+}
+
+// SW restarts revoke the old grant. Reconnect and query before any further collection.
+export function watchPassivePermission(onChange: (connected: boolean) => void): () => void {
+  let stopped = false;
+  let port: chrome.runtime.Port | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  function connect() {
+    if (stopped) return;
+    try {
+      const current = chrome.runtime.connect({ name: PASSIVE_WATCH_PORT_NAME });
+      port = current;
+      current.onMessage.addListener(message => {
+        if (!stopped && current === port && message?.type === 'recall.changed') onChange(true);
+      });
+      current.onDisconnect.addListener(() => {
+        if (current === port) disconnected();
+      });
+      onChange(true);
+    } catch {
+      disconnected();
+    }
+  }
+  function disconnected() {
+    if (stopped) return;
+    port = undefined;
+    onChange(false);
+    retry = setTimeout(connect, 2_000);
+  }
+  connect();
+  return () => {
+    stopped = true;
+    if (retry !== undefined) clearTimeout(retry);
+    port?.disconnect();
+  };
+}
+
+function acceptedCount(raw: unknown, expected: number): number | null {
+  if (!raw || typeof raw !== 'object' || !('ok' in raw) || raw.ok !== true ||
+      !('accepted' in raw) || typeof raw.accepted !== 'number' || !Number.isSafeInteger(raw.accepted) ||
+      raw.accepted < 0 || raw.accepted > expected) return null;
+  return raw.accepted;
 }
 
 function mergePendingRecord(
   existing: PassiveTimelineRecord,
   incoming: PassiveTimelineRecord,
 ): PassiveTimelineRecord {
-  const keepExistingText =
-    (!existing.isExcerpt && incoming.isExcerpt) ||
-    (existing.isExcerpt === incoming.isExcerpt && existing.text.length >= incoming.text.length);
-  const links = new Map<string, ExternalLink>();
-  for (const link of existing.externalLinks) {
-    if (!links.has(link.url)) links.set(link.url, link);
-  }
-  for (const link of incoming.externalLinks) {
-    if (!links.has(link.url)) links.set(link.url, link);
-  }
+  const content = mergeTimelineContent(existing, incoming);
+  if (!content && (existing.publishedAtMs != null || incoming.publishedAtMs == null)) return existing;
   return {
     ...existing,
-    text: keepExistingText ? existing.text : incoming.text,
-    isExcerpt: keepExistingText ? existing.isExcerpt : incoming.isExcerpt,
-    ...(existing.codeSnippet !== undefined || incoming.codeSnippet !== undefined
-      ? { codeSnippet: existing.codeSnippet ?? incoming.codeSnippet }
-      : {}),
-    externalLinks: [...links.values()],
+    ...content,
     publishedAtMs: existing.publishedAtMs ?? incoming.publishedAtMs ?? null,
     updatedAtMs: Math.max(existing.updatedAtMs, incoming.updatedAtMs),
   };
@@ -387,21 +422,22 @@ export async function sendPassiveTimeline(
     return { ok: true, sent: 0 };
   }
   let sent = 0;
+  let complete = true;
   for (const chunk of chunks) {
     try {
       const reply = await transport({
         type: PASSIVE_TIMELINE_MESSAGE_TYPE,
         posts: chunk,
       });
-      if (!isTransportAccepted(reply)) {
-        return { ok: false, sent };
-      }
-      sent += chunk.length;
+      const count = acceptedCount(reply, chunk.length);
+      if (count === null) return { ok: false, sent };
+      sent += count;
+      if (count !== chunk.length) complete = false;
     } catch {
       return { ok: false, sent };
     }
   }
-  return { ok: true, sent };
+  return { ok: complete, sent };
 }
 
 export interface PassiveTimelineSender {
@@ -441,6 +477,7 @@ export function createPassiveTimelineSender(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastSendAtMs: number | null = null;
   let inFlight: Promise<PassiveTimelineSendResult> | null = null;
+  let generation = 0;
   let stopped = false;
 
   function pruneWindow(nowMs: number) {
@@ -498,10 +535,15 @@ export function createPassiveTimelineSender(
     const remainingMessages = maxMessagesPerWindow - usedMessages;
     const remainingPosts = maxPostsPerWindow - usedPosts;
     if (remainingMessages <= 0 || remainingPosts <= 0) {
+      // Do not retain raw text for a later window under an obsolete grant.
+      // An encounter after throttling will recheck permission and re-extract.
+      clearPending();
       return { ok: false, sent: 0 };
     }
 
+    const session = generation;
     const candidates = [...pendingByKey.values()].slice(0, remainingPosts);
+    const snapshot = new Map(candidates.map(p => [`${p.authorAccountId}:${p.postId}`, p]));
     const chunks = chunkPassiveTimelinePosts(candidates, {
       maxBatchPosts,
       maxFrameBytes,
@@ -509,42 +551,48 @@ export function createPassiveTimelineSender(
 
     if (chunks.length === 0) {
       pendingByKey.clear();
-      return { ok: true, sent: 0 };
+      return { ok: false, sent: 0 };
     }
 
     let sent = 0;
+    let complete = true;
     for (const chunk of chunks) {
-      if (stopped) break;
-      const dispatchedKeys = chunk.map(item => {
-        const acct = item.authorAccountId ?? '';
-        return `${acct}:${item.postId}`;
-      });
-      for (const k of dispatchedKeys) {
-        pendingByKey.delete(k);
+      if (stopped || session !== generation) return { ok: false, sent };
+      if (options.canDispatch && !await options.canDispatch()) {
+        if (session === generation) clearPending();
+        return { ok: false, sent };
       }
-
+      if (stopped || session !== generation) return { ok: false, sent };
       const sendTs = now();
       lastSendAtMs = sendTs;
       dispatchHistory.push({ atMs: sendTs, posts: chunk.length });
-
       try {
-        const reply = await transport({
-          type: PASSIVE_TIMELINE_MESSAGE_TYPE,
-          posts: chunk,
-        });
-        if (!isTransportAccepted(reply)) {
-          return { ok: false, sent };
-        }
-        sent += chunk.length;
+        const reply = await transport({ type: PASSIVE_TIMELINE_MESSAGE_TYPE, posts: chunk });
+        // A partial count does not identify the successful posts. Never guess which
+        // ones to suppress. Later encounters can safely retry the idempotent import.
+        const count = acceptedCount(reply, chunk.length);
+        if (stopped || session !== generation || count === null) return { ok: false, sent };
+        sent += count;
+        if (count === chunk.length) options.onAccepted?.(chunk);
+        else complete = false;
       } catch {
         return { ok: false, sent };
+      } finally {
+        // Do not retain failed text for background retry, or discard a better
+        // version queued during transport. Revoked sessions never touch new data.
+        if (session === generation) {
+          for (const item of chunk) {
+            const key = `${item.authorAccountId}:${item.postId}`;
+            if (pendingByKey.get(key) === snapshot.get(key)) pendingByKey.delete(key);
+          }
+        }
       }
     }
 
     if (!stopped && pendingByKey.size > 0) {
       scheduleFlush(flushIntervalMs);
     }
-    return { ok: true, sent };
+    return { ok: complete, sent };
   }
 
   function flush(): Promise<PassiveTimelineSendResult> {
@@ -553,7 +601,7 @@ export function createPassiveTimelineSender(
       timer = undefined;
     }
     if (inFlight) {
-      return inFlight.then(() => runFlush());
+      return inFlight.then(() => flush());
     }
     const task = runFlush().finally(() => {
       if (inFlight === task) inFlight = null;
@@ -563,6 +611,7 @@ export function createPassiveTimelineSender(
   }
 
   function clearPending() {
+    generation++;
     if (timer !== undefined) {
       clearTimer(timer);
       timer = undefined;

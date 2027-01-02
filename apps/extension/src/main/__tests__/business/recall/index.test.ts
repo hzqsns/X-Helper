@@ -9,6 +9,17 @@ import { createExtensionIdbProvider } from '../../../core/storage/repositories';
 import { getIdbRecallHost, runIdbRecall } from '../../../core/storage/recall';
 import { installIdbHarness } from '../../core/storage/idb-harness';
 import type { RecallReply, RecallRequest, StoredTimelineRecord } from '@xh/contracts';
+import type { Binding } from '../../../core/storage/bindings';
+
+function createTestBindingStore() {
+  const bindings = new Map<string, Binding>();
+  return async (partitionId: string, next?: Binding): Promise<Binding> => {
+    if (next) bindings.set(partitionId, structuredClone(next));
+    return structuredClone(bindings.get(partitionId) ?? {
+      token: { pairingId: 'pair_test', partitionId, authRev: 2, sessionEpoch: 1 },
+    });
+  };
+}
 
 function makeArchivePost(overrides: Partial<StoredTimelineRecord> = {}): StoredTimelineRecord {
   return {
@@ -48,6 +59,7 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
     const mutated: string[] = [];
 
     const svc = createExtensionRecallService({
+      bindingStore: createTestBindingStore(),
       listLocalPartitions: () => extIdb.listPartitions(),
       getLocalLedger: id => extIdb.getAuthorityState(id),
       runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
@@ -66,6 +78,7 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
       reconcileSharedRecallMutation: async () => ({ ok: true, recall: null }),
       hasNotificationPermission: async () => notificationPerm,
       queryTabViewer: async () => 'mori',
+      verifyOwner: async () => '88001',
       onStateMutated: id => mutated.push(id),
       now: () => nowMs,
       timeZone: () => currentTz,
@@ -189,14 +202,25 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
     });
 
     let localRecallCalls = 0;
+    const bindingStore = createTestBindingStore();
+    const writes: string[] = [];
     let sharedOffline = true;
+    let passiveGrant = true;
+    let sharedEpoch = 2;
     let nextSharedReply: RecallReply = { ok: false, error: 'CORE_UNAVAILABLE', code: 'CORE_UNAVAILABLE' };
     let reconcileResult: {
       ok: boolean;
       recall?: { mutationId: string; recallRev: number; superseded?: boolean } | null;
     } = { ok: false };
 
-    const svc = createExtensionRecallService({
+    const busyPartitions = new Set<string>();
+    let storageUnavailable = false;
+    const createService = () => createExtensionRecallService({
+      busyPartitions,
+      bindingStore: async (id, value) => {
+        if (storageUnavailable && value) throw Error('IDB_WRITE_FAILED');
+        return bindingStore(id, value);
+      },
       listLocalPartitions: () => extIdb.listPartitions(),
       getLocalLedger: id => extIdb.getAuthorityState(id),
       runLocalRecall: async () => {
@@ -204,6 +228,10 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
         return { ok: false, error: 'FROZEN_SEALED_BACKUP' };
       },
       runSharedRecall: async (req: RecallRequest) => {
+        if (req.op === 'update' || req.op === 'import') {
+          expect((await bindingStore(partShared)).pendingRecall?.mutationId).toBe(req.mutationId);
+          writes.push(req.op);
+        }
         if (sharedOffline) {
           return nextSharedReply;
         }
@@ -212,6 +240,7 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
           partitionId: req.partitionId,
           authorityEpoch: 2,
           querySeq: req.querySeq,
+          ...(req.op === 'import' ? { imported: req.posts?.length ?? 0 } : {}),
           recallRev: 4,
           localDate: '2026-12-31',
           enabled: true,
@@ -233,20 +262,23 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
         reachable: !sharedOffline,
         recallSupported: true,
         canRead: true,
-        canImport: true,
+        canImport: passiveGrant,
         hasManageSettings: true,
         recallManagementGranted: true,
         authRev: 2,
-        remoteAuthorityEpoch: 2,
+        remoteAuthorityEpoch: sharedEpoch,
       }),
       requestPairingRecallGrant: async () => ({ ok: true }),
       reconcileSharedRecallMutation: async () => reconcileResult,
       hasNotificationPermission: async () => true,
       queryTabViewer: async () => 'alice',
+      verifyOwner: async () => '99001',
       now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
       timeZone: () => 'Asia/Shanghai',
     });
 
+    let svc = createService();
+    expect(await svc.readPassivePermission(7, 'alice')).toBeNull();
     const parts = await svc.listPartitions();
     expect(parts[0]).toMatchObject({
       partitionId: partShared,
@@ -289,6 +321,14 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
     });
     expect(timedOut).toMatchObject({ ok: false, error: 'TIMEOUT_UNCONFIRMED' });
 
+    svc = createService(); // A newly woken MV3 worker has no in-memory pending state.
+    const batch = {
+      partitionId: partShared, authorityEpoch: 2, querySeq: 6, op: 'import', expectedRev: 4,
+      localDate: '2026-12-31', mutationId: 'mut_import_1', confirmOwner: true, ownerAccountId: '99001',
+      posts: [makeArchivePost({ partitionId: partShared, authorAccountId: '99001' })],
+    };
+    expect(await svc.runWorkbenchCommand(batch)).toMatchObject({ code: 'TIMEOUT_UNCONFIRMED' });
+    expect(writes).toEqual(['update']);
     // Migration reconciliation gate blocks while pending recall mutation is unreconciled
     expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(false);
 
@@ -326,6 +366,59 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
       expect(reconciled.recallRev).toBe(4);
     }
     expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(true);
+    expect(writes).toEqual(['update']);
+    sharedOffline = true;
+    expect(await svc.runWorkbenchCommand(batch)).toMatchObject({ code: 'TIMEOUT_UNCONFIRMED' });
+    const pending = await bindingStore(partShared);
+    expect(pending.pendingRecall).toEqual({
+      pairingId: 'pair_test', authorityEpoch: 2, mutationId: 'mut_import_1', op: 'import', requiresImport: true,
+      requestDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    svc = createService();
+    sharedOffline = false;
+    expect(await svc.runWorkbenchCommand({ ...batch, posts: [{ ...batch.posts[0], text: 'different' }] }))
+      .toMatchObject({ ok: false, code: 'INVALID_INPUT' });
+    // Neither an unrelated receipt nor a replacement pairing can settle the old import.
+    expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(false);
+    reconcileResult = { ok: true, recall: { mutationId: batch.mutationId, recallRev: 5 } };
+    await bindingStore(partShared, { ...pending, token: { ...pending.token, pairingId: 'pair_other' } });
+    expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(false);
+    await bindingStore(partShared, pending);
+    reconcileResult = { ok: true };
+    expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(false);
+    reconcileResult = { ok: true, recall: null };
+    passiveGrant = false;
+    expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(false);
+    passiveGrant = true;
+    sharedEpoch = 3;
+    expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(false);
+    sharedEpoch = 2;
+    expect((await bindingStore(partShared)).pendingRecall).toEqual(pending.pendingRecall);
+    expect((await svc.reconcilePendingSharedRecall(partShared)).ok).toBe(true);
+    busyPartitions.add(partShared);
+    expect(await svc.runWorkbenchCommand(batch)).toMatchObject({ ok: false });
+    expect(busyPartitions.has(partShared)).toBe(true);
+    busyPartitions.delete(partShared);
+    await bindingStore(partShared, pending);
+    reconcileResult = { ok: true, recall: { mutationId: batch.mutationId, recallRev: 5, superseded: true } };
+    expect(await svc.runWorkbenchCommand(batch)).toMatchObject({ ok: true, imported: 0, superseded: true });
+    storageUnavailable = true;
+    expect(await svc.runWorkbenchCommand(batch)).toMatchObject({ ok: false });
+    storageUnavailable = false;
+    expect((await bindingStore(partShared)).pendingRecall).toBeUndefined();
+    expect(writes).toEqual(['update', 'import']);
+    passiveGrant = false;
+    expect(await svc.readPassivePermission(7, 'alice')).toBeNull();
+    passiveGrant = true;
+    sharedEpoch = 3;
+    expect(await svc.readPassivePermission(7, 'alice')).toBeNull();
+    sharedEpoch = 2;
+    expect(await svc.readPassivePermission(7, 'alice')).toBe('99001');
+    expect(await svc.ingestPassiveTimeline(7, [
+      makeArchivePost({ authorHandle: 'alice', authorAccountId: '99001', source: 'web_passive' }),
+    ])).toEqual({ ok: true, accepted: 1 });
+    expect(writes).toEqual(['update', 'import', 'import']);
+    expect((await bindingStore(partShared)).pendingRecall).toBeUndefined();
     expect(localRecallCalls).toBe(0);
   });
 
@@ -341,10 +434,19 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
     });
 
     let liveTabViewer: string | null = 'mori';
+    let liveOwner: string | null = '88001';
+    let identityProbes = 0;
+    let changed = 0;
+    let responsePatch: Partial<Extract<RecallReply, { ok: true }>> = {};
     const svc = createExtensionRecallService({
+      bindingStore: createTestBindingStore(),
       listLocalPartitions: () => extIdb.listPartitions(),
       getLocalLedger: id => extIdb.getAuthorityState(id),
-      runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
+      onStateMutated: () => { changed++; },
+      runLocalRecall: async (req, ctx) => {
+        const reply = await runIdbRecall(backend, req, ctx);
+        return req.op === 'import' && reply.ok ? { ...reply, ...responsePatch } : reply;
+      },
       runSharedRecall: async () => ({ ok: false, error: 'UNEXPECTED' }),
       inspectPairingAccess: async () => ({
         paired: false,
@@ -360,6 +462,10 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
       reconcileSharedRecallMutation: async () => ({ ok: true, recall: null }),
       hasNotificationPermission: async () => false,
       queryTabViewer: async () => liveTabViewer,
+      verifyOwner: async (viewer, tabId) => {
+        identityProbes++;
+        return viewer === liveTabViewer && tabId === 7 ? liveOwner : null;
+      },
       now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
       timeZone: () => 'Asia/Shanghai',
     });
@@ -374,6 +480,19 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
       confirmOwner: true,
       posts: [makeArchivePost({ postId: '1001', text: '这是一段完整的官方导出长文内容，绝不可被折叠短节选降级覆盖。', isExcerpt: false })],
     });
+
+    expect(await svc.readPassivePermission(7, 'mori')).toBe('88001');
+    expect(await svc.readPassivePermission(7, 'bob')).toBeNull();
+    expect(await svc.readPassivePermission(8, 'mori')).toBeNull();
+    liveOwner = null;
+    expect(await svc.readPassivePermission(7, 'mori')).toBeNull();
+    liveOwner = '88002';
+    expect(await svc.readPassivePermission(7, 'mori')).toBeNull();
+    // Reused handle after a grant cannot import into the original owner's partition.
+    expect((await svc.ingestPassiveTimeline(7, [
+      makeArchivePost({ postId: '2010', source: 'web_passive' }),
+    ])).accepted).toBe(0);
+    liveOwner = '88001';
 
     // 1. Spoofed handle or mismatched authorAccountId or repost/reply-to-other are dropped, while verified self-original + self-thread + excerpt on 1001 are processed
     const ingestRes = await svc.ingestPassiveTimeline(7, [
@@ -450,7 +569,23 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
         source: 'web_passive',
       }),
     ]);
-    expect(ingestRes.ok).toBe(true);
+    expect(ingestRes).toEqual({ ok: true, accepted: 3 });
+    // An already saved post is an acknowledged no-op even if a prior response was lost.
+    const retry = makeArchivePost({
+      postId: '2001', publishedDate: '2024-12-31', publishedMonth: '2024-12',
+      text: '网页新收录本人原帖', source: 'web_passive',
+    });
+    const changedBeforeRetry = changed;
+    expect(await svc.ingestPassiveTimeline(7, [retry])).toEqual({ ok: true, accepted: 1 });
+    expect(changed).toBe(changedBeforeRetry);
+    for (responsePatch of [
+      { accepted: 2 }, { accepted: 0.5 }, { imported: 1, accepted: 0 }, { superseded: true },
+      { partitionId: 'part_other' }, { authorityEpoch: 2 }, { querySeq: 2 },
+    ]) {
+      expect(await svc.ingestPassiveTimeline(7, [retry])).toEqual({ ok: false, accepted: 0 });
+    }
+    responsePatch = {};
+    expect(changed).toBe(changedBeforeRetry);
 
     const list = await svc.runWorkbenchCommand({
       partitionId: partMori,
@@ -489,6 +624,9 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
     });
     expect(disabledPassive.ok).toBe(true);
 
+    const probesBefore = identityProbes;
+    expect(await svc.readPassivePermission(7, 'mori')).toBeNull();
+    expect(identityProbes).toBe(probesBefore);
     const skippedWhileDisabled = await svc.ingestPassiveTimeline(7, [
       makeArchivePost({
         partitionId: 'part_web_passive_untrusted',
@@ -540,6 +678,7 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
     });
 
     const svc = createExtensionRecallService({
+      bindingStore: createTestBindingStore(),
       listLocalPartitions: () => extIdb.listPartitions(),
       getLocalLedger: id => extIdb.getAuthorityState(id),
       runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
@@ -559,6 +698,7 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
       hasNotificationPermission: async () => true,
       isDeliveryReleaseEnabled: () => false,
       queryTabViewer: async () => 'mori',
+      verifyOwner: async () => '88001',
       now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
       timeZone: () => 'Asia/Shanghai',
     });
@@ -642,6 +782,7 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
     const pairedSet = new Set([partLegacyExt, partFiveCapExt, partLegacyShared, partFiveCapShared]);
 
     const svc = createExtensionRecallService({
+      bindingStore: createTestBindingStore(),
       listLocalPartitions: () => extIdb.listPartitions(),
       getLocalLedger: id => extIdb.getAuthorityState(id),
       hasLocalPairing: async id => pairedSet.has(id),
@@ -667,6 +808,7 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
       hasNotificationPermission: async () => false,
       isDeliveryReleaseEnabled: () => false,
       queryTabViewer: async () => null,
+      verifyOwner: async () => null,
       now: () => Date.UTC(2026, 11, 31, 9, 0, 0),
       timeZone: () => 'Asia/Shanghai',
     });
@@ -750,6 +892,7 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
       let notificationPerm = true;
 
       const svc = createExtensionRecallService({
+        bindingStore: createTestBindingStore(),
         listLocalPartitions: () => extIdb.listPartitions(),
         getLocalLedger: id => extIdb.getAuthorityState(id),
         runLocalRecall: (req, ctx) => runIdbRecall(backend, req, ctx),
@@ -770,6 +913,7 @@ describe('ExtensionRecallService (F05 business orchestration, routing & passive 
         hasNotificationPermission: async () => notificationPerm,
         isDeliveryReleaseEnabled: () => true,
         queryTabViewer: async () => 'mori',
+        verifyOwner: async () => '88001',
         now: () => nowMs,
         timeZone: () => tz,
       });

@@ -49,6 +49,18 @@ function createResponderPort(buildData: () => unknown): NativeMessagingPortLike 
   };
 }
 
+it('never confirms a shared recall write from a partial, misrouted or stale success frame', async () => {
+  const request = { op: 'update', partitionId: AUTH.partitionId, authorityEpoch: 2, querySeq: 3,
+    action: 'seen', mutationId: 'mut_seen_1' } as const;
+  const base = { ok: true, partitionId: request.partitionId, querySeq: 3, authorityEpoch: 2, recallRev: 4 };
+  for (const data of ['__OMIT_DATA__', { ok: true }, { ...base, partitionId: 'part_other' },
+    { ...base, querySeq: 1 }, { ...base, authorityEpoch: 1 }, { ...base, recallRev: -1 }]) {
+    const client = createSharedCoreRpcClient({ connectNative: () => createResponderPort(() => data) });
+    expect(await client.recall(AUTH, request)).toMatchObject({ ok: false, code: 'TIMEOUT_UNCONFIRMED' });
+    client.disconnectNow();
+  }
+});
+
 describe('SharedCoreRpcClient.openRefCard strict receipt verification (rejects fake/partial receipts)', () => {
   it.each([
     ['missing data field', '__OMIT_DATA__', 'INVALID_RECEIPT'],

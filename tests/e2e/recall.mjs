@@ -1039,10 +1039,25 @@ try {
   // =========================================================================
   // 4. Offline Web Passive Increment + Short-Excerpt Non-Degradation + Partial Re-Import Non-Deletion
   // =========================================================================
+  const setPassiveCollection = async checked => {
+    await extWb.getByRole('button', { name: '回顾设置', exact: true }).click();
+    const name = '网页被动收录本人新帖';
+    await extWb.getByRole('switch', { name, checked: !checked }).click();
+    await extWb.getByRole('switch', { name, checked }).waitFor({ state: 'visible' });
+    await extWb.getByRole('button', { name: /返回那年今日/ }).click();
+    await ensureRecallListOpen(extWb);
+  };
+  await setPassiveCollection(false);
   await xTab.goto('https://x.com/mori');
   await xTab.bringToFront();
-  // Wait for passive timeline batch throttle (~400ms) to flush into @mori EXT_IDB, then verify in Workbench.
+  await xTab.locator('#passive-new').waitFor({ state: 'visible' });
   await extWb.bringToFront();
+  await waitForOrderedMarkers(
+    extWb.getByTestId('recall-list').first(),
+    ['Y1_EARLY', 'Y1_LATE', 'Y2_ONLY', 'Y3_T1', 'Y3_T2'],
+  );
+  // Reactivate the existing tab through the invalidation port, without a reload or scrolling.
+  await setPassiveCollection(true);
   await waitForOrderedMarkers(
     extWb.getByTestId('recall-list').first(),
     ['Y1_EARLY', 'Y1_LATE', 'Y2_ONLY', 'Y2_PASSIVE', 'Y3_T1', 'Y3_T2'],

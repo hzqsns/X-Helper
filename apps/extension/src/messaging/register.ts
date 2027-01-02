@@ -3,6 +3,7 @@ import { isBound, loadFilter, projectFilter, storeFilter } from '../main/core/fi
 import {
   INSIGHTS_WATCH_PORT_NAME,
   LIBRARY_WATCH_PORT_NAME,
+  PASSIVE_WATCH_PORT_NAME,
   RECALL_WATCH_PORT_NAME,
   isValidOptionalTabId,
   validInsightsBookmarkRatesMessage,
@@ -10,6 +11,7 @@ import {
   validInsightsListPartitionsMessage,
   validLibraryMessage,
   isReadingAction,
+  validPassivePermissionMessage,
   validPassiveTimelineMessage,
   validPatchPersonalMessage,
   validRecallGrantMessage,
@@ -165,6 +167,16 @@ export function registerMessages(
   });
 
   chrome.runtime.onConnect?.addListener(port => {
+    if (port.name === PASSIVE_WATCH_PORT_NAME) {
+      if (!port.sender || port.sender.id !== chrome.runtime.id || port.sender.frameId !== 0 ||
+          !isTrustedXTopFrameSender(port.sender)) {
+        port.disconnect();
+        return;
+      }
+      // Invalidation only. No delivery wakeup, query results or settings on this port.
+      getRuntime().attachRecallWatchPort(port, false);
+      return;
+    }
     if (port.name === RECALL_WATCH_PORT_NAME) {
       if (
         !isTrustedWorkbenchTopFrameSender(
@@ -223,19 +235,26 @@ export function registerMessages(
       return true;
     }
 
+    if (validPassivePermissionMessage(message)) {
+      if (sender.frameId !== 0 || !isTrustedXTopFrameSender(sender)) return;
+      void getRuntime().recall.readPassivePermission(sender.tab.id, message.viewer)
+        .then(reply, () => reply(null));
+      return true;
+    }
+
     if (message && typeof message === 'object' && 'type' in message && message.type === 'xh:passiveTimeline') {
-      if (!isTrustedXTopFrameSender(sender)) {
+      if (sender.frameId !== 0 || !isTrustedXTopFrameSender(sender)) {
         return;
       }
       if (!validPassiveTimelineMessage(message)) {
-        reply({ ok: false });
+        reply({ ok: false, accepted: 0 });
         return;
       }
       void getRuntime()
         .recall.ingestPassiveTimeline(sender.tab.id, message.posts)
         .then(
-          out => reply({ ok: out.ok }),
-          () => reply({ ok: false }),
+          out => reply({ ok: out.ok, accepted: out.accepted }),
+          () => reply({ ok: false, accepted: 0 }),
         );
       return true;
     }

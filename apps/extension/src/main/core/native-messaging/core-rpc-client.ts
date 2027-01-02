@@ -46,6 +46,8 @@ export interface RemoteAuthorityInspection {
 }
 
 export interface RecallReconcileReceipt {
+  readonly op?: 'update' | 'import';
+  readonly imported?: number;
   readonly mutationId: string;
   readonly recallRev: number;
   readonly superseded?: boolean;
@@ -551,17 +553,21 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
         applied?: BookmarkReceipt | null;
         recall?: unknown;
       };
-      let recall: RecallReconcileReceipt | null = null;
+      let recall: RecallReconcileReceipt | null | undefined = data.recall === null ? null : undefined;
       if (data.recall && typeof data.recall === 'object' && !Array.isArray(data.recall)) {
         const r = data.recall as Record<string, unknown>;
         if (
-          typeof r.mutationId === 'string' &&
+          r.mutationId === mutationId &&
+          (r.op === undefined || r.op === 'update' || r.op === 'import') &&
+          (r.imported === undefined || (typeof r.imported === 'number' && Number.isSafeInteger(r.imported) && r.imported >= 0)) &&
           typeof r.recallRev === 'number' &&
           Number.isSafeInteger(r.recallRev) &&
           r.recallRev >= 0
         ) {
           recall = {
-            mutationId: r.mutationId,
+            mutationId,
+            ...(r.op !== undefined ? { op: r.op } : {}),
+            ...(r.imported !== undefined ? { imported: r.imported } : {}),
             recallRev: r.recallRev,
             ...(typeof r.superseded === 'boolean' ? { superseded: r.superseded } : {}),
           };
@@ -578,11 +584,18 @@ export function createSharedCoreRpcClient(options: SharedCorePortManagerOptions)
         return { ok: false, error: 'FORBIDDEN', code: 'FORBIDDEN' };
       }
       const res = await invokeRaw('store.recall', request, auth);
-      if (res.ok && res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
-        const reply = res.data as Partial<RecallReply>;
-        if (reply.ok === true || (reply.ok === false && typeof reply.error === 'string')) {
+      if (res.ok) {
+        const reply = res.data as Partial<RecallReply> | undefined;
+        if (reply?.ok === true && reply.partitionId === request.partitionId &&
+            reply.authorityEpoch === request.authorityEpoch && reply.querySeq === request.querySeq &&
+            typeof reply.recallRev === 'number' && Number.isSafeInteger(reply.recallRev) && reply.recallRev >= 0 &&
+            (request.op !== 'import' || (typeof reply.imported === 'number' && Number.isSafeInteger(reply.imported) &&
+              reply.imported >= 0 && reply.imported <= (request.posts?.length ?? 0)))) {
           return reply as RecallReply;
         }
+        // A malformed success frame is not a negative acknowledgement. Keep the write checkpoint.
+        const code = request.op === 'update' || request.op === 'import' ? 'TIMEOUT_UNCONFIRMED' : 'INVALID_RESPONSE';
+        return { ok: false, error: code, code };
       }
       if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
         const d = res.data as { ok?: unknown; error?: unknown };

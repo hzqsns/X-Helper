@@ -734,6 +734,7 @@ export function normalizeHistoryWireReply(
   return { ok: false, code: 'UNAVAILABLE' };
 }
 
+export const PASSIVE_WATCH_PORT_NAME = 'xh.passive.watch' as const;
 export const RECALL_WATCH_PORT_NAME = 'xh.recall.watch' as const;
 export const MAX_PASSIVE_TIMELINE_FRAME_BYTES = 256 * 1024;
 export const MAX_PASSIVE_TIMELINE_POSTS = 50;
@@ -802,6 +803,7 @@ export interface PassiveTimelineMessage {
 
 export interface PassiveTimelineWireReply {
   readonly ok: boolean;
+  readonly accepted: number;
 }
 
 const ALLOWED_RECALL_PARTITIONS_KEYS = new Set(['type']);
@@ -809,6 +811,7 @@ const ALLOWED_RECALL_RUN_KEYS = new Set(['type', 'request']);
 const ALLOWED_RECALL_GRANT_KEYS = new Set(['type', 'partitionId']);
 const ALLOWED_RECALL_WAKE_KEYS = new Set(['type']);
 const ALLOWED_RECALL_PERM_STATE_KEYS = new Set(['type']);
+const ALLOWED_PASSIVE_PERMISSION_KEYS = new Set(['type', 'viewer']);
 const ALLOWED_PASSIVE_TIMELINE_KEYS = new Set(['type', 'posts']);
 const DISALLOWED_PAGE_RECALL_OPS = new Set(['tick', 'verify', 'settle', 'click']);
 
@@ -1006,6 +1009,14 @@ function isValidPassivePostEntry(value: unknown): value is StoredTimelineRecord 
     return false;
   }
   return true;
+}
+
+export function validPassivePermissionMessage(
+  value: unknown,
+): value is { type: 'xh:passivePermission'; viewer: string } {
+  return hasOnlyAllowedPlainKeys(value, ALLOWED_PASSIVE_PERMISSION_KEYS) &&
+    value.type === 'xh:passivePermission' &&
+    typeof value.viewer === 'string' && /^[a-z0-9_]{1,15}$/.test(value.viewer);
 }
 
 export function validPassiveTimelineMessage(value: unknown): value is PassiveTimelineMessage {

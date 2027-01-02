@@ -7,6 +7,7 @@ export default defineContentScript({
   runAt: 'document_idle',
   main(ctx) {
     const stopHome = startHome();
+    // Starts the permission watcher only. Article collection requires a live grant.
     let stopPassive: (() => void) | undefined;
     try {
       stopPassive = startPassiveTimeline();

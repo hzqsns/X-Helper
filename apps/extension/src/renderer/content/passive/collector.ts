@@ -3,6 +3,8 @@ import { handleOf } from '@xh/domain';
 import { mergeTimelineContent } from '@xh/domain/timeline';
 import {
   createPassiveTimelineSender,
+  readPassivePermission,
+  watchPassivePermission,
   type PassiveTimelineRecord,
   type PassiveTimelineSendResult,
   type PassiveTimelineSender,
@@ -34,6 +36,8 @@ export interface PassiveTimelineCollectorOptions extends PassiveTimelineSenderOp
   readonly maxArticlesPerScan?: number;
   readonly dateFormatter?: PassiveDateFormatter;
   readonly sender?: PassiveTimelineSender;
+  readonly requestScan?: () => void;
+  readonly isAuthorized?: (identity: VerifiedViewerIdentity | null) => boolean;
 }
 
 export interface PassiveTimelineController {
@@ -99,6 +103,22 @@ export function createPassiveTimelineController(
     options.sender ??
     createPassiveTimelineSender({
       transport: options.transport,
+      canDispatch: async () => {
+        try {
+          if (options.canDispatch && !await options.canDispatch()) return false;
+          const viewer = resolveVerifiedViewerIdentity(doc, getPathname());
+          if (options.isAuthorized && !options.isAuthorized(viewer)) return false;
+          return viewer !== null && activeViewerKey === `${viewer.accountId}:${viewer.handle}`;
+        } catch {
+          return false;
+        }
+      },
+      onAccepted: posts => {
+        for (const record of posts) {
+          setBoundedMapEntry(sentByPostId, record.postId, record, MAX_PASSIVE_SESSION_SEEN_POSTS);
+        }
+        options.onAccepted?.(posts);
+      },
       now,
       flushIntervalMs: options.flushIntervalMs,
       maxBatchPosts: options.maxBatchPosts,
@@ -135,6 +155,7 @@ export function createPassiveTimelineController(
   function armComposeIfVerified(): void {
     if (stopped) return;
     const viewer = resolveVerifiedViewerIdentity(doc, getPathname());
+    if (options.isAuthorized && !options.isAuthorized(viewer)) return;
     resetViewerSession(viewer);
     if (!viewer) return;
     armedCompose = {
@@ -188,6 +209,7 @@ export function createPassiveTimelineController(
     try {
       const pathname = getPathname();
       const viewer = resolveVerifiedViewerIdentity(doc, pathname);
+      if (options.isAuthorized && !options.isAuthorized(viewer)) return 0;
       resetViewerSession(viewer);
       if (!viewer) return 0;
 
@@ -220,7 +242,6 @@ export function createPassiveTimelineController(
       for (const record of extracted.records) {
         const prev = sentByPostId.get(record.postId);
         if (!prev) {
-          setBoundedMapEntry(sentByPostId, record.postId, record, MAX_PASSIVE_SESSION_SEEN_POSTS);
           outbound.push(record);
           continue;
         }
@@ -245,12 +266,6 @@ export function createPassiveTimelineController(
               ? { codeSnippet: prev.codeSnippet }
               : {}),
         };
-        setBoundedMapEntry(
-          sentByPostId,
-          record.postId,
-          upgraded,
-          MAX_PASSIVE_SESSION_SEEN_POSTS,
-        );
         outbound.push(upgraded);
       }
 
@@ -265,7 +280,8 @@ export function createPassiveTimelineController(
     if (stopped || scanTimer !== undefined) return;
     scanTimer = setTimer(() => {
       scanTimer = undefined;
-      scanNow();
+      if (options.requestScan) options.requestScan();
+      else scanNow();
     }, scanDebounceMs);
   }
 
@@ -398,9 +414,138 @@ export function createPassiveTimelineController(
   };
 }
 
+// Disabled pages retain only a navigation probe and a payload-free invalidation
+// listener. The article observer, send queue and compose listeners require a grant.
 export function startPassiveTimeline(
-  options: PassiveTimelineCollectorOptions = {},
+  options: PassiveTimelineCollectorOptions & {
+    readPermission?: typeof readPassivePermission;
+    watchPermission?: typeof watchPassivePermission;
+  } = {},
 ): () => void {
-  const controller = createPassiveTimelineController(options);
-  return () => controller.stop();
+  const doc = options.doc ?? document;
+  const win = options.win ?? window;
+  const pathname = options.getPathname ?? (() => win.location.pathname);
+  const readPermission = options.readPermission ?? readPassivePermission;
+  const watchPermission = options.watchPermission ?? watchPassivePermission;
+  let active: PassiveTimelineController | undefined;
+  let granted: VerifiedViewerIdentity | null = null;
+  let stopped = false;
+  let connected = false;
+  let checking = false;
+  let missedScan = false;
+  let generation = 0;
+  let navKey = '';
+  let startupRetries = 0;
+
+  function readNav() {
+    const links = doc.querySelectorAll('a[data-testid="AppTabBar_Profile_Link"]');
+    const link = links.length === 1 ? links[0] : null;
+    const viewer = handleOf(/^\/(\w+)\/?$/.exec(link?.getAttribute('href') ?? '')?.[1] ?? '');
+    const switchers = doc.querySelectorAll('[data-testid="SideNav_AccountSwitcher_Button"]');
+    const identityKey = (el?: Element | null) => [el?.getAttribute('data-account-id'),
+      el?.getAttribute('data-user-id'), el?.getAttribute('data-userid')].join(':');
+    const key = [viewer, identityKey(link), switchers.length, identityKey(switchers[0])].join(':');
+    return { key, viewer };
+  }
+
+  function revoke() {
+    generation++;
+    checking = false;
+    missedScan = false;
+    granted = null;
+    active?.stop();
+    active = undefined;
+  }
+
+  function isAuthorized(viewer: VerifiedViewerIdentity | null): boolean {
+    if (stopped || !connected || !granted) return false;
+    if (viewer?.accountId !== granted.accountId || viewer.handle !== granted.handle) {
+      revoke();
+      refresh();
+      return false;
+    }
+    if (checking) missedScan = true;
+    return !checking;
+  }
+
+  // Desktop changes may not have an open subscription while only an X tab is
+  // running. Each debounced DOM batch needs a live grant before extracting text.
+  function requestScan() {
+    missedScan = true;
+    if (!checking) refresh();
+  }
+
+  // A remote switch can change between extraction and a throttled send.
+  async function canDispatch() {
+    const token = generation;
+    const identity = granted;
+    if (!identity || stopped || !connected || checking) return false;
+    const owner = await readPermission(identity.handle);
+    if (token !== generation || stopped || !connected) return false;
+    if (identity.accountId !== owner || readNav().key !== navKey) {
+      revoke();
+      return false;
+    }
+    return true;
+  }
+
+  function refresh() {
+    if (stopped || !connected) return;
+    const { key, viewer } = readNav();
+    if (key !== navKey || !viewer) {
+      revoke();
+      startupRetries = viewer ? 2 : 0;
+      navKey = key;
+    }
+    if (!viewer) return;
+    checking = true;
+    const token = ++generation;
+    void readPermission(viewer).then(owner => {
+      if (token !== generation || stopped) return;
+      checking = false;
+      if (!owner || key !== readNav().key) return revoke();
+      const live = resolveVerifiedViewerIdentity(doc, pathname());
+      if (!live || live.accountId !== owner || live.handle !== viewer) return revoke();
+      if (granted && granted.accountId !== live.accountId) revoke();
+      granted = live;
+      startupRetries = 0;
+      if (!active) active = createPassiveTimelineController({ ...options, isAuthorized, requestScan, canDispatch });
+      else if (missedScan) active.scanNow();
+      missedScan = false;
+    }).catch(() => {
+      if (token === generation) revoke();
+    });
+  }
+
+  const unwatch = watchPermission(online => {
+    connected = online;
+    if (online) refresh();
+    else revoke();
+  });
+  const navProbe = win.setInterval(() => {
+    if (!connected) return;
+    if (readNav().key !== navKey) refresh();
+    else if (!active && !checking && startupRetries > 0) {
+      // Late sidebar/structured identity may become usable without a route change.
+      startupRetries--;
+      refresh();
+    }
+  }, 1_000);
+  // The active controller debounces the same events with DOM mutations.
+  const refreshInactive = () => { if (!active) refresh(); };
+  const navigation = (win as Window & { navigation?: EventTarget }).navigation;
+  navigation?.addEventListener('currententrychange', refreshInactive);
+  win.addEventListener('pageshow', refreshInactive);
+  win.addEventListener('popstate', refreshInactive);
+  doc.addEventListener('visibilitychange', refreshInactive);
+  return () => {
+    stopped = true;
+    revoke();
+    win.clearInterval(navProbe);
+    navigation?.removeEventListener('currententrychange', refreshInactive);
+    win.removeEventListener('pageshow', refreshInactive);
+    win.removeEventListener('popstate', refreshInactive);
+    doc.removeEventListener('visibilitychange', refreshInactive);
+    unwatch();
+  };
 }

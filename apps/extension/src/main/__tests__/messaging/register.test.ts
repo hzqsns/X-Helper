@@ -519,6 +519,8 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
     const wakeTriggers: string[] = [];
     const clickedTokens: string[] = [];
     const passiveCalls: { tabId: number; count: number }[] = [];
+    const readPassivePermission = vi.fn(async () => '88001');
+    const attachPassiveWatch = vi.fn();
     let notifyChangedCount = 0;
 
     registerMessages(() => ({
@@ -539,6 +541,7 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
         ]),
         runWorkbenchCommand: vi.fn(),
         grantRecallManagement: vi.fn(async () => true),
+        readPassivePermission,
         ingestPassiveTimeline: vi.fn(async (tabId: number, posts: readonly unknown[]) => {
           passiveCalls.push({ tabId, count: posts.length });
           return { ok: true, accepted: posts.length };
@@ -566,7 +569,7 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
       sendRefCard: vi.fn(),
       attachWatchPort: vi.fn(),
       attachInsightsWatchPort: vi.fn(),
-      attachRecallWatchPort: vi.fn(),
+      attachRecallWatchPort: attachPassiveWatch,
     }));
 
     // 1. All SW listeners (including notifications.onPermissionLevelChanged) registered synchronously before any message arrives
@@ -640,7 +643,29 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
       expect.objectContaining({ ok: true, partitions: [expect.objectContaining({ partitionId: 'part_01mori' })] }),
     );
 
-    // 4. `xh:passiveTimeline` accepts ONLY top-frame `https://x.com` and replies with minimal `{ ok: true }` (zero query leak)
+    const xSender = { id: 'abcdefghijklmnop', frameId: 0, url: 'https://x.com/mori', tab: { id: 5 } };
+    const permission = { type: 'xh:passivePermission', viewer: 'mori' };
+    const permitReply = vi.fn();
+    for (const invalid of [
+      { ...xSender, frameId: 1 }, { ...xSender, id: 'foreign' },
+      { ...xSender, url: 'https://example.org/mori' }, { ...xSender, tab: {} },
+    ]) {
+      onMessageFn!(permission, invalid, permitReply);
+      const denied = { name: 'xh.passive.watch', sender: invalid, disconnect: vi.fn() };
+      onConnectFn!(denied);
+      expect(denied.disconnect).toHaveBeenCalled();
+    }
+    onMessageFn!({ ...permission, ownerAccountId: '88001' }, xSender, permitReply);
+    expect(readPassivePermission).not.toHaveBeenCalled();
+    expect(onMessageFn!(permission, xSender, permitReply)).toBe(true);
+    await Promise.resolve();
+    expect(readPassivePermission).toHaveBeenCalledWith(5, 'mori');
+    expect(permitReply).toHaveBeenCalledWith('88001');
+    const watch = { name: 'xh.passive.watch', sender: xSender, disconnect: vi.fn() };
+    onConnectFn!(watch);
+    expect(attachPassiveWatch).toHaveBeenCalledWith(watch, false);
+
+    // Top frame only. Reply includes the acknowledgement count but no history.
     const iframePassiveReply = vi.fn();
     onMessageFn!(
       { type: 'xh:passiveTimeline', posts: [validPassivePost] },
@@ -659,7 +684,7 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
     ).toBe(true);
     await new Promise(r => setTimeout(r, 10));
     expect(passiveCalls).toEqual([{ tabId: 5, count: 1 }]);
-    expect(xTopReply).toHaveBeenCalledWith({ ok: true });
+    expect(xTopReply).toHaveBeenCalledWith({ ok: true, accepted: 1 });
   });
 
   it('enforces strict known-field contracts, blocks arbitrary count reporting, isolates insights.history to workbench top frame, and disables experimental path when gated off (F08 connect)', async () => {
@@ -816,6 +841,7 @@ describe('workbench-only insights sender isolation & payload validation (F08)', 
         listPartitions: vi.fn(async () => []),
         runWorkbenchCommand: vi.fn(),
         grantRecallManagement: vi.fn(async () => false),
+        readPassivePermission: vi.fn(async () => null),
         ingestPassiveTimeline: vi.fn(async () => ({ ok: true, accepted: 0 })),
         reconcilePendingSharedRecall: vi.fn(async () => ({ ok: true as const })),
       },

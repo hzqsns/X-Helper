@@ -234,6 +234,31 @@ describe('F06/F08 explicit workbench mark read', () => {
     }
   });
 
+  it('never writes back an old binding from an unlocked search after a worker restart', async () => {
+    const { backend, db } = await setup();
+    const migration = { partitionId, migrationId: 'mig_interrupted' };
+    await db.freezeForForwardMigration(migration);
+    await db.confirmForwardMigrationCommitted({ ...migration, newAuthorityEpoch: 2 });
+    let link: Binding = {
+      token: { pairingId: 'pair_old', partitionId, sessionEpoch: 1, authRev: 1 },
+      migration: { id: migration.migrationId, reverse: false },
+    };
+    const store = vi.fn(async (_id: string, next?: Binding) => {
+      if (next) link = structuredClone(next);
+      return structuredClone(link);
+    });
+    const library = assembleLibrary({
+      backend, bindingStore: store, activeTabFn: async () => 7, verifyInsightsOwner: async () => '10001',
+      sharedRpc: createStubSharedRpc(),
+    });
+    await library(search);
+    expect(store).toHaveBeenCalled();
+    expect(store.mock.calls.every(([, next]) => next === undefined)).toBe(true);
+    expect(link.migration?.id).toBe(migration.migrationId);
+    await library({ type: 'library', viewer: 'alice', action: 'list', sourceTabId: 7 });
+    expect(link.migration).toBeUndefined();
+  });
+
   it('retains the original shared mutation through re-pairing and reconciles without writing again', async () => {
     const { backend, db, mark } = await setup();
     const migration = { partitionId, migrationId: 'mig-repair' };
