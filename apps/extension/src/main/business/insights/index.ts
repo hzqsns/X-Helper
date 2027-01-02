@@ -27,7 +27,7 @@ import {
   type InsightsPartitionOption,
   localHistoryAvailable,
 } from '../../../messaging/registry';
-import { runInsightsHistory } from '../../core/storage/insights-history';
+import { readInsightsTimeZone, runInsightsHistory } from '../../core/storage/insights-history';
 import type { ExtensionDbBackend } from '../../core/storage/repositories';
 
 
@@ -382,7 +382,8 @@ export function createExtensionInsightsService(
       if (knownOwner != null && (!isValidRecallAccountId(knownOwner) || await deps.verifyOwner?.(cleanViewer, initialTabId) !== knownOwner ||
           (preLedger!.recall?.ownerAccountId && preLedger!.recall.ownerAccountId !== knownOwner))) return unauthorized;
 
-      // 2. Single atomic read-only snapshot of `[ledgers, bookmarks]` scoped strictly to `rawPartitionId`.
+      // Use the same snapshot for the calendar and bookmarks, only after owner verification.
+      const historyEligible = Boolean(owner && isHistoryEnabled);
       const snapshotResult = await deps.backend.read<InsightsBookmarkRatesReply>(
         state => {
           const snapshotLedger = state.ledgers.get(rawPartitionId);
@@ -393,6 +394,18 @@ export function createExtensionInsightsService(
 
           if (snapshotLedger?.stableAccountId !== owner ||
               snapshotLedger?.recall?.ownerAccountId !== preLedger?.recall?.ownerAccountId) return unauthorized;
+
+          const calendar = historyEligible
+            ? readInsightsTimeZone(state, rawPartitionId, lockedEpoch, resolvedTimeZone)
+            : { ok: true, timeZone: resolvedTimeZone } as const;
+          if (!calendar.ok) {
+            return {
+              ok: false, code: calendar.code, querySeq,
+              message: calendar.code === 'INVALID_TIME_ZONE'
+                ? '无法识别资料库统计时区，请核对时区设置'
+                : '无法读取资料库统计设置，请重试',
+            };
+          }
 
           const activeBookmarks: Pick<StoredBookmarkRecord, 'savedAtMs' | 'status'>[] = [];
           const keyPrefix = `${rawPartitionId}:`;
@@ -409,7 +422,7 @@ export function createExtensionInsightsService(
           const computed = computeFixed30DayBookmarkRates({
             bookmarks: activeBookmarks,
             nowMs: resolvedNowMs,
-            timeZone: resolvedTimeZone,
+            timeZone: calendar.timeZone,
           });
           if (!computed.ok) {
             if (computed.code === 'INVALID_TIME_ZONE') {
@@ -453,7 +466,9 @@ export function createExtensionInsightsService(
             },
           };
         },
-        { partitionId: rawPartitionId, tables: ['ledgers', 'bookmarks'] },
+        { partitionId: rawPartitionId, tables: historyEligible
+          ? ['ledgers', 'bookmarks', 'insightsAcceptance']
+          : ['ledgers', 'bookmarks'] },
       );
       if (!snapshotResult.ok) {
         return snapshotResult;
@@ -483,7 +498,7 @@ export function createExtensionInsightsService(
       if (postLedger?.stableAccountId !== owner ||
           postLedger?.recall?.ownerAccountId !== preLedger?.recall?.ownerAccountId ||
           (knownOwner && await deps.verifyOwner?.(cleanViewer, finalTabId) !== knownOwner)) return unauthorized;
-      return { ...snapshotResult, historyEligible: Boolean(owner && isHistoryEnabled) };
+      return { ...snapshotResult, historyEligible };
     } catch (error) {
       return mapStorageError(error, querySeq);
     }

@@ -278,6 +278,24 @@ function parseStoredMeta(
   return { status: 'ok', state: created.state };
 }
 
+/** The live card shares the bound partition's calendar, independent of the recording switch. */
+export function readInsightsTimeZone(
+  snapshot: Readonly<ExtensionStoreSnapshot>,
+  partitionId: string,
+  authorityEpoch: number,
+  initialTimeZone: string,
+): { ok: true; timeZone: string } | { ok: false; code: 'INVALID_TIME_ZONE' | 'STORAGE_ERROR' } {
+  const kv = snapshot.insightsAcceptance;
+  const key = partitionMetaKey(partitionId);
+  if (kv?.has(partitionSealKey(partitionId))) return { ok: false, code: 'STORAGE_ERROR' };
+  // No settings yet (including a pre-history library): reading the live card never opts in.
+  if (!kv?.has(key)) return { ok: true, timeZone: initialTimeZone };
+  const result = parseStoredMeta(kv.get(key), partitionId, authorityEpoch);
+  return result.status === 'ok'
+    ? { ok: true, timeZone: result.state.insightsTimeZone }
+    : { ok: false, code: result.code };
+}
+
 type InspectedPartitionAcceptance =
   | {
       readonly status: 'ready';
@@ -470,6 +488,38 @@ export function checkLedgerAndViewerGate(
   return null;
 }
 
+/** Housekeeping within an already authorized local write. Never copy stats into a migration. */
+export function expireLocalHistoryInTx(
+  snapshot: ExtensionStoreSnapshot,
+  ledger: AuthorityLedgerRecord,
+  nowMs: number,
+): void {
+  const kv = snapshot.insightsAcceptance;
+  if (!kv?.size || ledger.mode !== 'EXT_IDB' || ledger.migrationPhase !== 'IDLE') return;
+  try {
+    const inspected = inspectPartitionAcceptanceStorage(kv, ledger.partitionId, ledger.authorityEpoch);
+    if (inspected.status !== 'ready' || !inspected.state) return;
+    expireDailyBuckets(kv, ledger, inspected.buckets, nowMs, inspected.state.insightsTimeZone);
+  } catch {
+    // Unreadable local history cannot veto a business write or migration.
+  }
+}
+
+function expireDailyBuckets(
+  kv: Map<string, unknown>,
+  ledger: AuthorityLedgerRecord,
+  records: readonly InsightsPartitionDailyBucket[],
+  nowMs: number,
+  timeZone: string,
+): void {
+  if (records.length === 0) return;
+  const pruned = pruneInsightsDailyRecords({ records, nowMs, timeZone });
+  if (!pruned.ok || pruned.future.length || pruned.invalid.length) return;
+  for (const bucket of pruned.expired) {
+    kv.delete(partitionDayKey(ledger.partitionId, ledger.authorityEpoch, bucket.localDate));
+  }
+}
+
 function applyAuthorityDeltaInBookmarkTx(params: {
   readonly snapshot: ExtensionStoreSnapshot;
   readonly ledger: AuthorityLedgerRecord;
@@ -483,9 +533,8 @@ function applyAuthorityDeltaInBookmarkTx(params: {
     return;
   }
   if (!matchesBoundOwner(params.ledger, params.options?.verifiedAccountId)) return;
-  if (Object.keys(params.deltas).length === 0) {
-    return;
-  }
+  if (params.ledger.mode !== 'EXT_IDB' || params.ledger.migrationPhase !== 'IDLE' ||
+      params.ledger.authorityEpoch !== params.authorityEpoch) return;
 
   try {
     const kv = (params.snapshot.insightsAcceptance ??= new Map<string, unknown>());
@@ -500,7 +549,9 @@ function applyAuthorityDeltaInBookmarkTx(params: {
     }
 
     let activeState = inspected.state;
+    const hasDelta = Object.keys(params.deltas).length > 0;
     if (activeState === null) {
+      if (localHistoryBuild || !hasDelta) return;
       const tz = params.defaultTimeZone();
       const created = createInsightsPartitionState({
         partitionId: params.ledger.partitionId,
@@ -517,7 +568,8 @@ function applyAuthorityDeltaInBookmarkTx(params: {
       activeState = created.state;
     }
 
-    if (!activeState.insightsEnabled) {
+    if (!activeState.insightsEnabled || !hasDelta) {
+      expireDailyBuckets(kv, params.ledger, inspected.buckets, params.commitNowMs, activeState.insightsTimeZone);
       return;
     }
 
@@ -775,74 +827,8 @@ export async function runInsightsHistory(
       hostRole: 'workbench' as const,
     };
 
-    if (command.op === 'read') {
-      return await backend.read<HistoryReply>(
-        s => {
-          const ledger = s.ledgers.get(partitionId);
-          const gateError = checkLedgerAndViewerGate(
-            ledger,
-            partitionId,
-            command.authorityEpoch,
-            cleanViewer,
-            context.verifiedAccountId,
-          );
-          if (gateError !== null) {
-            return failReply(gateError);
-          }
-
-          const inspected = inspectPartitionAcceptanceStorage(
-            s.insightsAcceptance,
-            partitionId,
-            ledger!.authorityEpoch,
-          );
-          if (inspected.status === 'sealed') {
-            return failReply('UNAVAILABLE');
-          }
-          if (inspected.status === 'error') {
-            return failReply(inspected.code);
-          }
-
-          let effectiveState = inspected.state;
-          if (effectiveState === null) {
-            const initRes = createInsightsPartitionState({
-              partitionId,
-              timeZone: contextTzCheck.timeZone,
-              enabled: !localHistoryBuild,
-              insightsRev: INSIGHTS_INITIAL_REV,
-              formatVersion: INSIGHTS_FORMAT_VERSION,
-              lastAdminReceipt: null,
-            });
-            if (!initRes.ok) {
-              return failReply(mapDomainErrorToReplyCode(initRes.code));
-            }
-            effectiveState = initRes.state;
-          }
-
-          const queryRes = queryPartitionInsightsHistory({
-            ledger,
-            expectedMode: 'EXT_IDB',
-            state: effectiveState,
-            buckets: inspected.buckets,
-            actor: workbenchActor,
-            partitionId,
-            authorityEpoch: command.authorityEpoch,
-            querySeq: command.querySeq,
-            windowDays: command.windowDays,
-            nowMs: context.nowMs,
-            metrics: ACCEPTANCE_HISTORY_METRICS,
-          });
-          if (!queryRes.ok) {
-            return failReply(mapDomainErrorToReplyCode(queryRes.code));
-          }
-          return {
-            ok: true,
-            report: toHistoryReport(queryRes.report),
-          };
-        },
-        { partitionId, tables: ['ledgers', INSIGHTS_ACCEPTANCE_TABLE] },
-      );
-    }
-
+    // Query and expiry share one transaction. Verify the live owner, epoch and migration
+    // gate again there so a concurrent save, settings change or freeze cannot be overwritten.
     return await backend.transact<HistoryReply>(
       s => {
         const ledger = s.ledgers.get(partitionId);
@@ -912,7 +898,10 @@ export async function runInsightsHistory(
         let nextState: InsightsPartitionState;
         let nextBuckets: readonly InsightsPartitionDailyBucket[];
 
-        if (command.op === 'setEnabled') {
+        if (command.op === 'read') {
+          nextState = currentState;
+          nextBuckets = inspected.buckets;
+        } else if (command.op === 'setEnabled') {
           const pruned = pruneInsightsDailyRecords({
             records: inspected.buckets,
             nowMs: context.nowMs,
@@ -980,13 +969,21 @@ export async function runInsightsHistory(
           return failReply(mapDomainErrorToReplyCode(queryRes.code));
         }
 
-        writePartitionStateAndBuckets(
-          kv,
-          partitionId,
-          ledger!.authorityEpoch,
-          nextState,
-          queryRes.report.prunedPartitionBuckets,
-        );
+        if (command.op === 'read') {
+          // No metadata or day writes on a first visit, and never remove the 8..90-day
+          // history when a short chart is selected.
+          if (queryRes.report.expiredBucketCount > 0) {
+            expireDailyBuckets(kv, ledger!, inspected.buckets, context.nowMs, currentState.insightsTimeZone);
+          }
+        } else {
+          writePartitionStateAndBuckets(
+            kv,
+            partitionId,
+            ledger!.authorityEpoch,
+            nextState,
+            queryRes.report.prunedPartitionBuckets,
+          );
+        }
 
         return {
           ok: true,

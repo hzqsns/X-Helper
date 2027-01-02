@@ -1162,6 +1162,59 @@ describe('extension usage insights single-snapshot service (F08 · AC-F08-04/07/
     expect(prodLive.ok).toBe(true);
   });
 
+  it.each([
+    ['UTC', '2026-01-01T08:00:00Z', '2026-01-30T17:00:00Z', '2026-01-01', '2026-01-30'],
+    // The first day starts at UTC-05:00 and the last ends at UTC-04:00 after DST.
+    ['America/New_York', '2026-03-01T05:00:00Z', '2026-03-31T03:59:59Z', '2026-03-01', '2026-03-30'],
+  ])('uses the saved %s day boundary for both cards after travel, even while paused', async (
+    timeZone, savedAt, viewedAt, startDate, endDate,
+  ) => {
+    const { backend } = createScopedSpyBackend();
+    const partitionId = 'part_travel_alice';
+    const nowMs = Date.parse(savedAt);
+    const db = createExtensionIdbProvider(backend, { verifiedAccountId: '10001', timeZone: () => timeZone });
+    await db.ensurePartition({ partitionId, displayHandle: 'alice', stableAccountId: '10001', nowMs });
+    const saved = await db.bookmarkUpsert({
+      partitionId, authorityEpoch: 1, mutationId: 'save_before_travel', requestCreatedAtMs: nowMs,
+      nowMs, trigger: 'manual', post: {
+        postId: '9101', authorHandle: 'mori', authorName: 'Mori', publishedDate: startDate,
+        text: 'Synthetic note', isExcerpt: false, externalLinks: [],
+      },
+    });
+    expect(saved.ok).toBe(true);
+    const service = createExtensionInsightsService({
+      backend, activeTabFn: async () => 21, verifyOwner: async () => '10001',
+      now: () => Date.parse(viewedAt), timeZone: () => 'Asia/Shanghai',
+    });
+    const tab = { viewer: 'alice', sourceTabId: 21 };
+    const command = { partitionId, authorityEpoch: 1, querySeq: 1, windowDays: 30 } as const;
+    const paused = await service.runHistory({
+      ...tab, type: 'insights.history', command: {
+        ...command, op: 'setEnabled', expectedRev: 1, enabled: false, mutationId: 'pause_after_travel',
+      },
+    });
+    expect(paused).toMatchObject({ ok: true, report: { insightsEnabled: false, insightsTimeZone: timeZone } });
+    const history = await service.runHistory({
+      ...tab, type: 'insights.history', command: { ...command, op: 'read', querySeq: 2 },
+    });
+    expect(history).toMatchObject({ ok: true, report: { metrics: {
+      bookmarks_added_count: { summary: { startDate, endDate, total: 1 } },
+    } } });
+    const rates = { ...tab, type: 'insights.readBookmarkRates', partitionId, querySeq: 3 } as const;
+    expect(await service.readBookmarkRates(rates)).toMatchObject({
+      ok: true, summary: { timeZone, startDate, endDate, totalActiveCount: 1 },
+    });
+    // Invalid stored zones must never silently switch the day boundary to the current host.
+    await backend.transact(s => {
+      for (const [key, row] of s.insightsAcceptance ?? []) {
+        if (key.endsWith(':meta') && row && typeof row === 'object') {
+          s.insightsAcceptance?.set(key, { ...row, insightsTimeZone: '+08:00' });
+        }
+      }
+    });
+    expect(await service.readBookmarkRates(rates)).toMatchObject({ ok: false, code: 'INVALID_TIME_ZONE' });
+  });
+
   it('requires live stable ownership before and after reading the fixed 30-day summary', async () => {
     const { backend } = createScopedSpyBackend();
     const partitionId = 'part_bound_owners';

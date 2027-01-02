@@ -8,6 +8,7 @@ import {
 } from './idb-backend';
 import {
   checkLedgerAndViewerGate,
+  expireLocalHistoryInTx,
   recordBookmarkCreatedInsightsInTx,
   recordBookmarkMarkedReadInsightsInTx,
   resolveDefaultLocalTimeZone,
@@ -88,6 +89,8 @@ export interface ExtensionStoreSnapshot {
 }
 
 export interface Scope {
+  /** Read the ledger first and omit hidden sources from this single search transaction. */
+  searchSources?: boolean;
   postIds?: readonly string[];
   destination?: string;
   partitionId?: string | null;
@@ -553,8 +556,9 @@ export function createExtensionIdbProvider(
           s.bookmarks.delete(itemKey);
           s.tombstones.set(itemKey, plan.tombstone);
           cancelRelated(s, input, nowMs);
+          if (acceptanceEnabled) expireLocalHistoryInTx(s, gate.ledger, nowMs);
           return { ok: true, postId: input.postId, deletedSaveId: input.saveId, deletedAtMs: nowMs };
-        }, { partitionId: input.partitionId, mutationId: input.mutationId, postId: input.postId, tables: ['appliedMutations', 'bookmarks', 'ledgers', 'reminders', 'tombstones'] });
+        }, { partitionId: input.partitionId, mutationId: input.mutationId, postId: input.postId, tables: bookmarkStateTables });
         if (result.ok && removed.length) {
           // OPFS uses content hashes across partitions. Count sealed copies and staged restores too.
           try {
@@ -744,15 +748,14 @@ export function createExtensionIdbProvider(
 
     searchPartition(input: SearchPartitionInput): Promise<StorageResult<SearchPartitionResult>> {
       const nowMs = input.nowMs ?? Date.now();
+      const { partitionId } = input;
+      if (!partitionId) {
+        return Promise.resolve({
+          ok: false, code: 'PARTITION_REQUIRED', error: '必须明确选定单个分区后才能检索（禁止默认偷读上一活跃账号）',
+        });
+      }
       return backend.read(s => {
-        if (!input.partitionId) {
-          return {
-            ok: false,
-            code: 'PARTITION_REQUIRED',
-            error: '必须明确选定单个分区后才能检索（禁止默认偷读上一活跃账号）',
-          };
-        }
-        const ledger = s.ledgers.get(input.partitionId);
+        const ledger = s.ledgers.get(partitionId);
         if (!ledger) {
           return { ok: false, code: 'INVALID_PARTITION', error: '分区不存在' };
         }
@@ -768,7 +771,7 @@ export function createExtensionIdbProvider(
           ledger,
           bookmarks: [...s.bookmarks.values()],
           footprints: [...s.footprints.values()],
-          timelines: [...s.timelines.values()],
+          timelines: ledger.recall?.timelineEnabled === false ? [] : [...s.timelines.values()],
           querySeq: input.querySeq,
           query: input.query,
           scope: input.scope,
@@ -777,7 +780,7 @@ export function createExtensionIdbProvider(
           currentYear: input.currentYear,
         });
         return { ok: true, ...result };
-      }, { partitionId: input.partitionId, tables: ['bookmarks', 'footprints', 'ledgers', 'timelines'] });
+      }, { partitionId, searchSources: true, tables: ['bookmarks', 'footprints', 'ledgers', 'timelines'] });
     },
 
     summarizeForwardMigration({ partitionId, nowMs = Date.now() }) {
@@ -860,6 +863,7 @@ export function createExtensionIdbProvider(
           return { ok: false, code: integrity.code, error: integrity.error };
         }
 
+        if (acceptanceEnabled) expireLocalHistoryInTx(s, ledger, nowMs);
         const frozenAt = ledger.activeMigrationId === migrationId ? ledger.updatedAtMs : nowMs;
         const nextLedger: AuthorityLedgerRecord = {
           ...ledger,
@@ -890,7 +894,10 @@ export function createExtensionIdbProvider(
         };
 
         return { ok: true, ledger: nextLedger, bundle };
-      }, { partitionId, tables: ['appliedMutations', 'bookmarks', 'footprints', 'ledgers', 'recallHost', 'reminders', 'timelines', 'tombstones'] });
+      }, { partitionId, tables: [
+        'appliedMutations', 'bookmarks', 'footprints', 'ledgers', 'recallHost', 'reminders', 'timelines', 'tombstones',
+        ...(acceptanceEnabled ? [INSIGHTS_ACCEPTANCE_TABLE] as const : []),
+      ] });
     },
 
     abortForwardMigration({ partitionId, migrationId, nowMs = Date.now() }) {

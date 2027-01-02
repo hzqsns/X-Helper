@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 import { buildWorker } from '../../scripts/architecture/worker-setup.mjs';
 import { chromium } from 'playwright-core';
 
-async function verify(name, { create, call }) {
+async function verify(name, { create, call, save, search, timelineReads }) {
   const partitionId = 'part_mori';
   const identity = { partitionId, authorityEpoch: 1, stableAccountId: '12345', displayHandle: 'mori' };
   const context = {
@@ -96,6 +96,40 @@ async function verify(name, { create, call }) {
     tick('aaaa5678-1234-4123-8123-123456789012')]);
   assert.equal(claims.filter(r => r.notifyToken).length, 1);
   assert.equal((await tick('bbbb5678-1234-4123-8123-123456789012')).notifyToken, undefined);
+  const saved = await save({
+    partitionId, authorityEpoch: 1, trigger: 'manual', mutationId: 'save-excerpt',
+    nowMs: context.nowMs, requestCreatedAtMs: context.nowMs,
+    post: { postId: ids[0], authorHandle: 'mori', authorName: 'Mori', publishedDate: '2024-12-31',
+      text: 'excerpt', isExcerpt: true, externalLinks: [] },
+  });
+  assert.equal(saved.ok, true);
+  const find = (scope, query = 'Synthetic post 0') =>
+    search({ partitionId, querySeq: ++seq, scope, query, nowMs: context.nowMs });
+  assert.equal((await find('bookmarks')).items[0].text, 'Synthetic post 0');
+  const before = await summary();
+  const disabled = await ok({ op: 'update', action: 'disableTimeline', expectedRev: before.recallRev,
+    localDate: before.localDate, mutationId: 'disable-timeline' });
+  const priorReads = await timelineReads?.();
+  for (const scope of ['all', 'bookmarks', 'timeline']) {
+    const result = await find(scope);
+    assert.deepEqual(result.items, []);
+    assert.equal(result.dailyDigest[0].text, 'excerpt');
+    assert.equal(result.dailyDigest[0].memoryBadges.selfTimelineMonth, undefined);
+  }
+  const disabledTimeline = await find('timeline', '');
+  assert.deepEqual(disabledTimeline.items, []);
+  assert.equal(disabledTimeline.emptyReason, 'sources_disabled');
+  const month = await find('timeline', '2024-12');
+  assert.equal(month.emptyReason, 'sources_disabled');
+  assert.equal(month.commands.some(command => command.id === 'jump_timeline_month'), false);
+  assert.equal((await find('bookmarks', 'excerpt')).items[0].text, 'excerpt');
+  if (timelineReads) {
+    assert.ok(priorReads > 0);
+    assert.equal(await timelineReads(), priorReads, 'disabled timeline must not load archived bodies');
+  }
+  await ok({ op: 'update', action: 'enableTimeline', expectedRev: disabled.recallRev,
+    localDate: disabled.localDate, mutationId: 'reenable-timeline' });
+  assert.equal((await find('timeline')).items[0].text, 'Synthetic post 0');
   console.log('PASS', name, count, 'records, 27 ordered pages, replay and concurrent claims');
 }
 
@@ -106,6 +140,8 @@ const imports = `
 const adapter = `
   const db = createExtensionIdbProvider(backend);
   export const create = p => db.ensurePartition(p);
+  export const save = p => db.bookmarkUpsert(p);
+  export const search = p => db.searchPartition(p);
   export const call = (req, ctx) => runIdbRecall(backend, req, ctx);
 `;
 const config = contents => ({
@@ -133,6 +169,8 @@ try {
     await service.start();
     await verify('SQLite', {
       create: p => service.ensurePartition({ ...p, mode: 'SHARED_SQLITE' }),
+      save: p => service.bookmarkUpsert(p),
+      search: p => service.searchPartition(p),
       call: (req, ctx) => service.recall(req, ctx),
     });
   } finally {
@@ -156,8 +194,19 @@ try {
     await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<title>Recall</title>' }));
     await page.goto('https://example.test/');
     await page.addScriptTag({ content: browserBundle.outputFiles[0].text });
+    await page.evaluate(() => {
+      window.timelineReads = 0;
+      const original = IDBObjectStore.prototype.getAll;
+      IDBObjectStore.prototype.getAll = function (...args) {
+        if (this.name === 'timelines') window.timelineReads++;
+        return original.apply(this, args);
+      };
+    });
     await verify('Chromium IDB', {
+      timelineReads: () => page.evaluate(() => window.timelineReads),
       create: p => page.evaluate(input => window.recallContract.create(input), p),
+      save: p => page.evaluate(input => window.recallContract.save(input), p),
+      search: p => page.evaluate(input => window.recallContract.search(input), p),
       call: (req, ctx) => page.evaluate(([r, c]) => window.recallContract.call(r, c), [req, ctx]),
     });
   } finally {

@@ -622,15 +622,18 @@ export function createIndexedDbExtensionBackend(
         };
         let result: T;
         let pending = logicalNames.length;
+        // A history query can use a write transaction for expiry without changing any rows.
+        let changed = false;
         tx.oncomplete = () => {
-          if (mode === 'readwrite') {
+          if (changed) {
             notifyLocalIdbChanged();
           }
           resolve(result);
         };
         tx.onabort = () => reject(tx.error ?? new Error('IDB_ABORTED'));
         const changes: (() => void)[] = [];
-        for (const table of logicalNames) {
+        const searchId = mode === 'readonly' && scope?.searchSources ? scope.partitionId : null;
+        function loadTable(table: LogicalTable) {
           const store = tx.objectStore(physicalTableOf(table));
           const rows = getStateTableMap(state, table);
           const loaded = () => {
@@ -652,14 +655,31 @@ export function createIndexedDbExtensionBackend(
                     }
                   }
                   for (const key of original.keys()) {
-                    if (!rows.has(key)) store.delete(key);
+                    if (!rows.has(key)) {
+                      store.delete(key);
+                      changed = true;
+                    }
                   }
                   for (const [key, row] of rows) {
                     if (original.get(key) !== row) {
                       store.put(serializeRowForStore(table, row), key);
+                      changed = true;
                     }
                   }
                 });
+              }
+              if (searchId && table === 'ledgers') {
+                // Queue dependent reads in this success callback so the source gate and rows
+                // share one snapshot, even if another page is changing a setting.
+                const ledger = state.ledgers.get(searchId);
+                for (const source of logicalNames) {
+                  if (source === 'ledgers') continue;
+                  if (ledger?.mode !== 'EXT_IDB' ||
+                      (source === 'timelines' && ledger.recall?.timelineEnabled === false) ||
+                      (source === 'footprints' && ledger.footprintState === 'off')) {
+                    pending--;
+                  } else loadTable(source);
+                }
               }
               if (--pending === 0) {
                 result = fn(state);
@@ -670,7 +690,7 @@ export function createIndexedDbExtensionBackend(
               reject(error);
             }
           };
-          // Schedule all gets before yielding so read and write share one live transaction.
+          // Schedule requests synchronously to keep the IDB transaction alive.
           const points =
             table === 'timelines' && scope?.postIds
               ? [...new Set(scope.postIds.map(post => scope.partitionId + ':' + post))]
@@ -703,6 +723,8 @@ export function createIndexedDbExtensionBackend(
             };
           }
         }
+        if (searchId) loadTable('ledgers');
+        else logicalNames.forEach(loadTable);
       });
     } finally {
       db.close();

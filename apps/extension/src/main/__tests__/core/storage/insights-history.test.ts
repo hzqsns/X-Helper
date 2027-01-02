@@ -1014,6 +1014,106 @@ describe('F08 isolated EXT_IDB daily insights history (insights-history.ts & rep
         expect(r90Travel.report.metrics.bookmarks_added_count?.granularity).toBe('week');
       });
 
+      it('physically expires paused days only in the active partition, on read, bookmark write or freeze', async () => {
+        const dbName = `retention_paused_${label}`;
+        const backend = create(dbName);
+        const db = createExtensionIdbProvider(backend, { verifiedAccountId: '10001', timeZone: () => 'UTC' });
+        const savedAt = Date.parse('2026-01-01T08:00:00Z');
+        const nowMs = savedAt + 100 * 86_400_000;
+        const context = { verifiedAccountId: '10001', viewer: 'alice', nowMs, timeZone: 'Asia/Shanghai' };
+        const commands = { authorityEpoch: 1, querySeq: 1, windowDays: 7 } as const;
+        const dayKeys = (partitionId: string) => backend.read(
+          state => [...(state.insightsAcceptance?.keys() ?? [])].filter(key =>
+            key.startsWith(`${INSIGHTS_ACCEPTANCE_KEY_PREFIX}${partitionId}:day:`)),
+          { partitionId, tables: ['insightsAcceptance'] },
+        );
+        const save = (partitionId: string, ts: number) => db.bookmarkUpsert({
+          partitionId, authorityEpoch: 1, mutationId: `mut_save_${ts}`, requestCreatedAtMs: ts, nowMs: ts,
+          trigger: 'manual', post: makePost('9101'),
+        });
+        const seed = async (partitionId: string) => {
+          await db.ensurePartition({ partitionId, displayHandle: 'alice', stableAccountId: '10001', nowMs: savedAt });
+          const result = await save(partitionId, savedAt);
+          if (!result.ok) throw new Error('Expected seed to succeed');
+          const paused = await runInsightsHistory(backend, {
+            ...commands, partitionId, op: 'setEnabled', enabled: false, expectedRev: 1, mutationId: 'mut_pause',
+          }, { ...context, nowMs: savedAt });
+          expect(paused).toMatchObject({ ok: true, report: { insightsEnabled: false } });
+          expect(await dayKeys(partitionId)).toHaveLength(1);
+          return result.saveId;
+        };
+
+        const partitionId = 'part_read';
+        await seed(partitionId);
+        await seed('part_edit');
+        await seed('part_freeze');
+        const saveId = await seed('part_delete');
+        const read = { ...commands, partitionId, op: 'read' } as const;
+        expect(await runInsightsHistory(backend, read, { ...context, verifiedAccountId: '20002' }))
+          .toMatchObject({ ok: false, code: 'FORBIDDEN' });
+        // The requested 7-day view must not purge the full 90-day retention window.
+        const lastValid = Date.parse('2026-03-31T23:59:59Z');
+        expect(await runInsightsHistory(backend, read, { ...context, nowMs: lastValid })).toMatchObject({ ok: true });
+        expect(await dayKeys(partitionId)).toHaveLength(1);
+        const history = await runInsightsHistory(backend, read, context);
+        expect(history).toMatchObject({ ok: true, report: { insightsEnabled: false, insightsRev: 2 } });
+        expect(JSON.stringify(history)).not.toContain('2026-01-01');
+        expect(await dayKeys(partitionId)).toEqual([]);
+        expect(await dayKeys('part_edit')).toHaveLength(1);
+        // A metadata refresh has no counter delta but is still a retention opportunity.
+        expect((await save('part_edit', nowMs)).ok).toBe(true);
+        expect(await dayKeys('part_edit')).toEqual([]);
+        expect((await db.bookmarkDelete({
+          partitionId: 'part_delete', authorityEpoch: 1, postId: '9101', mutationId: 'mut_delete',
+          saveId, nowMs,
+        })).ok).toBe(true);
+        expect(await dayKeys('part_delete')).toEqual([]);
+        const frozen = await db.freezeForForwardMigration({ partitionId: 'part_freeze', migrationId: 'mig_freeze', nowMs });
+        expect(frozen.ok).toBe(true);
+        expect(await dayKeys('part_freeze')).toEqual([]);
+        expect(JSON.stringify(frozen)).not.toContain('insights');
+      });
+
+      it('rechecks the ledger in the expiry transaction and leaves unreadable settings isolated', async () => {
+        const backend = create(`expiry_race_${label}`);
+        const timezone = 'UTC';
+        const db = createExtensionIdbProvider(backend, { verifiedAccountId: '10001', timeZone: () => timezone });
+        const partitionId = 'part_race';
+        const start = Date.parse('2026-01-01T00:00:00Z');
+        const nowMs = start + 100 * 86_400_000;
+        const context = { verifiedAccountId: '10001', viewer: 'alice', nowMs, timeZone: timezone };
+        const read = { partitionId, authorityEpoch: 1, querySeq: 1, windowDays: 30, op: 'read' } as const;
+        const prefix = `${INSIGHTS_ACCEPTANCE_KEY_PREFIX}${partitionId}:`;
+        const scope: Scope = { partitionId, tables: ['ledgers', 'insightsAcceptance'] };
+        const save = (ts: number) => db.bookmarkUpsert({
+          partitionId, authorityEpoch: 1, mutationId: `mut_save_${ts}`, requestCreatedAtMs: ts, nowMs: ts,
+          trigger: 'manual', post: makePost(String(ts)),
+        });
+        await db.ensurePartition({ partitionId, stableAccountId: '10001', displayHandle: 'alice', nowMs: start });
+        expect((await save(start)).ok).toBe(true);
+        const racing: ExtensionDbBackend = {
+          read: backend.read,
+          async transact(fn, requestedScope) {
+            await backend.transact(s => {
+              const ledger = s.ledgers.get(partitionId)!;
+              s.ledgers.set(partitionId, { ...ledger, stableAccountId: '20002' });
+            }, scope);
+            return backend.transact(fn, requestedScope);
+          },
+        };
+        expect(await runInsightsHistory(racing, read, context)).toEqual({ ok: false, code: 'FORBIDDEN' });
+        const expired = prefix + 'day:1:2026-01-01';
+        expect(await backend.read(s => s.insightsAcceptance?.has(expired), scope)).toBe(true);
+        await backend.transact(s => {
+          const ledger = s.ledgers.get(partitionId)!;
+          s.ledgers.set(partitionId, { ...ledger, stableAccountId: '10001' });
+          s.insightsAcceptance?.set(prefix + 'meta', { corrupt: true });
+        }, scope);
+        expect(await runInsightsHistory(backend, read, context)).toEqual({ ok: false, code: 'STORAGE_ERROR' });
+        expect((await save(nowMs)).ok).toBe(true);
+        expect(await backend.read(s => s.insightsAcceptance?.has(expired), scope)).toBe(true);
+      });
+
       it('excludes insights from migration bundles, freezes during copy, seals on forward commit, and never pollutes reverse-migrated or disaster-recovered partitions', async () => {
         const dbName = `mig_seal_${label}`;
         const backend = create(dbName);
@@ -1291,6 +1391,7 @@ describe('F08 isolated EXT_IDB daily insights history (insights-history.ts & rep
         }),
       ).rejects.toThrow();
 
+      const notificationsBeforeRead = broadcastPayloads.length;
       const afterRollbackRead = await runInsightsHistory(
         backend,
         { partitionId: partId, authorityEpoch: 1, querySeq: 1, windowDays: 30, op: 'read' },
@@ -1300,6 +1401,8 @@ describe('F08 isolated EXT_IDB daily insights history (insights-history.ts & rep
         afterRollbackRead.ok &&
           afterRollbackRead.report.metrics.bookmarks_added_count?.summary.total,
       ).toBe(1);
+
+      expect(broadcastPayloads).toHaveLength(notificationsBeforeRead);
 
       // 2. Zero unbounded full-store scans (`unboundGetAllCallsByStore` === 0) and zero console logs!
       expect(harness.stats.unboundGetAllCallsByStore.size).toBe(0);
