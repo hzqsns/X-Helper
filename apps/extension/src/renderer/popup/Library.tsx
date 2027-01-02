@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { formatPartitionShortCode } from '@xh/domain';
 import type { BookmarkEdit, ForwardMigrationPreview, LibraryReply, LibraryRequest, ReadingAction } from '../../messaging/registry';
 import { libraryRequest, subscribeLibraryPartitionWatch } from '../runtime/popup';
+import { LibraryReader, LibrarySummary, OriginalPostLink } from './LibraryReader';
 
 export interface LibraryProps {
   viewer: string;
@@ -63,8 +64,9 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
 
   const rejectSearch = useCallback((reply: LibraryReply) => {
     clearActiveSearchWatch();
+    // A failed recheck can lack a STALE_CONTEXT code (for example, IDB did not open).
+    setQuery('');
     if (reply.code === 'STALE_CONTEXT') {
-      setQuery('');
       select('');
       setPartitions(parts => parts?.filter(p => !p.verified));
       setConfirmBinding(false);
@@ -346,8 +348,9 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
     const recheck = () => {
       setConfirmDelete(null);
       setConfirmBinding(false);
-      if (!currentPart?.verified) return;
-      // A tab and handle can both stay the same across an X account change.
+      if (!currentPart) return;
+      // An archive can bind an owner even without the verified management flag.
+      // Recheck every active library, including same-tab, same-handle switches.
       searchSeqRef.current += 1;
       if (!committedSearchRef.current) {
         setQuery('');
@@ -363,9 +366,6 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
       isDocVisibleRef.current = visible;
       setIsDocVisible(visible);
       recheck();
-      if (visible && !currentPart?.verified && currentPart?.mode === 'SHARED_SQLITE') {
-        void refreshCommittedSearch();
-      }
     };
     window.addEventListener('focus', recheck);
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -470,6 +470,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
     } catch {
       if (!current()) return;
       clearActiveSearchWatch();
+      setQuery('');
       setResult({ ok: false, message: confirmed
         ? '操作已完成，列表刷新失败，请重新搜索核对'
         : action === 'markRead' ? '已读状态待核对，请重新搜索确认' : '收藏状态待核对，请重新搜索确认' });
@@ -511,23 +512,34 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
 
   if (mode === 'pairing') {
     const hasPendingMedia = Boolean(currentPart?.pendingMedia || currentPart?.failedMedia?.length);
+    const needsPairing = currentPart?.paired === false && !currentPart.canCancel;
+    const feedback = result?.ok && result.partitions && !result.createdPartitionId ? undefined : result;
+    const showPreview = migrationPreview?.partitionId === id && currentPart?.mode === 'EXT_IDB';
     return (
-      <section style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <section className="xh-ext-pairing" aria-label="账号与桌面共享">
         <div className="xh-ext-row-group">
           <div className="xh-ext-setting-row">
             <div>
-              <div style={{ fontWeight: 500 }}>当前账号资料库</div>
-              <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)', marginTop: 2 }}>
-                账号改名或被重新注册时，可新建独立资料库避免混入旧内容。
-              </div>
+              <h2>当前账号资料库</h2>
+              <p id="xh-library-instruction">
+                {currentPart
+                  ? <>@{currentPart.displayHandle} · 尾号 {formatPartitionShortCode(currentPart.partitionId, allPartitionIds)}。同名账号的资料不会自动合并。</>
+                  : partitions?.length
+                    ? '请按尾号选择资料库。若账号已更换，可以新建独立的资料库。'
+                    : result?.requiresExplicitSelection
+                      ? '请先核实 X 账号，再重新打开工作台。'
+                      : result?.ok
+                        ? <>为 @{viewer} 新建资料库，收藏会保存在当前浏览器中。</>
+                        : <>当前账号 @{viewer}</>}
+              </p>
             </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <div className="xh-ext-setting-actions">
               <select
                 aria-label="资料库选择"
+                aria-describedby="xh-library-instruction"
                 className="xh-ext-select"
-                style={{ width: 250 }}
                 value={id}
-                disabled={busy}
+                disabled={busy || !partitions?.length}
                 onChange={e => {
                   setConfirmBinding(false);
                   select(e.target.value);
@@ -538,31 +550,38 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 <option value="">选择账号资料库…</option>
                 {partitions?.map(p => (
                   <option key={p.partitionId} value={p.partitionId}>
-                    @{p.displayHandle} · {p.mode === 'EXT_IDB' ? '本地存储' : '已连接桌面'} · 尾号{' '}
+                    @{p.displayHandle} · {p.mode === 'EXT_IDB' ? '本地存储' : '桌面共享'} · 尾号{' '}
                     {formatPartitionShortCode(p.partitionId, allPartitionIds)}
                   </option>
                 ))}
               </select>
-              <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => void run('create')}>
+              <button
+                type="button"
+                className={partitions?.length ? 'xh-ext-btn' : 'xh-ext-btn xh-ext-btn-primary'}
+                disabled={busy}
+                onClick={() => void run('create')}
+              >
                 新建资料库
               </button>
             </div>
           </div>
 
-          {id && (
+          {currentPart && (
             <>
               <div className="xh-ext-setting-row">
                 <div>
-                  <div style={{ fontWeight: 500 }}>连接桌面端</div>
-                  <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)', marginTop: 2 }}>
-                    输入当前浏览器名称并发送连接请求。新连接将在桌面弹窗列清并确认基础权限（发送桌面参考卡、读取与检索、保存收藏、同步模块开关设置、导入与清理资料）；不会自动提升旧配对权限，「那年今日」回顾管理范围默认不开启，需另行单独确认。
-                  </div>
+                  <h2>连接桌面端</h2>
+                  <p id="xh-profile-instruction">
+                    {currentPart.paired
+                      ? '已有配对记录。需要重新授权时，填写浏览器名称，再在桌面端确认。'
+                      : '先打开桌面端。给当前浏览器起个名字，发送请求后在桌面弹窗核对名称、账号和资料库尾号。'}
+                  </p>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div className="xh-ext-setting-actions">
                   <input
                     className="xh-ext-input"
-                    style={{ width: 170 }}
                     aria-label="浏览器配置名称"
+                    aria-describedby="xh-profile-instruction"
                     placeholder="例如：日常 Chrome"
                     value={profileLabel}
                     maxLength={64}
@@ -571,7 +590,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                   />
                   <button
                     type="button"
-                    className="xh-ext-btn"
+                    className={currentPart.paired ? 'xh-ext-btn' : 'xh-ext-btn xh-ext-btn-primary'}
                     disabled={busy || !profileLabel.trim() || hasPendingMedia}
                     onClick={() => void run('pair')}
                   >
@@ -579,6 +598,11 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                   </button>
                 </div>
               </div>
+
+              <p className="xh-ext-permissions">
+                新连接会申请发送桌面参考卡、读取与检索、保存收藏、同步模块开关设置、导入与删除资料的权限。
+                确认配对不会改变存储位置，也不会自动提升旧配对权限。「那年今日」回顾管理默认关闭，需要单独授权。
+              </p>
 
               {(currentPart?.paired ||
                 currentPart?.mode === 'SHARED_SQLITE' ||
@@ -621,17 +645,26 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
 
               <div className="xh-ext-setting-row">
                 <div>
-                  <div style={{ fontWeight: 500 }}>同步存储位置</div>
-                  <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)', marginTop: 2 }}>
-                    切换到桌面共享后，关闭浏览器也能用快捷键搜索收藏；彻底退出桌面应用期间将暂停新增网页收藏。
-                  </div>
+                  <h2>{shared ? '资料保存在桌面端' : '资料保存在浏览器'}</h2>
+                  <p>
+                    {currentPart.canCancel
+                      ? '切换尚未完成，已暂停写入。请继续或取消本次切换。'
+                      : shared
+                        ? '关闭浏览器后仍可在桌面搜索。若要撤销授权并继续独立使用，请先把资料导回浏览器。'
+                        : needsPairing
+                          ? '先连接桌面，再核对要共享的资料。你也可以继续只用扩展。'
+                          : '先预览共享范围，确认后才会切换。共享后，关闭浏览器也能在桌面搜索收藏。'}
+                  </p>
+                  <p>使用桌面共享时，彻底退出桌面端会暂停保存网页收藏和足迹。</p>
                 </div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  {currentPart?.mode === 'EXT_IDB' ? (
+                <div className="xh-ext-setting-actions xh-ext-storage-actions">
+                  {currentPart.mode === 'EXT_IDB' ? (
                     <button
                       type="button"
                       className="xh-ext-btn xh-ext-btn-primary"
-                      disabled={busy || hasPendingMedia}
+                      aria-controls={showPreview ? 'xh-share-preview' : undefined}
+                      aria-expanded={currentPart.canCancel ? undefined : showPreview}
+                      disabled={busy || hasPendingMedia || needsPairing || showPreview}
                       onClick={() => void run(currentPart.canCancel ? 'migrate' : 'previewMigrate')}
                     >
                       {currentPart.canCancel ? '继续切换到桌面共享' : '切换到桌面共享'}
@@ -660,32 +693,22 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 </div>
               </div>
 
-              {migrationPreview && migrationPreview.partitionId === id && currentPart?.mode === 'EXT_IDB' && (
+              {showPreview && (
                 <div
+                  id="xh-share-preview"
                   role="region"
                   aria-label="首次切换到桌面共享确认"
-                  style={{
-                    padding: '12px 14px',
-                    borderTop: '1px solid var(--xh-border)',
-                    background: 'var(--xh-surface-subtle)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
-                    fontSize: 12.5,
-                    lineHeight: 1.55,
-                  }}
+                  className="xh-ext-share-preview"
                 >
-                  <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--xh-text-primary)' }}>
-                    请确认桌面可见范围与存储切换规则
-                  </div>
-                  <ul style={{ margin: 0, paddingLeft: 18, color: 'var(--xh-text-secondary)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <h3>请确认桌面可见范围与存储切换规则</h3>
+                  <ul>
                     <li>
                       目标资料库：<b>@{migrationPreview.displayHandle}</b> · 尾号{' '}
                       <b>{formatPartitionShortCode(migrationPreview.partitionId, allPartitionIds)}</b> → 本机桌面共享资料库
                     </li>
                     <li>
                       共享收藏与时间轴：收藏 <b>{migrationPreview.bookmarkCount}</b> 条、个人时间轴{' '}
-                      <b>{migrationPreview.timelineCount}</b> 条将由浏览器与桌面共同读写。
+                      <b>{migrationPreview.timelineCount}</b> 条将由浏览器与桌面共同读写。浏览器中的旧收藏与时间轴只保留为只读备份。
                     </li>
                     <li>
                       {migrationPreview.footprintState === 'off' ? (
@@ -706,13 +729,15 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                     <li>
                       离线图片与桌面退出限制：已归档图片（<b>{migrationPreview.archivedMediaCount}</b> 项）将在文字切换后分片同步；彻底退出桌面应用期间将暂停新增网页共享收藏与足迹。
                     </li>
+                    <li>切换期间暂停写入。图片校验完成前请保留原始副本，未完成时可点击「同步离线图片」继续。</li>
                     <li>本机使用历史不会传到桌面。成功切换到桌面共享后将清除本机使用历史，回迁后默认暂停统计。</li>
                   </ul>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+                  <div className="xh-ext-setting-actions">
                     <button
                       type="button"
                       className="xh-ext-btn"
                       disabled={busy}
+                      autoFocus
                       onClick={() => setMigrationPreview(null)}
                     >
                       取消
@@ -740,30 +765,30 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
           </div>
         )}
         {hasPendingMedia && (
-          <p role="status">请先完成归档媒体同步，再更换配对或切换存储。原配对已撤销时，请保留原始副本。</p>
-        )}
-        {(currentPart?.pendingMedia ?? 0) > 0 && (
-          <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
-            待同步图片 {currentPart?.pendingMedia} 项
-          </div>
+          <p role="status" className="xh-ext-media-status">
+            {!!currentPart?.pendingMedia && <>待同步图片 {currentPart.pendingMedia} 项。</>}
+            请先完成图片同步，再更换配对或切换存储。原配对已撤销时，请保留原始副本。
+          </p>
         )}
         {!!currentPart?.failedMedia?.length && (
-          <div className="xh-ext-alert">
+          <div role="alert" className="xh-ext-alert">
             部分图片尚未完成同步（帖子 {currentPart.failedMedia.join('、')}），可点击「同步离线图片」继续重试。
           </div>
         )}
-        {(busy || result?.message) && (
-          <output style={{ fontSize: 12.5, color: 'var(--xh-text-secondary)' }}>
-            {busy && !moving ? '正在处理，请在桌面端查看确认提示…' : result?.message}
-          </output>
-        )}
+        {busy && !moving ? (
+          <output>正在处理，请稍候…</output>
+        ) : feedback ? (
+          feedback.ok
+            ? <output>{feedback.message}</output>
+            : <div role="alert" className="xh-ext-alert">{feedback.message}</div>
+        ) : null}
       </section>
     );
   }
 
   return (
     <div className="xh-ext-wb-split">
-      <section className="xh-ext-wb-listcol" style={{ maxHeight: 'max(420px, 100dvh)' }}>
+      <section className="xh-ext-wb-listcol">
         <div style={{ padding: '14px 14px 12px', borderBottom: '1px solid var(--xh-border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <h2 style={{ fontSize: 15, fontWeight: 600, margin: 0 }}>我的收藏</h2>
@@ -806,7 +831,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
             </select>
             {!partitions?.length && !result?.requiresExplicitSelection && (
               <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => void run('create')}>
-                初始化
+                新建资料库
               </button>
             )}
           </div>
@@ -896,10 +921,13 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
               )}
             </div>
           ) : items.length === 0 ? (
-            <div role={result?.ok === false ? 'alert' : undefined} style={{ padding: '32px 14px', textAlign: 'center', fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
+            <div role={result?.ok === false ? 'alert' : 'status'} className="xh-ext-library-empty">
               {result?.requiresExplicitSelection && !partitions?.length
                 ? '请先核实 X 账号，再重新打开工作台'
-                : result?.message || (id ? '输入关键词或直接点击「搜索」浏览已保存帖子' : '请先选择或初始化当前账号资料库')}
+                : busy ? '正在读取…'
+                  : result?.message && (!result.ok || !result.partitions || result.createdPartitionId)
+                    ? result.message
+                    : id ? '点击「搜索」查看最近的收藏' : '请先选择或新建本机资料库'}
             </div>
           ) : (
             items.map(item => (
@@ -907,42 +935,21 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                 key={item.postId}
                 type="button"
                 className="xh-ext-flat-item"
-                aria-selected={item.postId === activeItem?.postId}
+                aria-current={item.postId === activeItem?.postId}
                 disabled={busy}
                 onClick={() => openPost(item.postId)}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', fontSize: 12, color: 'var(--xh-text-muted)' }}>
-                  <span style={{ fontWeight: 600, color: 'var(--xh-text-primary)' }}>
-                    {item.authorHandle ? `@${item.authorHandle}` : `帖子 #${item.postId}`}
-                  </span>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                    {item.bookmarkStatus === 'unread' && <span className="xh-status-dot" />}
-                    <span>
-                      {item.publishedDate ||
-                        (item.bookmarkStatus === 'read'
-                          ? '已读'
-                          : item.bookmarkStatus === 'archived'
-                            ? '已归档'
-                            : item.bookmarkStatus === 'unread'
-                              ? '未读'
-                              : '记录')}
-                    </span>
-                  </span>
-                </div>
-                <div style={{ fontSize: 13, color: 'var(--xh-text-secondary)', lineHeight: 1.48, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
-                  {item.text}
-                </div>
+                <LibrarySummary item={item} />
               </button>
             ))
           )}
         </div>
       </section>
 
-      <section aria-label="收藏详情" ref={detailRef} tabIndex={-1}
-        style={{ display: 'flex', flexDirection: 'column', minWidth: 0, overflowWrap: 'anywhere' }}>
+      <section aria-label="收藏详情" ref={detailRef} tabIndex={-1} className="xh-ext-library-detail">
         {activeItem ? (
           <>
-            <div style={{ minHeight: 48, flexWrap: 'wrap', gap: 8, padding: '8px 20px', borderBottom: '1px solid var(--xh-border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <header className="xh-ext-library-toolbar">
               <span style={{ fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
                 {activeItem.bookmarkStatus === 'read'
                   ? '已读收藏'
@@ -972,18 +979,8 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                   )}
                 </div>
               )}
-              {activeItem.postUrl && (
-                <a
-                  href={activeItem.postUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="xh-ext-link-btn"
-                  style={{ textDecoration: 'none' }}
-                >
-                  打开原帖 ↗
-                </a>
-              )}
-            </div>
+              <OriginalPostLink item={activeItem} />
+            </header>
             {canDelete && confirmDelete === selection && (
               <div role="alert" className="xh-ext-alert">
                 <p>{shared ? '删除共享收藏及关联提醒？浏览器和桌面端都会移除此收藏，' : '删除本机收藏及关联提醒？'}X 上的书签不受影响。之后需要打开原帖并明确重新保存。</p>
@@ -992,25 +989,24 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                   onClick={() => void changeBookmark('deleteBookmark')}>确认删除</button>
               </div>
             )}
-            <div style={{ flex: 1, padding: '22px 24px', fontSize: 14.5, lineHeight: 1.72, whiteSpace: 'pre-wrap' }}>
-              <div style={{ marginBottom: 14, fontSize: 13, color: 'var(--xh-text-muted)' }}>
-                <strong style={{ color: 'var(--xh-text-primary)' }}>
-                  {activeItem.authorHandle ? `@${activeItem.authorHandle}` : ''}
-                </strong>
-                {activeItem.publishedDate ? ` · ${activeItem.publishedDate}` : ''}
-              </div>
-              {activeItem.isExcerpt && (
-                <span title="仅保存了当时已展开的可见正文" style={{ marginRight: 6, color: 'var(--xh-warn-text)' }}>[节选]</span>
-              )}
-              {activeItem.text}
-            </div>
-            <footer style={{ height: 42, padding: '0 20px', borderTop: '1px solid var(--xh-border)', background: 'var(--xh-sidebar)', display: 'flex', alignItems: 'center', fontSize: 12, color: 'var(--xh-text-muted)' }}>
+            <LibraryReader key={`${id}:${activeItem.postId}`} item={activeItem} />
+            <footer>
               {activeItem.bookmarkStatus ? '已保存到本机' : '本地记录'}
             </footer>
           </>
         ) : (
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--xh-text-muted)', fontSize: 13 }}>
-            从左侧选择一条收藏阅读全文
+          <div className="xh-ext-library-empty">
+            {!masked && !busy && result?.ok !== false && (
+              activeSearch?.query.trim() ? (
+                <><strong>换个关键词试试</strong><p>清空搜索框后点击「搜索」，查看最近的收藏。</p></>
+              ) : (
+                <>
+                  <strong>{activeSearch ? '还没有收藏' : '把想再读的帖子留在这里'}</strong>
+                  <p>{id ? '在 X 原帖页打开扩展，点击「保存当前原帖」。再回到这里搜索和阅读。'
+                    : '选择账号资料库，查看保存到本机的帖子。'}</p>
+                </>
+              )
+            )}
           </div>
         )}
       </section>

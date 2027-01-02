@@ -82,7 +82,8 @@ describe('F06/F08 explicit read action in bookmark details', () => {
       partitionId, authorityEpoch: 3, postId, saveId: `save_${postId}`, expectedStatus });
     expect(host.textContent).toContain('已读收藏');
     expect(host.querySelector(selector)).toBeNull();
-    expect(host.querySelector('[aria-selected=true] .xh-status-dot')).toBeNull();
+    expect(host.querySelector('.xh-ext-flat-item[aria-current=true]')).not.toBeNull();
+    expect(host.querySelector('[aria-current=true] .xh-status-dot')).toBeNull();
     await act(async () => root.unmount());
   });
 
@@ -223,15 +224,23 @@ it('AC-F06-05 scopes the digest to a verified empty search and opens off-page it
   await act(async () => root.unmount());
 });
 
-it.each(['focus', 'visibilitychange'])('masks verified local content on %s until owner verification, rejecting stale replies from the same tab', async event => {
+it.each([
+  { event: 'focus', verified: true },
+  { event: 'visibilitychange', verified: true },
+  { event: 'focus', verified: false },
+  { event: 'visibilitychange', verified: false },
+])('masks local results on $event and rejects late replies from the same tab (verified=$verified)', async ({ event, verified }) => {
   const partitionId = 'part_alice_local';
   const item = digestItem('103');
-  const data: LibraryReply = { ok: true, message: 'ok', authorityEpoch: 3, items: [item], dailyDigest: [item] };
+  // An imported archive can bind recall.ownerAccountId without granting bookmark management.
+  const data: LibraryReply = verified
+    ? { ok: true, message: 'ok', authorityEpoch: 3, items: [item], dailyDigest: [item] }
+    : { ok: true, message: 'ok', items: [{ ...item, saveId: undefined }] };
   let searches = 0;
   let delayed!: (reply: LibraryReply) => void;
   const sendMessage = async (req: LibraryRequest): Promise<LibraryReply> => {
     if (req.action === 'list') return { ok: true, message: 'ok', partitions: [
-      { partitionId, displayHandle: 'alice', mode: 'EXT_IDB', verified: true },
+      { partitionId, displayHandle: 'alice', mode: 'EXT_IDB', ...(verified ? { verified: true } : {}) },
     ] };
     if (req.action !== 'search') throw Error('Unexpected action');
     searches++;
@@ -249,32 +258,83 @@ it.each(['focus', 'visibilitychange'])('masks verified local content on %s until
   await act(async () => {
     host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   });
-  await act(async () => button('删除收藏').click());
-  expect(button('确认删除')).toBeTruthy();
+  if (verified) {
+    await act(async () => button('删除收藏').click());
+    expect(button('确认删除')).toBeTruthy();
+  } else {
+    expect(button('删除收藏')).toBeUndefined();
+    expect(host.querySelector('[aria-label="管理收藏"]')).toBeNull();
+  }
+  const input = host.querySelector('input')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'private draft');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(input.value).toBe('private draft');
   expect(host.textContent).toContain(item.text);
   if (event === 'visibilitychange') {
     const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     await act(async () => { document.dispatchEvent(new Event(event)); });
     expect(searches).toBe(1);
     expect(host.textContent).not.toContain(item.text);
+    expect(input.value).toBe('');
     visibility.mockReturnValue('visible');
     await act(async () => { document.dispatchEvent(new Event(event)); });
   } else {
     await act(async () => { window.dispatchEvent(new Event(event)); });
   }
   expect(searches).toBe(2);
+  expect(input.value).toBe('');
   expect(host.textContent).toContain('正在核实当前账号');
   expect(host.textContent).not.toContain(item.text);
   expect(button('确认删除')).toBeUndefined();
   expect(host.querySelector(digestSelector)).toBeNull();
   await act(async () => { window.dispatchEvent(new Event('focus')); });
   expect(host.textContent).not.toContain(item.text);
+  expect(input.value).toBe('');
   await act(async () => button('重试').click());
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('无法核实当前账号');
   expect(host.querySelector('select')!.value).toBe('');
   await act(async () => delayed(data));
   expect(host.textContent).not.toContain(item.text);
   expect(host.querySelector(digestSelector)).toBeNull();
+  await act(async () => root.unmount());
+});
+
+it.each([true, false])('only restores a pending local query after a successful recheck (success=%s)', async success => {
+  const partitionId = 'part_alice_local';
+  let delayed!: (reply: LibraryReply) => void;
+  let searches = 0;
+  const sendMessage = async (req: LibraryRequest): Promise<LibraryReply> => {
+    if (req.action === 'list') return { ok: true, message: '', partitions: [
+      { partitionId, displayHandle: 'alice', mode: 'EXT_IDB' },
+    ] };
+    if (req.action !== 'search') throw Error('Unexpected action');
+    if (++searches === 1) return new Promise(resolve => { delayed = resolve; });
+    return success
+      ? { ok: true, message: '', items: [{ postId: '105', read: false, text: '当前收藏' }] }
+      : { ok: false, message: '本机资料库读取失败' };
+  };
+  vi.stubGlobal('chrome', { runtime: { sendMessage } });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<Library viewer="alice" sourceTabId={7} />));
+  const input = host.querySelector('input')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'private query');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  await act(async () => delayed({ ok: true, message: '', items: [digestItem('104')] }));
+  expect(searches).toBe(2);
+  expect(input.value).toBe(success ? 'private query' : '');
+  expect(host.textContent).not.toContain('未读正文');
+  expect(host.textContent).toContain(success ? '当前收藏' : '本机资料库读取失败');
+  expect(host.querySelector('[aria-label="管理收藏"]')).toBeNull();
   await act(async () => root.unmount());
 });
 
@@ -318,6 +378,59 @@ it('requires a fresh restore prompt after returning from X and only confirms the
 });
 
 describe('Library first-migration disclosure & confirmation dialog (P1-05)', () => {
+  it('keeps a new library local through a rejected and then approved pairing without starting migration', async () => {
+    const requests: LibraryRequest[] = [];
+    const partitionId = 'part_local_1234abcd';
+    let approve = false;
+    const sendMessage = async (request: LibraryRequest): Promise<LibraryReply> => {
+      requests.push(request);
+      switch (request.action) {
+        case 'list':
+          return { ok: true, partitions: [], message: '请选择本次操作的账号分区' };
+        case 'create':
+          return { ok: true, createdPartitionId: partitionId, message: '已创建新的账号资料库',
+            partitions: [{ partitionId, displayHandle: 'alice', mode: 'EXT_IDB', paired: false }] };
+        case 'pair':
+          return { ok: approve, message: approve ? '已配对，存储位置保持不变' : '未获授权' };
+        default:
+          throw new Error('unexpected request');
+      }
+    };
+    vi.stubGlobal('chrome', { runtime: { sendMessage } });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label)!;
+    await act(async () => root.render(<Library viewer="alice" sourceTabId={7} mode="pairing" />));
+    expect(host.textContent).toContain('为 @alice 新建资料库');
+    expect(host.textContent).not.toContain('账号分区');
+    expect(button('连接桌面')).toBeUndefined();
+    await act(async () => button('新建资料库').click());
+    expect(host.textContent).toContain('尾号 1234abcd');
+    expect(host.textContent).toContain('确认配对不会改变存储位置');
+    expect(host.textContent).toContain('回顾管理默认关闭');
+    expect(button('连接桌面').disabled).toBe(true);
+    expect(button('切换到桌面共享').disabled).toBe(true);
+    const name = host.querySelector<HTMLInputElement>('[aria-label="浏览器配置名称"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(name, '阅读 Chrome');
+      name.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => button('连接桌面').click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe('未获授权');
+    expect(button('切换到桌面共享').disabled).toBe(true);
+
+    approve = true;
+    await act(async () => button('连接桌面').click());
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector('output')?.textContent).toBe('已配对，存储位置保持不变');
+    expect(host.textContent).toContain('资料保存在浏览器');
+    expect(button('切换到桌面共享').disabled).toBe(false);
+    expect(requests.map(req => req.action)).toEqual(['list', 'create', 'pair', 'pair']);
+    expect(requests.at(-1)).toMatchObject({ partitionId, viewer: 'alice', sourceTabId: 7, profileLabel: '阅读 Chrome' });
+    await act(async () => root.unmount());
+  });
+
   it('displays verified scope disclosure before first migration, makes zero migrate calls on cancel, and sends confirmMigration:true on confirm', async () => {
     const requests: LibraryRequest[] = [];
     const partA = 'part_01alice_aaaa1111';
@@ -401,6 +514,9 @@ describe('Library first-migration disclosure & confirmation dialog (P1-05)', () 
     expect(dialog.textContent).toContain('7');
     expect(dialog.textContent).toContain('7 天自动到期');
     expect(dialog.textContent).toContain('清除旧扩展足迹副本');
+    expect(dialog.textContent).toContain('只读备份');
+    expect(dialog.textContent).toContain('图片校验完成前请保留原始副本');
+    expect(startBtn.getAttribute('aria-expanded')).toBe('true');
     expect(dialog.textContent).toContain('成功切换到桌面共享后将清除本机使用历史，回迁后默认暂停统计');
     expect(dialog.textContent).toContain('暂停新增网页共享收藏与足迹');
 
@@ -896,4 +1012,43 @@ describe('Library visible shared workbench auto-refresh, partition isolation, vi
 
     await act(async () => root.unmount());
   });
+});
+
+it('shows only verified post destinations, plain text and selectable HTTPS links in the library', async () => {
+  const item = {
+    ...digestItem('100'), hasImageSnapshot: true, authorName: '@Mori', postUrl: 'https://x.com/mori/status/100',
+    text: '<img src=x>\n第二段', isExcerpt: true,
+    externalLinks: [
+      { url: 'https://example.org/post', label: 'example' },
+      { url: 'https://example.org/post', label: 'duplicate' },
+      { url: 'https://alice@example.org/private', label: 'credentials' },
+      { url: 'https://t.co/short', label: 'short' },
+      { url: 'javascript:alert(1)', label: 'invalid' },
+    ],
+  };
+  const sendMessage = async (request: LibraryRequest): Promise<LibraryReply> =>
+    request.action === 'list'
+      ? { ok: true, message: '', partitions: [{ partitionId: 'part_alice_local', displayHandle: 'alice', mode: 'EXT_IDB' }] }
+      : { ok: true, message: '', items: [item, { ...item, hasImageSnapshot: false, postId: '101', postUrl: 'https://example.org/other' }] };
+  vi.stubGlobal('chrome', { runtime: { sendMessage } });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<Library viewer="alice" sourceTabId={7} />));
+  await act(async () => {
+    host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  const detail = host.querySelector('[aria-label="收藏详情"]')!;
+  expect(detail.querySelector('article header')?.textContent?.match(/@mori/gi)).toHaveLength(1);
+  expect(detail.querySelector('p')?.textContent).toBe(item.text);
+  expect(detail.querySelector('img')).toBeNull();
+  expect(detail.textContent).toContain('[节选]');
+  expect(detail.textContent).toContain('含图片快照');
+  expect([...detail.querySelectorAll('a')].map(el => el.href)).toEqual([item.postUrl]);
+  expect([...detail.querySelectorAll('[aria-label="相关外链"] span')].map(el => el.textContent))
+    .toEqual(['https://example.org/post']);
+  await act(async () => host.querySelectorAll<HTMLButtonElement>('.xh-ext-flat-item')[1]!.click());
+  expect(detail.querySelector('a')).toBeNull();
+  expect(detail.textContent).not.toContain('含图片快照');
+  await act(async () => root.unmount());
 });
