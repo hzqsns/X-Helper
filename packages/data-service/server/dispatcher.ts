@@ -48,7 +48,7 @@ const OP_CAPABILITY_MAP: Record<string, PairingCapability> = {
   'store.reconcileMutation': 'read_search',
   'store.bookmarkUpsert': 'write_bookmarks',
   'store.bookmarkUpdateState': 'write_bookmarks',
-  'store.bookmarkDelete': 'write_bookmarks',
+  'store.bookmarkDelete': 'import_delete',
   'store.storeMediaAsset': 'write_bookmarks',
   'store.footprintRecord': 'write_footprints',
   'store.footprintControl': 'manage_settings',

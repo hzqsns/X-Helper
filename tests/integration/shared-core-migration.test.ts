@@ -254,6 +254,25 @@ describe('T-B2-01a/b/c: Local Core, Thin Native Host, 60s Idle Port & Symmetric 
     rpc.disconnectNow();
   });
 
+  test('requires import_delete to delete a shared bookmark even for an authorized writer', async () => {
+    const partitionId = 'part_delete_permission';
+    const { rpc, router, token, svc } = await connected(partitionId);
+    expect(await router.migratePartitionToSharedCore({ partitionId, migrationId: 'permission_fwd' }))
+      .toMatchObject({ ok: true });
+    const base = { partitionId, authorityEpoch: 2 };
+    const writer = await router.pairWithSharedCore({ requestedPartitionId: partitionId, incomingHandle: 'mori',
+      profileLabel: 'Status only', capabilities: ['write_bookmarks'] });
+    if (!writer.ok) throw Error(writer.error);
+    const saved = await rpc.bookmarkUpsert(writer.token, { ...base, post, trigger: 'manual',
+      mutationId: 'writer-save', requestCreatedAtMs: Date.now() });
+    if (!saved.ok) throw Error(saved.error);
+    const remove = { ...base, postId: post.postId, saveId: saved.saveId, mutationId: 'permission-delete' };
+    expect(await rpc.bookmarkDelete(writer.token, remove)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+    expect((await svc.getBookmark(partitionId, post.postId))?.saveId).toBe(saved.saveId);
+    expect(await rpc.bookmarkDelete(token, remove)).toMatchObject({ ok: true, deletedSaveId: saved.saveId });
+    rpc.disconnectNow();
+  });
+
   test('reconciles shared deletion receipts through the Worker before and after explicit restoration', async () => {
     const partitionId = 'part_receipts';
     const { rpc, router, token } = await connected(partitionId);
