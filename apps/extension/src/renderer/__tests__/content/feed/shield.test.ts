@@ -790,6 +790,21 @@ describe('on-post shield manual hide & personal list actions', () => {
       partitionId: 'part_mori_paired',
     });
 
+    // A filtered list with one eligible library still requires an explicit selection.
+    nextReply = {
+      ok: false, code: 'PARTITION_REQUIRED', error: '请选择目标分区',
+      candidates: [{ partitionId: 'part_mori_paired', displayHandle: 'mori', paired: true }],
+    };
+    triggerBtn.click();
+    overlay.shadowRoot!.querySelector<HTMLButtonElement>('[data-action="send-ref-card"]')!.click();
+    const pick = '[data-action="pick-ref-partition"]';
+    await vi.waitFor(() => expect(overlay.shadowRoot!.querySelectorAll(pick)).toHaveLength(1));
+    expect(sentCalls).toHaveLength(6);
+    expect(sentCalls[5]?.partitionId).toBeUndefined();
+    nextReply = { ok: true, reqId: 'req_test_6', cardId: 'ref_3', uiReady: true, deduplicated: false };
+    overlay.shadowRoot!.querySelector<HTMLButtonElement>(pick)!.click();
+    await vi.waitFor(() => expect(sentCalls[6]?.partitionId).toBe('part_mori_paired'));
+
     // 4. Account switch while popover is open blocks send immediately without calling sendRefCard!
     const callCountBeforeSwitch = sentCalls.length;
     triggerBtn.click();

@@ -21,7 +21,7 @@
 - Core 在 Worker 内分别查询普通操作和删除回执。删除后重新收藏再对账，旧删除会标记为已失效。重新配对保留待核对请求。改名需要稳定身份匹配、明确重核和桌面批准，Worker 再次检查原账号和模式。
 - `apps/desktop/src/ipc/`、`preload/`、`main/business/`、`main/composition/container.ts` 和 `renderer/` 增加桌面操作、角色校验及确认。删除只向工作台开放。参考卡显式恢复使用一次性令牌，绑定原卡、分区、权威版本及删除代次。
 - `apps/extension/src/main/`、`messaging/` 和 `renderer/` 负责稳定身份核验、选库、操作回执、复核界面与历史管理。仅凭同名不能认领原库。若无法核实部分同名库，弹窗不得自动新建或改选其他库。切回已核实库时先隐藏旧详情。
-- `packages/ui/insights/`、`wxt.config.ts` 和扩展存储适配支持默认暂停的本机历史。开启后只按天聚合两个指标，统计键与验收键分离。未增加数据库版本、依赖或浏览器权限。使用历史未进入双向迁移包，切换成功会删除对应历史，回迁默认暂停。操作说明见[使用指南](../INSIGHTS-HISTORY.md)和[回顾指南](../RECALL.md)。
+- `packages/ui/insights/`、`wxt.config.ts` 和扩展存储适配支持默认暂停的本机历史。开启后只按天聚合两个指标，统计键与验收键分离。F08 本身未增加数据库版本、依赖或浏览器权限。前序 F05 将 SQLite 与 IndexedDB 分别从 v2 升至 v3，扩展增加 alarms 权限，notifications 为可选权限。使用历史未进入双向迁移包，切换成功会删除对应历史，回迁默认暂停。操作说明见[使用指南](../INSIGHTS-HISTORY.md)和[回顾指南](../RECALL.md)。
 - 回归用例散列在各模块镜像测试、`tests/contracts/generation.ts`、`tests/integration/shared-core-migration.test.ts` 及 `tests/e2e/`。没有使用真实用户资料。
 
 ## 3. 隔离验收

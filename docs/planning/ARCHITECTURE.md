@@ -31,11 +31,11 @@
 | packages/contracts | 跨端形状、错误、校验 | 纯 TypeScript |
 | packages/domain | 账号、权限、过滤、收藏、检索和迁移规则，显式传入时间 | contracts |
 | packages/data-service | server 管锁、授权与连接，engine 在 Worker 内操作 SQLite，protocol 管帧 | Node、contracts、domain |
-| packages/ui | 共享主题变量 | CSS |
+| packages/ui | 主题变量、回顾与统计共享视图。宿主通过组件参数注入数据与操作。可读取用户主动选择的浏览器 File，不直接访问存储、Node 或宿主 API | CSS、React、React DOM、contracts、domain |
 | apps/desktop/src/main | index 启动，composition 装配，core 管系统能力，business 编排用例 | 业务通过接口使用宿主，装配层接入 data-service |
-| apps/desktop/src/ipc、preload、renderer | Main 按真实发送者和角色验证，桥仅暴露具名方法，页面经 runtime 调用 | 页面可用纯规则、契约和样式 |
+| apps/desktop/src/ipc、preload、renderer | Main 按真实发送者和角色验证，桥仅暴露具名方法，页面经 runtime 调用 | 页面可用纯规则、契约、共享视图和样式 |
 | apps/desktop/src/native-host | 独立 stdio 与 Socket 桥 | Node、protocol |
-| apps/extension/src | entrypoints 只启动，main 负责 MV3 唤醒、存储和业务，messaging 负责入参，renderer 通过 runtime 使用平台 | contracts、domain、样式 |
+| apps/extension/src | entrypoints 只启动，main 负责 MV3 唤醒、存储和业务，messaging 负责入参，renderer 通过 runtime 使用平台 | contracts、domain、共享视图和样式 |
 
 禁止跨应用、跨业务直接依赖。跨包限显式公开入口。测试根以 main、renderer、native-host 或包目录下的 __tests__ 镜像相对源码路径，ipc、preload、messaging 归 main。跨实现契约、联调、端到端和夹具分别位于 tests/{contracts,integration,e2e,fixtures}。移动时同步调整测试。pnpm check:arch 检验导入、运行区与测试发现，pnpm check 另含双端构建和单元测试。
 

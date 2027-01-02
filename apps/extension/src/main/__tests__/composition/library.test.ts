@@ -207,6 +207,33 @@ describe('F06/F08 explicit workbench mark read', () => {
     expect((await library(mark)).ok).toBe(false);
   });
 
+  it.each([false, true])('keeps in-flight and deferred media on the original pairing (reverse=%s)', async reverse => {
+    const { backend, db, mark } = await setup();
+    if (!reverse) {
+      const migration = { partitionId, migrationId: 'mig-media' };
+      await db.freezeForForwardMigration(migration);
+      await db.confirmForwardMigrationCommitted({ ...migration, newAuthorityEpoch: 2 });
+    }
+    const token = { pairingId: 'pair_original', partitionId, sessionEpoch: 1, authRev: 1 };
+    const job = { postId, saveId: mark.saveId, sha256: 'a'.repeat(64) };
+    const invokeRaw = vi.fn<SharedCoreRpcClient['invokeRaw']>(async () =>
+      ({ ok: false, code: 'FORBIDDEN', error: 'no new grants' }));
+    for (const failed of [true, false]) {
+      const link: Binding = { token, media: { id: 'mig-media', reverse, total: 1, index: 0,
+        queue: failed ? [] : [job], failed: failed ? [job] : [] } };
+      const before = structuredClone(link);
+      const bindingStore = vi.fn(async () => link);
+      const library = assembleLibrary({ backend, activeTabFn: async () => 7, verifyInsightsOwner: async () => '10001',
+        bindingStore, sharedRpc: createStubSharedRpc({ invokeRaw }) });
+      for (const action of ['pair', 'previewMigrate', 'migrate', 'reverse'] as const) {
+        expect(await library({ ...context, action, profileLabel: 'Test' }))
+          .toMatchObject({ ok: false, message: expect.stringContaining('归档媒体') });
+      }
+      expect(link).toEqual(before);
+      expect(invokeRaw).not.toHaveBeenCalled();
+    }
+  });
+
   it('retains the original shared mutation through re-pairing and reconciles without writing again', async () => {
     const { backend, db, mark } = await setup();
     const migration = { partitionId, migrationId: 'mig-repair' };
@@ -230,6 +257,13 @@ describe('F06/F08 explicit workbench mark read', () => {
     const pending = link.pendingMutation;
     expect(pending).toBeTruthy();
     expect((await library(remove)).ok).toBe(false);
+    link.media = { id: 'mig-repair', reverse: false, total: 1, index: 0, queue: [],
+      failed: [{ postId, saveId: mark.saveId, sha256: 'a'.repeat(64) }] };
+    expect(await library({ ...context, action: 'reconcile' })).toMatchObject({
+      ok: false, saveOutcome: 'pending_unconfirmed', message: expect.stringContaining('保留原始副本'),
+    });
+    expect(link.pendingMutation).toBe(pending);
+    delete link.media;
     expect((await library({ ...context, action: 'reconcile' })).message).toContain('重新配对');
     expect((await library({ ...context, action: 'pair', profileLabel: 'test' })).ok).toBe(true);
     expect(invokeRaw).toHaveBeenCalledWith('core.pairProfile', expect.objectContaining({ incomingStableAccountId: '10001' }));

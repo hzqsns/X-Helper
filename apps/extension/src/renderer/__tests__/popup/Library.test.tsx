@@ -445,6 +445,10 @@ describe('Library first-migration disclosure & confirmation dialog (P1-05)', () 
       partitionId: partB,
       confirmMigration: true,
     });
+    const actionButton = (label: string) => [...container.querySelectorAll('button')].find(b => b.textContent === label);
+    expect(actionButton('连接桌面')?.disabled).toBe(true);
+    expect(actionButton('导回浏览器本地存储')?.disabled).toBe(true);
+    expect(actionButton('同步离线图片')?.disabled).toBe(false);
 
     await act(async () => root.unmount());
   });

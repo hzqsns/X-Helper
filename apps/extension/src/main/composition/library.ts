@@ -317,6 +317,7 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
     extIdb,
     sharedRpc,
     bindingStore: id => bindingStore(id),
+    verifyOwner,
     verifyTabPost,
   });
 
@@ -517,7 +518,9 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
         message: '已在桌面确认「那年今日」回顾管理权限',
       };
     }
-    if (linked?.media?.queue.length && ['reverse', 'migrate', 'previewMigrate'].includes(action)) {
+    // The migration receipt belongs to the original pairing, including jobs deferred for retry.
+    const hasPendingMedia = Boolean(linked?.media?.queue.length || linked?.media?.failed?.length);
+    if (hasPendingMedia && ['pair', 'reverse', 'migrate', 'previewMigrate'].includes(action)) {
       return failure('请先完成归档媒体迁移');
     }
     if (action === 'pair') {
@@ -694,7 +697,13 @@ export function assembleExtensionRuntime(deps: AssembleLibraryDeps = {}): {
       const check = await sharedRpc.reconcileMutation(linked.token, linked.pendingMutation);
       if (!check.ok) {
         if (check.code === 'UNPAIRED' || check.code === 'FORBIDDEN') {
-          return { ok: false, saveOutcome: 'pending_unconfirmed', message: '授权已失效，请重新配对后核对上次操作' };
+          return {
+            ok: false,
+            saveOutcome: 'pending_unconfirmed',
+            message: hasPendingMedia
+              ? '授权已失效，归档媒体尚未同步，暂无法更换配对。请保留原始副本，上次操作仍待核对'
+              : '授权已失效，请重新配对后核对上次操作',
+          };
         }
         return { ok: false, saveOutcome: 'pending_unconfirmed', message: '保存状态待核对' };
       }

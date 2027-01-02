@@ -786,7 +786,7 @@ export function createShieldController(deps: ShieldDeps) {
         showToast('已发送到桌面参考窗');
         return;
       }
-      if (res.code === 'PARTITION_REQUIRED' && res.candidates && res.candidates.length > 1) {
+      if (res.code === 'PARTITION_REQUIRED' && res.candidates && res.candidates.length > 0) {
         if (!params.article.isConnected || !params.triggerBtn.isConnected) {
           showToast(res.error);
           return;

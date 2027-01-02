@@ -510,6 +510,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
   }, [shouldWatchSharedPartition, isDocVisible, viewer, id, sourceTabId, refreshCommittedSearch]);
 
   if (mode === 'pairing') {
+    const hasPendingMedia = Boolean(currentPart?.pendingMedia || currentPart?.failedMedia?.length);
     return (
       <section style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div className="xh-ext-row-group">
@@ -571,7 +572,7 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                   <button
                     type="button"
                     className="xh-ext-btn"
-                    disabled={busy || !profileLabel.trim()}
+                    disabled={busy || !profileLabel.trim() || hasPendingMedia}
                     onClick={() => void run('pair')}
                   >
                     连接桌面
@@ -630,13 +631,13 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
                     <button
                       type="button"
                       className="xh-ext-btn xh-ext-btn-primary"
-                      disabled={busy}
+                      disabled={busy || hasPendingMedia}
                       onClick={() => void run(currentPart.canCancel ? 'migrate' : 'previewMigrate')}
                     >
                       {currentPart.canCancel ? '继续切换到桌面共享' : '切换到桌面共享'}
                     </button>
                   ) : (
-                    <button type="button" className="xh-ext-btn" disabled={busy} onClick={() => void run('reverse')}>
+                    <button type="button" className="xh-ext-btn" disabled={busy || hasPendingMedia} onClick={() => void run('reverse')}>
                       导回浏览器本地存储
                     </button>
                   )}
@@ -737,6 +738,9 @@ export function Library({ viewer, sourceTabId, mode = 'bookmarks' }: LibraryProp
               暂停图片同步
             </button>
           </div>
+        )}
+        {hasPendingMedia && (
+          <p role="status">请先完成归档媒体同步，再更换配对或切换存储。原配对已撤销时，请保留原始副本。</p>
         )}
         {(currentPart?.pendingMedia ?? 0) > 0 && (
           <div style={{ fontSize: 12.5, color: 'var(--xh-text-muted)' }}>
