@@ -55,7 +55,7 @@ X-Helper **目标架构**采用 **Chrome Manifest V3 扩展 + Electron 桌面端
   - **已验证范围**：Vitest 单测与断网一次性 Chrome Profile 合成页面 E2E（`pnpm test:extension`）。
 - **Electron 桌面端三窗原型**：
   - 已实现菜单栏常驻主进程、快捷搜索窗（`PaletteWindow`，含 5 分钟空闲销毁渲染进程与首键缓冲）、纯内存非抢焦置顶参考卡（`ReferenceWindow`）与完整工作台窗（`WorkbenchWindow`）。
-  - 已实现事务化全局快捷键改绑与占用失败回滚、五重条件获焦延迟核验及 `UI-02` 明暗双主题界面（仅测试配置可加载离线样本）。
+  - 已实现事务化全局快捷键改绑与占用失败回滚、五重条件获焦延迟核验及 `UI-03` 明暗双主题界面（仅测试配置可加载离线样本）。
   - **已验证范围**：Vitest 单测与 Playwright Electron 隔离沙盒 E2E（`pnpm test:desktop`）。
 - **共享本地 SQLite Core 与双模式存储底座（基础能力）**：
   - 已实现统一 `StorageProvider` 接口、不可变 `partitionId` 分区绑定器、纯扩展 `ExtensionIdbProvider`（内存与 IndexedDB 后端）及 `StorageRouter` 双模式路由器。
@@ -82,7 +82,7 @@ X-Helper **目标架构**采用 **Chrome Manifest V3 扩展 + Electron 桌面端
 | 模块 / 能力 | macOS | Windows | Linux | 当前状态说明 |
 | --- | --- | --- | --- | --- |
 | Chrome MV3 扩展构建与加载 | 已有离线合成验证 | 待验证 | 待验证 | 扩展代码本身不绑定操作系统，但 `tests/e2e/extension.mjs` 在非 macOS 需通过 `CHROMIUM_PATH` 指定浏览器路径 |
-| React `UI-02` 共享界面组件 | 已验证 | 预期兼容，待验证 | 预期兼容，待验证 | 快捷键文案已兼容 `⌘` / `Ctrl` 显示，待跨平台真机核验 |
+| React `UI-03` 共享界面组件 | 已验证 | 预期兼容，待验证 | 预期兼容，待验证 | 快捷键文案已兼容 `⌘` / `Ctrl` 显示，待跨平台真机核验 |
 | Electron 桌面三窗与全局快捷键 | 已有原型自动化验证 | 待验证 | 待验证 | 全屏应用焦点归还、菜单栏/托盘行为与窗口层级尚未在 Windows / Linux 实测 |
 | `node:sqlite` 工作线程引擎 | 已验证 | 待验证 | 待验证 | 基于 Node / Electron 内置 `node:sqlite`（零 C++ 本地编译依赖），待跨平台实测 |
 | **Native Host <-> Local Core 本地通信** | **已完成隔离闭环验证** | **尚未适配** | **待验证** | `packages/data-service/server/service.ts` 当前监听 Unix Domain Socket（`core.sock` + `0600` 权限），**尚未适配 Windows Named Pipe（`\\.\pipe\...`）** |
@@ -94,7 +94,7 @@ X-Helper **目标架构**采用 **Chrome Manifest V3 扩展 + Electron 桌面端
 | 领域 | 采用方案 |
 | --- | --- |
 | 语言与类型系统 | TypeScript `5.9`（启用 `strict`、`noUncheckedIndexedAccess`、`noImplicitOverride`） |
-| 前端界面 | React `19.3`、自定义 `UI-02` CSS 设计系统（明暗双主题） |
+| 前端界面 | React `19.3`、自定义 `UI-03` CSS 设计系统（明暗双主题） |
 | 浏览器扩展 | WXT `0.21` + Chrome Manifest V3 |
 | 桌面客户端 | Electron `45.7.0`（esbuild 独立打包主进程、Preload、SQLite Worker、Native Host 与渲染层） |
 | 本地存储引擎 | 扩展独立模式：`chrome.storage.local` + `IndexedDB`；双端共享模式：Node.js `worker_threads` + 内置 `node:sqlite`（`WAL` + `FTS5 trigram`） |
@@ -301,10 +301,10 @@ pnpm start:desktop
 
 - **Phase 1 · 双线验证**：
   - **扩展线**：首页过滤离线基线固化、关闭观察态切号/迟到加固、统一分母内存诊断；获准后执行真实 X 首页 `G1` 门禁测量与自然打断试跑。
-  - **桌面线**：三窗安全沙盒与全屏编辑器焦点共存验证、菜单栏常驻、`⌥ + ⇧ + Space` 快捷搜索、`UI-02` 共享组件抽取、退出 Chrome 后的离线样本检索与延迟/资源基线测量。
+  - **桌面线**：三窗安全沙盒与全屏编辑器焦点共存验证、菜单栏常驻、`⌥ + ⇧ + Space` 快捷搜索、`UI-03` 共享组件抽取、退出 Chrome 后的离线样本检索与延迟/资源基线测量。
 - **Phase 2 · 最小共享路径 & 过滤名单支线**：
   - **共享与跨端主线（不依赖 `G1`）**：不可变 `partitionId` 与纯扩展 `ExtensionIdbProvider`（`T-P2-00`）→ 薄 `xh-native-host` 与统一六动作授权（`T-B2-01a`）→ Worker 线程 `node:sqlite` 单写主引擎（`T-B2-01b`）→ 正反向对称冻结迁移、清旧足迹与故障恢复（`T-B2-01c`）→ **网页手动保存 1 条本地收藏、退出 Chrome 后在桌面端找回并标已读（`T-B2-02`）** + 原帖发到桌面置顶参考卡 `DT-01`（`T-D2-01`、`T-B2-03`）。
-  - **过滤扩展支线（按 `G1` 结果推进）**：`UI-02` 过滤弹窗、开放名单远程纯数据订阅与防投毒预览/撤销（`F02`，`T-P2-01..03`）、桌面改扩展过滤开关（`T-B2-04`）。
+  - **过滤扩展支线（按 `G1` 结果推进）**：`UI-03` 过滤弹窗、开放名单远程纯数据订阅与防投毒预览/撤销（`F02`，`T-P2-01..03`）、桌面改扩展过滤开关（`T-B2-04`）。
 - **Phase 3 · 阅读找回与原生收藏早闭环**：
   - 短期浏览足迹（`F03`，单候选有效阅读采样、双模式 7 天 / 1,000 条五处验过期、关闭与清空分离，`T-P3-01..02`）；
   - **点击 X 原生书签确认后四态自动关联入库 + 删除墓碑防复活 + 默认压缩图/视频封面图文快照 + 最小收藏检索（`F06`，`T-P3-03`）**；
